@@ -186,18 +186,44 @@ def reproject_to_blocks(src_path: Path, bbox_latlon, block_size_m: int,
 
 # --- Encode --------------------------------------------------------------
 
+def _to_uint16(array: np.ndarray, nodata: int = 0) -> np.ndarray:
+    arr = np.where(np.isnan(array) | (array < 0), nodata, array)
+    return np.clip(arr, 0, 65535).astype(np.uint16)
+
+
 def encode_png(array: np.ndarray, dst_path: Path, nodata: int = 0):
     """
     Encode meters → uint16 PNG. Negative values and NaN become `nodata` (0).
     Cells above 65535 m are clipped (shouldn't happen on Earth).
     """
-    arr = np.where(np.isnan(array) | (array < 0), nodata, array)
-    arr = np.clip(arr, 0, 65535).astype(np.uint16)
+    arr = _to_uint16(array, nodata)
     # Pillow infers 'I;16' from uint16 single-channel arrays.
     Image.fromarray(arr).save(dst_path, "PNG", optimize=True)
     print(f"wrote PNG: {dst_path}  "
           f"min={int(arr.min())} max={int(arr.max())} "
           f"mean={arr.mean():.1f} m", flush=True)
+
+
+def encode_bin(array: np.ndarray, dst_path: Path, nodata: int = 0):
+    """
+    Raw little-endian uint16 elevations for fast C# loading. Format:
+
+        offset 0:  4 bytes  "VTOP" magic
+        offset 4:  uint32   format version (1)
+        offset 8:  uint32   width  (pixels / VS blocks east-west)
+        offset 12: uint32   height (pixels / VS blocks north-south)
+        offset 16: width*height*2 bytes  uint16 LE meters, row-major NW→SE
+    """
+    arr = _to_uint16(array, nodata).astype("<u2", copy=False)
+    h, w = arr.shape
+    with open(dst_path, "wb") as f:
+        f.write(b"VTOP")
+        f.write(np.uint32(1).tobytes())
+        f.write(np.uint32(w).tobytes())
+        f.write(np.uint32(h).tobytes())
+        f.write(arr.tobytes())
+    size_mb = dst_path.stat().st_size / (1024 * 1024)
+    print(f"wrote BIN: {dst_path}  ({size_mb:.1f} MB)", flush=True)
 
 
 def write_meta(meta_path: Path, *, name: str, width: int, height: int,
@@ -322,8 +348,10 @@ def main(argv=None):
     height, width = array.shape
 
     png_path = out_dir / f"{args.name}.png"
+    bin_path = out_dir / f"{args.name}.bin"
     meta_path = out_dir / f"{args.name}.meta.json"
     encode_png(array, png_path)
+    encode_bin(array, bin_path)
     write_meta(
         meta_path,
         name=args.name, width=width, height=height,
