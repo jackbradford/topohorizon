@@ -37,6 +37,8 @@ from tqdm import tqdm
 
 
 COPERNICUS_BASE = "https://copernicus-dem-30m.s3.amazonaws.com"
+TNM_API = "https://tnmaccess.nationalmap.gov/api/v1/products"
+TNM_DATASET_1M = "Digital Elevation Model (DEM) 1 meter"
 
 
 # --- Tile naming + URLs --------------------------------------------------
@@ -112,6 +114,93 @@ def download_tiles(names, cache_dir: Path, workers: int = 8):
 
 # --- Mosaic + reproject --------------------------------------------------
 
+def _tile_id_from_3dep_url(url: str) -> str:
+    """Extract the 'x50y504' position id from a 3DEP filename for deduping."""
+    import re
+    m = re.search(r"_x(\d+)y(\d+)_", url)
+    if not m:
+        return url  # fall back to whole URL — won't match anything else
+    return f"x{m.group(1)}y{m.group(2)}"
+
+
+def fetch_3dep_tiles_for_bbox(south, west, north, east, cache_dir, workers=4):
+    """
+    Query USGS TNM for 1m DEM tiles overlapping the bbox, dedupe by tile
+    position (keeping most recent), and download each. Returns list of local
+    paths.
+    """
+    bbox_str = f"{west},{south},{east},{north}"
+    print(f"querying USGS TNM for 1m DEM tiles in bbox {bbox_str}...", flush=True)
+    r = requests.get(
+        TNM_API,
+        params={
+            "bbox": bbox_str,
+            "datasets": TNM_DATASET_1M,
+            "prodFormats": "GeoTIFF",
+            "max": 500,
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    items = r.json().get("items", [])
+    print(f"  TNM returned {len(items)} candidates", flush=True)
+    if not items:
+        return []
+
+    # Dedupe by tile position, keep newest publication.
+    by_tile = {}
+    for it in items:
+        url = it.get("downloadURL") or it.get("urls", {}).get("TIFF")
+        if not url:
+            continue
+        tid = _tile_id_from_3dep_url(url)
+        pub = it.get("publicationDate") or ""
+        prev = by_tile.get(tid)
+        if prev is None or pub > prev["publicationDate"]:
+            by_tile[tid] = {
+                "url": url,
+                "publicationDate": pub,
+                "sizeInBytes": it.get("sizeInBytes") or 0,
+                "title": it.get("title", ""),
+            }
+
+    selected = sorted(by_tile.values(), key=lambda x: x["url"])
+    total_bytes = sum(t["sizeInBytes"] for t in selected)
+    print(f"  unique tiles: {len(selected)}  "
+          f"total download: {total_bytes / (1024**3):.2f} GB", flush=True)
+    for t in selected:
+        size_mb = t["sizeInBytes"] / (1024**2)
+        print(f"    {t['title'][:65]:65s}  {size_mb:7.1f} MB")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _download_one(t):
+        url = t["url"]
+        name = url.rsplit("/", 1)[-1]
+        out = cache_dir / name
+        if out.exists() and out.stat().st_size > 0:
+            return out
+        tmp = out.with_suffix(out.suffix + ".part")
+        with requests.get(url, stream=True, timeout=600) as r2:
+            r2.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r2.iter_content(chunk_size=1 << 20):
+                    f.write(chunk)
+        tmp.rename(out)
+        return out
+
+    paths = []
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_download_one, t): t for t in selected}
+        for fut in tqdm(cf.as_completed(futs), total=len(futs), desc="3dep dl"):
+            try:
+                paths.append(fut.result())
+            except Exception as e:
+                t = futs[fut]
+                print(f"  ERROR downloading {t['title']}: {e}", file=sys.stderr)
+    return sorted(paths)
+
+
 def mosaic_tiles(paths, dst_path: Path) -> Path:
     print(f"mosaicking {len(paths)} tiles -> {dst_path.name}", flush=True)
     srcs = [rasterio.open(p) for p in paths]
@@ -181,23 +270,197 @@ def reproject_to_blocks(src_path: Path, bbox_latlon, block_size_m: int,
             num_threads=os.cpu_count() or 4,
         )
 
-    return dst, (utm_w, utm_s, utm_e, utm_n)
+    return dst, (utm_w, utm_s, utm_e, utm_n), dst_transform, dst_crs
 
 
 # --- Encode --------------------------------------------------------------
 
-def _to_uint16(array: np.ndarray, nodata: int = 0) -> np.ndarray:
-    arr = np.where(np.isnan(array) | (array < 0), nodata, array)
-    return np.clip(arr, 0, 65535).astype(np.uint16)
+# --- OSM water mask -----------------------------------------------------
+
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+
+# Bed depth (meters below sea level) by OSM tag. Negative values encode
+# water-bed elevation in our int16 format. These are visual choices, not
+# bathymetric truth — tune freely.
+_WATER_DEPTHS = {
+    "stream":    -3,
+    "canal":     -5,
+    "river":    -10,
+    "lake":      -8,
+    "reservoir":-15,
+    "pond":      -3,
+    "default":   -8,
+}
+
+# When OSM returns rivers as centerlines (LineString) rather than polygons,
+# buffer them to this width in meters before rasterizing. Width by tag.
+_RIVER_WIDTHS = {
+    "stream":   8,
+    "canal":   12,
+    "river":   60,   # generic; the Sandy / Tualatin will look about right
+    "default": 30,
+}
+
+
+def _depth_for_tags(tags: dict) -> int:
+    """Pick a bed depth for a water feature based on OSM tags."""
+    natural = tags.get("natural")
+    water = tags.get("water")
+    waterway = tags.get("waterway")
+    if waterway in _WATER_DEPTHS:
+        return _WATER_DEPTHS[waterway]
+    if natural == "water":
+        if water in _WATER_DEPTHS:
+            return _WATER_DEPTHS[water]
+    return _WATER_DEPTHS["default"]
+
+
+def _width_for_tags(tags: dict) -> float:
+    """Pick a buffer width (m) for a water line."""
+    waterway = tags.get("waterway")
+    if waterway in _RIVER_WIDTHS:
+        return _RIVER_WIDTHS[waterway]
+    return _RIVER_WIDTHS["default"]
+
+
+def fetch_water_features(south, west, north, east):
+    """
+    Returns a list of (depth_meters, shapely_geom_wgs84, tags) tuples.
+    Geometries are in EPSG:4326 (lon/lat). Polygons stay as polygons; lines
+    are returned as LineString for later buffering.
+    """
+    from shapely.geometry import Polygon, LineString  # local import keeps cold-start fast
+
+    query = f"""
+    [out:json][timeout:90];
+    (
+      way["natural"="water"]({south},{west},{north},{east});
+      way["waterway"~"^(river|canal|stream)$"]({south},{west},{north},{east});
+      relation["natural"="water"]({south},{west},{north},{east});
+    );
+    out geom;
+    """
+    print(f"querying overpass for water in bbox...", flush=True)
+    r = requests.post(
+        OVERPASS_URL,
+        data=query.encode("utf-8"),
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "User-Agent": "vs-topo-pipeline/0.1 (Vintage Story mod toolchain)",
+        },
+        timeout=180,
+    )
+    r.raise_for_status()
+    elements = r.json().get("elements", [])
+    print(f"  overpass returned {len(elements)} elements", flush=True)
+
+    features = []
+    n_poly = n_line = n_skip = 0
+    for el in elements:
+        tags = el.get("tags", {})
+        geom = el.get("geometry")
+        if not geom:
+            n_skip += 1
+            continue
+
+        if el["type"] == "way":
+            coords = [(g["lon"], g["lat"]) for g in geom]
+            if len(coords) < 2:
+                n_skip += 1
+                continue
+            depth = _depth_for_tags(tags)
+            # Closed way → polygon, open way → line
+            if len(coords) >= 4 and coords[0] == coords[-1]:
+                try:
+                    poly = Polygon(coords)
+                    if poly.is_valid and not poly.is_empty:
+                        features.append((depth, poly, tags))
+                        n_poly += 1
+                        continue
+                except Exception:
+                    pass
+            try:
+                line = LineString(coords)
+                features.append((depth, line, tags))
+                n_line += 1
+            except Exception:
+                n_skip += 1
+        # relations are complex (multipolygons w/ inner holes); skipped for
+        # this first cut. Major rivers + lakes in our region are 'way' typed.
+
+    print(f"  parsed {n_poly} polygons, {n_line} lines (skipped {n_skip})", flush=True)
+    return features
+
+
+def apply_water_mask(elevation, dst_transform, dst_crs, bbox_latlon):
+    """
+    Rasterize OSM water features onto the elevation grid, overriding cells
+    with their tag-derived bed depth. Modifies `elevation` in place and
+    returns it for chaining.
+    """
+    from shapely.geometry import LineString
+    from rasterio.features import rasterize
+    from rasterio.warp import transform_geom
+
+    south, west, north, east = bbox_latlon
+    features = fetch_water_features(south, west, north, east)
+    if not features:
+        print("  no water features found; mask skipped", flush=True)
+        return elevation
+
+    # Transform each geometry into UTM and buffer lines. Group by depth so we
+    # can rasterize each depth band as one pass (shallow → deep so deep wins
+    # on overlap).
+    by_depth: dict[int, list] = {}
+    for depth, geom, tags in features:
+        utm_geom = transform_geom("EPSG:4326", dst_crs, geom.__geo_interface__)
+        if utm_geom["type"] == "LineString":
+            # Re-hydrate as shapely to buffer, then back to GeoJSON for rasterize
+            from shapely.geometry import shape as shp_from_geo
+            line = shp_from_geo(utm_geom)
+            width = _width_for_tags(tags)
+            buffered = line.buffer(width / 2.0)
+            utm_geom = buffered.__geo_interface__
+        by_depth.setdefault(depth, []).append(utm_geom)
+
+    h, w = elevation.shape
+    total_masked = 0
+    for depth in sorted(by_depth.keys(), reverse=True):  # shallow first, deep last
+        shapes = by_depth[depth]
+        mask = rasterize(
+            shapes, out_shape=(h, w), transform=dst_transform,
+            fill=0, default_value=1, dtype=np.uint8,
+        )
+        n = int((mask == 1).sum())
+        if n > 0:
+            elevation[mask == 1] = depth
+            total_masked += n
+            print(f"  applied depth {depth:>4} m to {n:>10,} cells ({len(shapes)} shapes)", flush=True)
+    pct = 100.0 * total_masked / (h * w)
+    print(f"  water cells: {total_masked:,} ({pct:.2f}% of grid)", flush=True)
+    return elevation
+
+
+# --- Encoding -----------------------------------------------------------
+
+def _to_int16(array: np.ndarray, nodata: int = 0) -> np.ndarray:
+    """
+    Coerce to signed int16. NaN cells become `nodata`. Negative values are
+    preserved — they encode water depth below sea level after the water mask
+    has run.
+    """
+    arr = np.where(np.isnan(array), nodata, array)
+    return np.clip(arr, -32768, 32767).astype(np.int16)
 
 
 def encode_png(array: np.ndarray, dst_path: Path, nodata: int = 0):
     """
-    Encode meters → uint16 PNG. Negative values and NaN become `nodata` (0).
-    Cells above 65535 m are clipped (shouldn't happen on Earth).
+    Encode meters → uint16 PNG for human inspection (QGIS, GIMP). The PNG is
+    unsigned, so negative water cells get clamped to 0 — depth information is
+    only preserved in the .bin sibling.
     """
-    arr = _to_uint16(array, nodata)
-    # Pillow infers 'I;16' from uint16 single-channel arrays.
+    arr = np.where(np.isnan(array) | (array < 0), nodata, array)
+    arr = np.clip(arr, 0, 65535).astype(np.uint16)
     Image.fromarray(arr).save(dst_path, "PNG", optimize=True)
     print(f"wrote PNG: {dst_path}  "
           f"min={int(arr.min())} max={int(arr.max())} "
@@ -206,30 +469,34 @@ def encode_png(array: np.ndarray, dst_path: Path, nodata: int = 0):
 
 def encode_bin(array: np.ndarray, dst_path: Path, nodata: int = 0):
     """
-    Raw little-endian uint16 elevations for fast C# loading. Format:
+    Raw little-endian int16 elevations for fast C# loading. Format v2:
 
         offset 0:  4 bytes  "VTOP" magic
-        offset 4:  uint32   format version (1)
+        offset 4:  uint32   format version (2 = signed int16)
         offset 8:  uint32   width  (pixels / VS blocks east-west)
         offset 12: uint32   height (pixels / VS blocks north-south)
-        offset 16: width*height*2 bytes  uint16 LE meters, row-major NW→SE
+        offset 16: width*height*2 bytes  int16 LE meters from sea level,
+                                         row-major NW→SE. Negative = water
+                                         bed below sea level. Positive = land.
     """
-    arr = _to_uint16(array, nodata).astype("<u2", copy=False)
+    arr = _to_int16(array, nodata).astype("<i2", copy=False)
     h, w = arr.shape
     with open(dst_path, "wb") as f:
         f.write(b"VTOP")
-        f.write(np.uint32(1).tobytes())
+        f.write(np.uint32(2).tobytes())
         f.write(np.uint32(w).tobytes())
         f.write(np.uint32(h).tobytes())
         f.write(arr.tobytes())
     size_mb = dst_path.stat().st_size / (1024 * 1024)
-    print(f"wrote BIN: {dst_path}  ({size_mb:.1f} MB)", flush=True)
+    print(f"wrote BIN: {dst_path}  ({size_mb:.1f} MB, "
+          f"min={int(arr.min())} max={int(arr.max())})", flush=True)
 
 
 def write_meta(meta_path: Path, *, name: str, width: int, height: int,
                block_size_m: int, vertical_m_per_block: int,
                sea_level_block: int, utm_zone: int, utm_bounds,
-               bbox_latlon, anchor_world_x: int = 0,
+               bbox_latlon, source: str = "Copernicus GLO-30",
+               anchor_world_x: int = 0,
                anchor_world_z: int = 0):
     south, west, north, east = bbox_latlon
     payload = {
@@ -257,7 +524,7 @@ def write_meta(meta_path: Path, *, name: str, width: int, height: int,
             "formula": "vs_y = sea_level_block + round(elevation_meters / meters_per_block)",
         },
         "source": {
-            "dem": "Copernicus GLO-30",
+            "dem": source,
             "bbox_wgs84": {
                 "south": south, "west": west, "north": north, "east": east,
             },
@@ -322,6 +589,11 @@ def main(argv=None):
                    help="Keep the intermediate stitched GeoTIFF (debug)")
     p.add_argument("--anchor-world-x", type=int, default=0)
     p.add_argument("--anchor-world-z", type=int, default=0)
+    p.add_argument("--skip-water-mask", action="store_true",
+                   help="Skip the OSM water mask pass (faster; rivers may not render)")
+    p.add_argument("--source", choices=["copernicus", "3dep"], default="copernicus",
+                   help="DEM source. 'copernicus' = global GLO-30 (30 m). "
+                        "'3dep' = USGS 3D Elevation Program 1 m DEM (US only).")
     args = p.parse_args(argv)
 
     south, west, north, east = args.bbox
@@ -333,19 +605,27 @@ def main(argv=None):
     print(f"cache:   {args.cache_dir}")
     print()
 
-    names = tiles_for_bbox(south, west, north, east)
-    print(f"tiles needed: {len(names)}")
-    paths = download_tiles(names, args.cache_dir)
+    if args.source == "3dep":
+        paths = fetch_3dep_tiles_for_bbox(
+            south, west, north, east, args.cache_dir / "3dep"
+        )
+    else:
+        names = tiles_for_bbox(south, west, north, east)
+        print(f"tiles needed: {len(names)}")
+        paths = download_tiles(names, args.cache_dir / "copernicus")
     if not paths:
         sys.exit("ERROR: no tiles fetched — check the bbox and your network")
 
     mosaic_path = args.cache_dir / f"_mosaic_{args.name}.tif"
     mosaic_tiles(paths, mosaic_path)
 
-    array, utm_bounds = reproject_to_blocks(
+    array, utm_bounds, dst_transform, dst_crs = reproject_to_blocks(
         mosaic_path, args.bbox, args.block_size, args.utm_zone
     )
     height, width = array.shape
+
+    if not args.skip_water_mask:
+        apply_water_mask(array, dst_transform, dst_crs, args.bbox)
 
     png_path = out_dir / f"{args.name}.png"
     bin_path = out_dir / f"{args.name}.bin"
@@ -360,6 +640,7 @@ def main(argv=None):
         sea_level_block=args.sea_level_block,
         utm_zone=args.utm_zone, utm_bounds=utm_bounds,
         bbox_latlon=args.bbox,
+        source="USGS 3DEP 1 m" if args.source == "3dep" else "Copernicus GLO-30",
         anchor_world_x=args.anchor_world_x,
         anchor_world_z=args.anchor_world_z,
     )
