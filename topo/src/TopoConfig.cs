@@ -27,5 +27,16 @@ namespace RealisticWorlds.Topo
 
         /// <summary>Override the meta's world_origin.z (null = use meta).</summary>
         public int? WorldOriginZOverride { get; set; } = null;
+
+        /// <summary>
+        /// Blocks above sea level to flood with water. 5 means: any column
+        /// whose terrain top is below (seaLevel + 5) gets water layered above
+        /// it up to that level. Captures water bodies organically from the
+        /// lidar — rivers, lakes, low-lying floodable land.
+        ///
+        /// Set to 0 to disable flooding (behavior reverts to IWRW's default
+        /// auto-fill below VS sea level only).
+        /// </summary>
+        public int FloodLevelBlockOffset { get; set; } = 5;
     }
 }

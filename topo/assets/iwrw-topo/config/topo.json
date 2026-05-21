@@ -14,5 +14,11 @@
   "verticalMetersPerBlockOverride": null,
   "seaLevelBlockOverride":          null,
   "worldOriginXOverride":           null,
-  "worldOriginZOverride":           null
+  "worldOriginZOverride":           null,
+
+  // Blocks above sea level to flood with water. Lidar records water surfaces
+  // at ~2-3 m above sea level (it can't see through water), so flooding to
+  // sea_level + 5 captures rivers and lakes naturally — no OSM polygons
+  // needed. Setting to 0 disables flooding entirely.
+  "floodLevelBlockOffset":          5
 }
