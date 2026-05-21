@@ -147,26 +147,25 @@ def fetch_3dep_tiles_for_bbox(south, west, north, east, cache_dir, workers=4):
     if not items:
         return []
 
-    # Dedupe by tile position, keep newest publication.
-    by_tile = {}
+    # Keep all tiles from all projects. We'll mosaic newest-first with
+    # method="first" so the latest data wins where it exists, and older
+    # acquisitions fill the gaps where the newest project's tile is partial.
+    selected = []
     for it in items:
         url = it.get("downloadURL") or it.get("urls", {}).get("TIFF")
         if not url:
             continue
-        tid = _tile_id_from_3dep_url(url)
-        pub = it.get("publicationDate") or ""
-        prev = by_tile.get(tid)
-        if prev is None or pub > prev["publicationDate"]:
-            by_tile[tid] = {
-                "url": url,
-                "publicationDate": pub,
-                "sizeInBytes": it.get("sizeInBytes") or 0,
-                "title": it.get("title", ""),
-            }
+        selected.append({
+            "url": url,
+            "publicationDate": it.get("publicationDate") or "",
+            "sizeInBytes": it.get("sizeInBytes") or 0,
+            "title": it.get("title", ""),
+        })
+    # Sort newest first so mosaic picks newest values; older fills gaps.
+    selected.sort(key=lambda t: t["publicationDate"], reverse=True)
 
-    selected = sorted(by_tile.values(), key=lambda x: x["url"])
     total_bytes = sum(t["sizeInBytes"] for t in selected)
-    print(f"  unique tiles: {len(selected)}  "
+    print(f"  tiles to fetch: {len(selected)}  "
           f"total download: {total_bytes / (1024**3):.2f} GB", flush=True)
     for t in selected:
         size_mb = t["sizeInBytes"] / (1024**2)
@@ -205,7 +204,10 @@ def mosaic_tiles(paths, dst_path: Path) -> Path:
     print(f"mosaicking {len(paths)} tiles -> {dst_path.name}", flush=True)
     srcs = [rasterio.open(p) for p in paths]
     try:
-        arr, transform = rio_merge(srcs)
+        # method="first" keeps the first source's value at each pixel; with
+        # callers sorting newest-first, newest wins and older tiles fill the
+        # gaps where newer tiles have nodata.
+        arr, transform = rio_merge(srcs, method="first")
         meta = srcs[0].meta.copy()
         meta.update(
             height=arr.shape[1],
@@ -445,11 +447,19 @@ def apply_water_mask(elevation, dst_transform, dst_crs, bbox_latlon):
 
 def _to_int16(array: np.ndarray, nodata: int = 0) -> np.ndarray:
     """
-    Coerce to signed int16. NaN cells become `nodata`. Negative values are
-    preserved — they encode water depth below sea level after the water mask
-    has run.
+    Coerce to signed int16. NaN and out-of-Earth-range values become
+    `nodata`. Source DEMs often encode their own nodata as large-magnitude
+    sentinels (-999999.0 in 3DEP, -32768.0 in some Copernicus tiles) — clamp
+    those to nodata before they clip to int16's floor.
+
+    Real Earth elevations: -432 m (Dead Sea) to +8848 m (Everest). Anything
+    outside [-500, 10000] is a sentinel, not data.
     """
-    arr = np.where(np.isnan(array), nodata, array)
+    arr = np.where(
+        np.isnan(array) | (array < -500) | (array > 10000),
+        nodata,
+        array,
+    )
     return np.clip(arr, -32768, 32767).astype(np.int16)
 
 
