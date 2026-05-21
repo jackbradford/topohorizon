@@ -1,0 +1,34 @@
+# Build outputs
+bin/
+obj/
+*.zip
+
+# IDE / editor scratch
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+
+# Upstream reference clones (clone separately into reference/ when needed)
+/reference/
+
+# DEM source rasters — huge, processed PNGs are what we ship in mod assets
+*.tif
+*.tiff
+*.hgt
+*.dem
+*.bil
+*.bt
+*.vrt
+
+# Python scratch (for DEM pipeline scripts later)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS junk
+.DS_Store
+Thumbs.db

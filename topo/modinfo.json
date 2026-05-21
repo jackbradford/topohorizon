@@ -1,0 +1,13 @@
+{
+  "type": "code",
+  "modid": "topo",
+  "name": "Topo",
+  "version": "0.1.0-dev",
+  "description": "Drives Vintage Story terrain from real-world DEM heightmaps via the IWRW core mod. Includes a flattened-landforms override so heightmap data is the sole height source.",
+  "authors": [ "jack" ],
+  "dependencies": {
+    "game": "1.21.0",
+    "iwantrealisticworlds": "1.0.0-dev.1"
+  },
+  "side": "Server"
+}
