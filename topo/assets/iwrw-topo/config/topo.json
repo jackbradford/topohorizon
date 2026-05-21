@@ -7,11 +7,6 @@
   // Basename of the heightmap files.
   "name": "topo",
 
-  // How many VS blocks below sea level the ocean / nodata cells sit. IWRW's
-  // terrain pass auto-fills water in the carved space, so this directly
-  // controls how deep coastal water gets.
-  "oceanDepthBlocks": 10,
-
   // Overrides for the encoder's choices in the sidecar metadata. Leave at
   // null to use the values baked in at encode time. Useful if you want to
   // shift where the heightmap lands in the world or change vertical drama

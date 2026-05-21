@@ -16,13 +16,6 @@ namespace RealisticWorlds.Topo
         /// </summary>
         public string Name { get; set; } = "topo";
 
-        /// <summary>
-        /// How many VS blocks below sea level to place ocean/nodata pixels.
-        /// IWRW's terrain pass auto-fills water for absolute heights below
-        /// sea level, so a value here of 10 gives a 10-block-deep ocean.
-        /// </summary>
-        public int OceanDepthBlocks { get; set; } = 10;
-
         /// <summary>Override the meta's vertical_meters_per_block (null = use meta).</summary>
         public int? VerticalMetersPerBlockOverride { get; set; } = null;
 

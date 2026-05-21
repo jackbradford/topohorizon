@@ -6,7 +6,7 @@ namespace RealisticWorlds.Topo
 {
     /// <summary>
     /// A single fixed feature covering the entire heightmap region.
-    /// Returns absolute heights per column by indexing into the loaded grid.
+    /// Returns absolute heights per column by indexing into the signed grid.
     ///
     /// Lives in a single IWRW plate but its bounding box spans the whole
     /// heightmap, so the core's <c>searchRadius</c> must be large enough for
@@ -19,7 +19,6 @@ namespace RealisticWorlds.Topo
         private readonly int worldOriginZ;
         private readonly int vertM;
         private readonly int seaLevelBlock;
-        private readonly int oceanFloorBlock;
         private readonly BlockPos boundsMin;
         private readonly BlockPos boundsMax;
 
@@ -30,7 +29,6 @@ namespace RealisticWorlds.Topo
             worldOriginZ = config.WorldOriginZOverride ?? map.WorldOriginZ;
             vertM = config.VerticalMetersPerBlockOverride ?? map.VerticalMetersPerBlock;
             seaLevelBlock = config.SeaLevelBlockOverride ?? map.SeaLevelBlock;
-            oceanFloorBlock = Math.Max(1, seaLevelBlock - config.OceanDepthBlocks);
 
             boundsMin = new BlockPos(worldOriginX, 0, worldOriginZ);
             boundsMax = new BlockPos(
@@ -45,17 +43,14 @@ namespace RealisticWorlds.Topo
             int pz = (int)Math.Floor(worldZ) - worldOriginZ;
             if (px < 0 || px >= map.Width || pz < 0 || pz >= map.Height) return null;
 
+            // Signed meters from sea level. Negative = water bed.
             int meters = map.Data[pz * map.Width + px];
 
-            int y;
-            if (meters <= 0)
-            {
-                y = oceanFloorBlock;
-            }
-            else
-            {
-                y = seaLevelBlock + (meters + vertM / 2) / vertM; // integer round
-            }
+            // Single conversion: divide by vertical resolution, rounded.
+            // Math.DivRem-style integer rounding that handles negatives correctly.
+            int y = seaLevelBlock + (meters >= 0
+                ? (meters + vertM / 2) / vertM
+                : -((-meters + vertM / 2) / vertM));
 
             if (y > peakHeight) y = peakHeight;
             if (y < 1) y = 1;
