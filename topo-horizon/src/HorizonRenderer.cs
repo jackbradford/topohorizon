@@ -1,15 +1,16 @@
 using System;
 using Vintagestory.API.Client;
+using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 
 namespace TopoHorizon
 {
     /// <summary>
     /// Builds a coarse triangle mesh from the heightmap at construction time
-    /// and draws it every Opaque-stage frame. Uses a custom GLSL shader so
-    /// we don't fight VS's standard shader's expectations (textures, lighting
-    /// uniforms, etc.) — the shader takes vertex position only and computes
-    /// an elevation-gradient color in the fragment stage.
+    /// and draws it every Opaque-stage frame. Render protocol mirrors the
+    /// engine's own WireframeCube (decompiled VintagestoryLib WireframeCube.cs:54-75):
+    /// separate projectionMatrix + modelViewMatrix uniforms, camera-relative
+    /// translate, explicit depth+blend state.
     /// </summary>
     public class HorizonRenderer : IRenderer
     {
@@ -23,6 +24,7 @@ namespace TopoHorizon
 
         private MeshRef meshRef;
         private IShaderProgram shaderProg;
+        private readonly Matrixf mvMat = new Matrixf();
         private int vertexCount;
         private int triangleCount;
         private int frameCount;
@@ -68,7 +70,9 @@ namespace TopoHorizon
             vertexCount = totalVerts;
             triangleCount = totalIndices / 3;
 
-            var mesh = new MeshData(totalVerts, totalIndices, false)
+            // Tell the ctor we don't want Uv/Rgba/Flags either — keeps the VAO
+            // to just attribute slot 0 (xyz) matching our custom shader.
+            var mesh = new MeshData(totalVerts, totalIndices, false, false, false, false)
             {
                 xyz = new float[totalVerts * 3],
                 Indices = new int[totalIndices],
@@ -101,8 +105,6 @@ namespace TopoHorizon
                     int i1 = i0 + 1;
                     int i2 = i0 + vw;
                     int i3 = i2 + 1;
-                    // CCW winding when viewed from +Y (above), so back-face
-                    // culling won't hide the mesh from a camera looking down.
                     mesh.Indices[ii++] = i0;
                     mesh.Indices[ii++] = i1;
                     mesh.Indices[ii++] = i2;
@@ -115,7 +117,7 @@ namespace TopoHorizon
             meshRef = capi.Render.UploadMesh(mesh);
 
             capi.Logger.Notification(
-                "[TopoHorizon] Mesh: {0}×{1} verts ({2} total, {3} tris) " +
+                "[TopoHorizon] Mesh: {0}x{1} verts ({2} total, {3} tris) " +
                 "at {4} m/vertex, origin ({5},{6}), seaLevel={7}",
                 vw, vh, totalVerts, triangleCount,
                 spacing, worldOriginX, worldOriginZ, seaLevelBlock);
@@ -124,51 +126,34 @@ namespace TopoHorizon
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
             if (meshRef == null || shaderProg == null) return;
+            EntityPlayer entity = capi.World?.Player?.Entity;
+            if (entity == null) return;
 
             frameCount++;
             if (frameCount <= 3)
             {
-                var p = capi.World.Player?.Entity?.Pos;
                 capi.Logger.Notification(
-                    "[TopoHorizon] OnRenderFrame #{0} stage={1} player=({2:F0},{3:F0},{4:F0})",
+                    "[TopoHorizon] OnRenderFrame #{0} stage={1} cameraPos=({2:F0},{3:F0},{4:F0})",
                     frameCount, stage,
-                    p?.X ?? 0, p?.Y ?? 0, p?.Z ?? 0);
+                    entity.CameraPos.X, entity.CameraPos.Y, entity.CameraPos.Z);
             }
 
-            IRenderAPI rpi = capi.Render;
+            mvMat.Identity()
+                 .Set(capi.Render.CameraMatrixOrigin)
+                 .Translate(
+                     worldOriginX - entity.CameraPos.X,
+                     -entity.CameraPos.Y,
+                     worldOriginZ - entity.CameraPos.Z);
 
-            float[] modelMat = Mat4f.Create();
-            Mat4f.Translate(modelMat, modelMat, worldOriginX, 0, worldOriginZ);
-
-            float[] viewMatrix = new float[16];
-            for (int i = 0; i < 16; i++) viewMatrix[i] = (float)rpi.CameraMatrixOrigin[i];
-
-            float[] projMatrix = new float[16];
-            for (int i = 0; i < 16; i++) projMatrix[i] = (float)rpi.CurrentProjectionMatrix[i];
-
-            float[] mvp = Mat4f.Create();
-            Mat4f.Mul(mvp, projMatrix, viewMatrix);
-            Mat4f.Mul(mvp, mvp, modelMat);
-
-            try
-            {
-                IShaderProgram curShader = rpi.CurrentActiveShader;
-                curShader?.Stop();
-
-                shaderProg.Use();
-                rpi.GlToggleBlend(true);
-                shaderProg.UniformMatrix("mvpMatrix", mvp);
-                shaderProg.Uniform("seaLevelBlock", (float)seaLevelBlock);
-                rpi.RenderMesh(meshRef);
-                shaderProg.Stop();
-
-                curShader?.Use();
-            }
-            catch (Exception ex)
-            {
-                if (frameCount == 1)
-                    capi.Logger.Error("[TopoHorizon] Render exception: {0}", ex.Message);
-            }
+            shaderProg.Use();
+            capi.Render.GLEnableDepthTest();
+            capi.Render.GLDepthMask(true);
+            capi.Render.GlToggleBlend(true);
+            shaderProg.UniformMatrix("projectionMatrix", capi.Render.CurrentProjectionMatrix);
+            shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
+            shaderProg.Uniform("seaLevelBlock", (float)seaLevelBlock);
+            capi.Render.RenderMesh(meshRef);
+            shaderProg.Stop();
         }
 
         public void Dispose()
@@ -182,31 +167,23 @@ namespace TopoHorizon
             shaderProg = null;
         }
 
-        // DEBUG vertex shader: emits a fixed clip-space triangle that
-        // covers most of the screen, regardless of input vertex data.
-        // If we don't see magenta after this, our shader pipeline isn't
-        // being used at all by VS for this mesh.
+        // NOTE: shader source is parsed as bytes by VS's GLSL compiler -- keep
+        // it strict ASCII. Multi-byte UTF-8 chars in comments break parsing
+        // ("unexpected end of file" because the comment never terminates).
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
-uniform mat4 mvpMatrix;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
 out float vY;
 void main() {
-    int i = gl_VertexID % 3;
-    if (i == 0) gl_Position = vec4(-0.8, -0.8, 0.0, 1.0);
-    else if (i == 1) gl_Position = vec4(0.8, -0.8, 0.0, 1.0);
-    else gl_Position = vec4(0.0, 0.8, 0.0, 1.0);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(vertex, 1.0);
     vY = vertex.y;
 }
 ";
 
-        // NOTE: shader source is parsed as bytes by VS's GLSL compiler — keep
-        // it strict ASCII. Multi-byte UTF-8 chars in comments break parsing
-        // ("unexpected end of file" because the comment never terminates).
-        // DEBUG: solid magenta. If we see magenta anywhere in the world,
-        // the mesh is rendering and the previous invisibility was a color
-        // issue. If we see nothing, the mesh isn't producing visible
-        // pixels at all (MVP/position bug).
+        // DEBUG: solid magenta to prove the mesh draws in world space.
+        // Once we see magenta hills, swap in the real elevation-gradient color.
         private const string FragmentShaderCode = @"
 #version 330 core
 in float vY;

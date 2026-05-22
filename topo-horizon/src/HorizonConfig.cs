@@ -21,5 +21,14 @@ namespace TopoHorizon
         public int? VerticalMetersPerBlockOverride { get; set; } = null;
         public int? WorldOriginXOverride { get; set; } = null;
         public int? WorldOriginZOverride { get; set; } = null;
+
+        /// <summary>
+        /// Bisect probe: when true, registers a DebugCubeRenderer that draws
+        /// a wireframe cube floating in front of the player. Uses the engine's
+        /// own WireframeCube render pattern. If this draws but the terrain mesh
+        /// doesn't, the bug is in our mesh/shader; if neither draws, the bug
+        /// is upstream of rendering.
+        /// </summary>
+        public bool EnableDebugCube { get; set; } = true;
     }
 }

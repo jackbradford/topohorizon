@@ -16,6 +16,7 @@ namespace TopoHorizon
     {
         private ICoreClientAPI capi;
         private HorizonRenderer renderer;
+        private DebugCubeRenderer debugCube;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
 
@@ -24,6 +25,13 @@ namespace TopoHorizon
             capi = api;
 
             HorizonConfig config = LoadConfig();
+
+            if (config.EnableDebugCube)
+            {
+                debugCube = new DebugCubeRenderer(api);
+                api.Event.RegisterRenderer(debugCube, EnumRenderStage.Opaque);
+                api.Logger.Notification("[TopoHorizon] DebugCubeRenderer registered on Opaque stage");
+            }
 
             string hmDir = api.GetOrCreateDataPath("Heightmaps");
             string binPath = Path.Combine(hmDir, $"{config.Name}.bin");
@@ -55,18 +63,15 @@ namespace TopoHorizon
                 config.Name, map.Width, map.Height, map.BlockSizeMeters);
 
             renderer = new HorizonRenderer(api, map, config);
-            // DEBUG: registering on Ortho stage where the example
-            // ScreenOverlayShaderExample successfully renders a custom shader.
-            // If magenta appears in Ortho but not Opaque, problem is
-            // Opaque-stage-specific.
-            api.Event.RegisterRenderer(renderer, EnumRenderStage.Ortho);
+            api.Event.RegisterRenderer(renderer, EnumRenderStage.Opaque);
 
-            api.Logger.Notification("[TopoHorizon] Renderer registered for Ortho stage (DEBUG)");
+            api.Logger.Notification("[TopoHorizon] Renderer registered for Opaque stage");
         }
 
         public override void Dispose()
         {
             renderer?.Dispose();
+            debugCube?.Dispose();
             base.Dispose();
         }
 
