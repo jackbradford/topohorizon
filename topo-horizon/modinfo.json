@@ -1,0 +1,12 @@
+{
+  "type": "code",
+  "modid": "topohorizon",
+  "name": "Topo Horizon",
+  "version": "0.1.0-dev",
+  "description": "Client-side LOD horizon renderer for Topo heightmaps. Draws a coarse mesh of the loaded heightmap past chunk view distance, so distant terrain (Forest Park ridge from downtown, Mt. Hood on a clear day) is actually visible.",
+  "authors": [ "jack" ],
+  "dependencies": {
+    "game": "1.21.0"
+  },
+  "side": "Client"
+}

@@ -1,0 +1,114 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+
+namespace TopoHorizon
+{
+    /// <summary>
+    /// Client-side entry point. Loads the heightmap, builds the LOD renderer,
+    /// registers it for the Opaque render stage. Silent no-op on the server
+    /// or if the heightmap isn't available — this mod is purely visual.
+    /// </summary>
+    public class HorizonMod : ModSystem
+    {
+        private ICoreClientAPI capi;
+        private HorizonRenderer renderer;
+
+        public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
+
+        public override void StartClientSide(ICoreClientAPI api)
+        {
+            capi = api;
+
+            HorizonConfig config = LoadConfig();
+
+            string hmDir = api.GetOrCreateDataPath("Heightmaps");
+            string binPath = Path.Combine(hmDir, $"{config.Name}.bin");
+            string metaPath = Path.Combine(hmDir, $"{config.Name}.meta.json");
+
+            if (!File.Exists(binPath) || !File.Exists(metaPath))
+            {
+                api.Logger.Warning(
+                    "[TopoHorizon] No heightmap '{0}' in {1} — distant terrain rendering disabled. " +
+                    "Run pipeline/build_heightmap.py to generate it, or change 'name' in topohorizon.json.",
+                    config.Name, hmDir);
+                return;
+            }
+
+            Heightmap map;
+            try
+            {
+                map = Heightmap.Load(binPath, metaPath);
+            }
+            catch (Exception ex)
+            {
+                api.Logger.Error("[TopoHorizon] Failed to load heightmap '{0}': {1}",
+                    config.Name, ex.Message);
+                return;
+            }
+
+            api.Logger.Notification(
+                "[TopoHorizon] Loaded {0}.bin: {1}×{2} blocks @ {3} m/block",
+                config.Name, map.Width, map.Height, map.BlockSizeMeters);
+
+            renderer = new HorizonRenderer(api, map, config);
+            api.Event.RegisterRenderer(renderer, EnumRenderStage.Opaque);
+
+            api.Logger.Notification("[TopoHorizon] Renderer registered for Opaque stage");
+        }
+
+        public override void Dispose()
+        {
+            renderer?.Dispose();
+            base.Dispose();
+        }
+
+        private HorizonConfig LoadConfig()
+        {
+            string configPath = Path.Combine(
+                capi.GetOrCreateDataPath("ModConfig"),
+                "IWantRealisticWorlds",
+                "topohorizon.json");
+
+            string json = null;
+
+            if (File.Exists(configPath))
+            {
+                json = File.ReadAllText(configPath);
+            }
+            else
+            {
+                var asset = capi.Assets.Get(new AssetLocation("topohorizon:config/topohorizon.json"));
+                if (asset != null)
+                {
+                    json = asset.ToText();
+                    Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+                    File.WriteAllText(configPath, json);
+                }
+            }
+
+            if (string.IsNullOrEmpty(json)) return new HorizonConfig();
+
+            json = Regex.Replace(json, @"//.*$", "", RegexOptions.Multiline);
+
+            try
+            {
+                var opts = new JsonSerializerOptions
+                {
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                };
+                return JsonSerializer.Deserialize<HorizonConfig>(json, opts) ?? new HorizonConfig();
+            }
+            catch (Exception ex)
+            {
+                capi.Logger.Error("[TopoHorizon] Config parse error: {0}", ex.Message);
+                return new HorizonConfig();
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+{
+  // Topo Horizon — client-side distant terrain LOD renderer.
+  //
+  // Reads the same .bin + .meta.json files the topo server mod writes,
+  // builds a coarse mesh once at world join, draws it every frame past
+  // chunk view distance.
+
+  // Basename of the heightmap files in VINTAGE_STORY_DATA/Heightmaps/.
+  // Must match what your topo mod loads on the server.
+  "name": "portland",
+
+  // Meters per LOD-mesh vertex. Smaller = more detail + more triangles.
+  // For a 20 km region:
+  //   16 m/vert ≈ 1250×1250 verts (3.1M triangles, looks great, ~50 MB VRAM)
+  //   32 m/vert ≈  625×625  verts (780k triangles, the default)
+  //   64 m/vert ≈  315×315  verts (200k triangles, mild detail loss)
+  "vertexSpacingMeters": 32,
+
+  // Optional: override the meta's sea_level_block. Must match topo's
+  // seaLevelBlockOverride to keep the horizon mesh aligned with real chunks.
+  "seaLevelBlockOverride":          220,
+  "verticalMetersPerBlockOverride": null,
+  "worldOriginXOverride":           501891,
+  "worldOriginZOverride":           501957
+}
