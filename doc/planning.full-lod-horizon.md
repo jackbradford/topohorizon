@@ -327,6 +327,87 @@ coding (use `ildasm` / `dotnet-ildasm` / Rider's decompiler):
   terrain? Probably nothing breaks — we just over-render. Worth flagging
   in mod description.
 
+## Status / what we tried (May 22, 2026 session)
+
+Got as far as: mod loads cleanly, configurable, accepted by VS's network
+sync (after adding `requiredOnServer: false`), reads the heightmap, builds
+a 633×629-vertex mesh from it, registers `IRenderer` with VS, `OnRenderFrame`
+fires successfully every frame, custom GLSL shader compiles.
+
+**Did not get as far as:** any visible pixel on screen from our render.
+Tested with both a real elevation-gradient shader and a debug shader that
+emits a fixed magenta screen-covering triangle. Tested on `Opaque` stage
+and `Ortho` stage. Tested with `currentShader.Stop()` / `Use()` /
+restore pattern (per ScreenOverlayShaderExample). Result: nothing visible.
+
+The most likely root cause is **`MeshData` construction**. Both working
+example mods (`ScreenOverlayShaderExample`, `BackpackRenderer`) build their
+mesh data through helper utilities (`QuadMeshUtil.GetCustomQuadModelData`,
+`TesselatorManager.GetDefaultBlockMesh`) rather than raw field assignment
+like we attempted:
+
+```csharp
+var mesh = new MeshData(totalVerts, totalIndices, false)
+{
+    xyz = new float[totalVerts * 3],
+    Indices = new int[totalIndices],
+    VerticesCount = totalVerts,
+    IndicesCount = totalIndices,
+};
+```
+
+The API DLL's strings include `CustomMeshDataPartByte/Float/Int/Short`,
+`MeshDataPool`, etc., suggesting `MeshData` has internal data-part state
+that raw `.xyz = new float[...]` does not properly initialize. The mesh
+*uploads* (`UploadMesh` returns a `MeshRef`), and `RenderMesh` runs without
+exception, but no pixels reach the screen — consistent with the GPU
+receiving a vertex buffer that doesn't bind correctly to the shader's
+`layout(location = 0)` input.
+
+### Things to try next session
+
+In rough order of likelihood:
+
+1. **Decompile `VintagestoryAPI.dll`** with ILSpy / dnSpy / Rider and read
+   `MeshData`'s constructors, the `xyz`/`Rgba`/`Indices` field semantics,
+   and `UploadMesh`/`RenderMesh` to learn the actual contract. The API
+   has zero documentation for this surface; the DLL is the canonical
+   source.
+2. **Start from a known-working mesh.** Take a `QuadMeshUtil` quad, expand
+   it programmatically into our terrain mesh by adding vertices/indices
+   through whatever method that quad mesh exposes internally. Avoid raw
+   field assignment until we know what the internal `CustomMeshDataPart`
+   bookkeeping needs.
+3. **Look for `AddVertex` / `AddIndices` builder methods on `MeshData`.**
+   Both should exist based on common .NET API patterns; if so, build the
+   mesh through those instead of raw arrays.
+4. **Check whether mesh attributes must be tightly packed in a specific
+   way.** GL VAO setup might require all expected attributes (xyz, uv,
+   rgba, flags) present even if our shader doesn't use them.
+5. **Post to the VS modding Discord/forum** with the diagnostic data:
+   shader compiles, OnRenderFrame fires, RenderMesh returns without
+   exception, no visible pixels. Someone who's built distant-LOD or
+   custom-mesh mods has hit this and knows the answer.
+
+### What's verified working (recoverable when we resume)
+
+- Mod packaging via dotnet build + ZipDirectory MSBuild target
+- ModInfo schema for client-only mod that joins multiplayer servers:
+  ```json
+  "side": "Universal",
+  "requiredOnClient": true,
+  "requiredOnServer": false
+  ```
+  Without `requiredOnServer: false`, VS auto-disables the mod on connect.
+- Client `ModPaths` is set in `clientsettings.json`, NOT controlled by
+  `--dataPath`. Need to sed the absolute paths after relocating a data dir.
+- Shader compilation via `capi.Shader.NewShaderProgram` + `RegisterMemoryShaderProgram`
+- **Strict ASCII required in GLSL source** — multi-byte UTF-8 in comments
+  crashes the compiler ("unexpected end of file" at parse)
+- `IRenderer.OnRenderFrame` fires on registered stages
+- `capi.GetOrCreateDataPath("Heightmaps")` returns a path under `--dataPath`,
+  unlike `ModPaths`
+
 ## References
 
 In-tree:

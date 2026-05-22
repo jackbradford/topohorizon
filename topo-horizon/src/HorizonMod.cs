@@ -55,9 +55,13 @@ namespace TopoHorizon
                 config.Name, map.Width, map.Height, map.BlockSizeMeters);
 
             renderer = new HorizonRenderer(api, map, config);
-            api.Event.RegisterRenderer(renderer, EnumRenderStage.Opaque);
+            // DEBUG: registering on Ortho stage where the example
+            // ScreenOverlayShaderExample successfully renders a custom shader.
+            // If magenta appears in Ortho but not Opaque, problem is
+            // Opaque-stage-specific.
+            api.Event.RegisterRenderer(renderer, EnumRenderStage.Ortho);
 
-            api.Logger.Notification("[TopoHorizon] Renderer registered for Opaque stage");
+            api.Logger.Notification("[TopoHorizon] Renderer registered for Ortho stage (DEBUG)");
         }
 
         public override void Dispose()

@@ -152,11 +152,17 @@ namespace TopoHorizon
 
             try
             {
+                IShaderProgram curShader = rpi.CurrentActiveShader;
+                curShader?.Stop();
+
                 shaderProg.Use();
+                rpi.GlToggleBlend(true);
                 shaderProg.UniformMatrix("mvpMatrix", mvp);
                 shaderProg.Uniform("seaLevelBlock", (float)seaLevelBlock);
                 rpi.RenderMesh(meshRef);
                 shaderProg.Stop();
+
+                curShader?.Use();
             }
             catch (Exception ex)
             {
@@ -176,13 +182,20 @@ namespace TopoHorizon
             shaderProg = null;
         }
 
+        // DEBUG vertex shader: emits a fixed clip-space triangle that
+        // covers most of the screen, regardless of input vertex data.
+        // If we don't see magenta after this, our shader pipeline isn't
+        // being used at all by VS for this mesh.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
 uniform mat4 mvpMatrix;
 out float vY;
 void main() {
-    gl_Position = mvpMatrix * vec4(vertex, 1.0);
+    int i = gl_VertexID % 3;
+    if (i == 0) gl_Position = vec4(-0.8, -0.8, 0.0, 1.0);
+    else if (i == 1) gl_Position = vec4(0.8, -0.8, 0.0, 1.0);
+    else gl_Position = vec4(0.0, 0.8, 0.0, 1.0);
     vY = vertex.y;
 }
 ";
@@ -190,22 +203,17 @@ void main() {
         // NOTE: shader source is parsed as bytes by VS's GLSL compiler — keep
         // it strict ASCII. Multi-byte UTF-8 chars in comments break parsing
         // ("unexpected end of file" because the comment never terminates).
+        // DEBUG: solid magenta. If we see magenta anywhere in the world,
+        // the mesh is rendering and the previous invisibility was a color
+        // issue. If we see nothing, the mesh isn't producing visible
+        // pixels at all (MVP/position bug).
         private const string FragmentShaderCode = @"
 #version 330 core
 in float vY;
 uniform float seaLevelBlock;
 out vec4 outColor;
 void main() {
-    // Elevation gradient: water -> lowland green -> brown -> pale alpine.
-    float h = vY - seaLevelBlock;
-    vec3 color;
-    if (h < 0.0)        color = vec3(0.23, 0.35, 0.59);
-    else if (h <  30.0) color = vec3(0.37, 0.49, 0.27);
-    else if (h < 100.0) color = vec3(0.31, 0.45, 0.22);
-    else if (h < 250.0) color = vec3(0.39, 0.37, 0.22);
-    else if (h < 400.0) color = vec3(0.47, 0.37, 0.25);
-    else                color = vec3(0.73, 0.72, 0.77);
-    outColor = vec4(color, 1.0);
+    outColor = vec4(1.0, 0.0, 1.0, 1.0);
 }
 ";
     }
