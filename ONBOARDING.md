@@ -387,3 +387,22 @@ After connecting, type these in chat. Most need op:
 - **Pixel `0`** in the BIN means "nodata or sea level" — they're
   indistinguishable. Cells in 3DEP coverage gaps and cells at true sea
   level both encode as 0 and render the same way.
+- **Moving / renaming a data dir doesn't rewrite paths inside it.** VS
+  bakes absolute paths into `serverconfig.json` at world-creation time.
+  If you relocate a data dir (e.g. `mv ~/.config/VintagestoryData
+  ~/.config/vs-worlds/portland`) and then launch with the new
+  `--dataPath`, the server will still try to open the *old* paths it
+  saved internally and crash with `Unable to open or create savegame`.
+  `--dataPath` controls where VS looks for the data dir, not what's
+  stored inside. After relocating, grep + edit:
+
+  ```bash
+  grep -n '<old-absolute-path>' new-data-dir/serverconfig.json
+  ```
+
+  Common fields to fix:
+  - `WorldConfig.SaveFileLocation`
+  - `ModPaths` (a list — both relative and absolute entries)
+  - `LogPath` (if you set one explicitly)
+
+  After that the server boots normally on the new path.
