@@ -6,9 +6,10 @@ namespace TopoHorizon
 {
     /// <summary>
     /// Builds a coarse triangle mesh from the heightmap at construction time
-    /// and draws it every Opaque-stage frame. The mesh sits at the same
-    /// world coordinates as the real chunks, so VS's depth buffer naturally
-    /// occludes the LOD where real chunks have rendered already.
+    /// and draws it every Opaque-stage frame. Uses a custom GLSL shader so
+    /// we don't fight VS's standard shader's expectations (textures, lighting
+    /// uniforms, etc.) — the shader takes vertex position only and computes
+    /// an elevation-gradient color in the fragment stage.
     /// </summary>
     public class HorizonRenderer : IRenderer
     {
@@ -21,11 +22,11 @@ namespace TopoHorizon
         private readonly int spacing;
 
         private MeshRef meshRef;
+        private IShaderProgram shaderProg;
         private int vertexCount;
         private int triangleCount;
+        private int frameCount;
 
-        // RenderOrder 0.35 puts us just before vanilla opaque world (around 0.36–0.4),
-        // so real chunks draw on top of us via the depth buffer.
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
 
@@ -39,7 +40,23 @@ namespace TopoHorizon
             vertM = config.VerticalMetersPerBlockOverride ?? map.VerticalMetersPerBlock;
             spacing = Math.Max(1, config.VertexSpacingMeters);
 
+            capi.Event.ReloadShader += LoadShader;
+            LoadShader();
             BuildAndUploadMesh();
+        }
+
+        private bool LoadShader()
+        {
+            shaderProg?.Dispose();
+            shaderProg = capi.Shader.NewShaderProgram();
+            shaderProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+            shaderProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+            shaderProg.VertexShader.Code = VertexShaderCode;
+            shaderProg.FragmentShader.Code = FragmentShaderCode;
+            capi.Shader.RegisterMemoryShaderProgram("topohorizon", shaderProg);
+            bool ok = shaderProg.Compile();
+            capi.Logger.Notification("[TopoHorizon] Shader compile {0}", ok ? "OK" : "FAILED");
+            return ok;
         }
 
         private void BuildAndUploadMesh()
@@ -54,15 +71,11 @@ namespace TopoHorizon
             var mesh = new MeshData(totalVerts, totalIndices, false)
             {
                 xyz = new float[totalVerts * 3],
-                Rgba = new byte[totalVerts * 4],
                 Indices = new int[totalIndices],
-                Flags = new int[totalVerts],
                 VerticesCount = totalVerts,
                 IndicesCount = totalIndices,
             };
 
-            // Vertices in LOCAL coords (relative to worldOriginX/Z, 0). The
-            // model matrix translates the whole mesh into world space.
             int vi = 0;
             for (int z = 0; z < vh; z++)
             {
@@ -71,24 +84,10 @@ namespace TopoHorizon
                 {
                     int px = Math.Min(x * spacing, map.Width - 1);
                     short meters = map.GetMetersAtPixel(px, pz);
-
                     float y = seaLevelBlock + (vertM > 0 ? meters / (float)vertM : meters);
-
                     mesh.xyz[vi * 3 + 0] = px;
                     mesh.xyz[vi * 3 + 1] = y;
                     mesh.xyz[vi * 3 + 2] = pz;
-
-                    var (r, g, b) = ElevationColor(meters);
-                    mesh.Rgba[vi * 4 + 0] = r;
-                    mesh.Rgba[vi * 4 + 1] = g;
-                    mesh.Rgba[vi * 4 + 2] = b;
-                    mesh.Rgba[vi * 4 + 3] = 255;
-
-                    // Flags = 0 (no special vertex flags). Some VS shaders
-                    // read normals from this; we leave at zero and accept
-                    // whatever default lighting falls out.
-                    mesh.Flags[vi] = 0;
-
                     vi++;
                 }
             }
@@ -102,13 +101,14 @@ namespace TopoHorizon
                     int i1 = i0 + 1;
                     int i2 = i0 + vw;
                     int i3 = i2 + 1;
-                    // Two triangles, CCW winding when viewed from above
+                    // CCW winding when viewed from +Y (above), so back-face
+                    // culling won't hide the mesh from a camera looking down.
                     mesh.Indices[ii++] = i0;
-                    mesh.Indices[ii++] = i2;
-                    mesh.Indices[ii++] = i1;
                     mesh.Indices[ii++] = i1;
                     mesh.Indices[ii++] = i2;
+                    mesh.Indices[ii++] = i1;
                     mesh.Indices[ii++] = i3;
+                    mesh.Indices[ii++] = i2;
                 }
             }
 
@@ -116,35 +116,53 @@ namespace TopoHorizon
 
             capi.Logger.Notification(
                 "[TopoHorizon] Mesh: {0}×{1} verts ({2} total, {3} tris) " +
-                "at {4} m/vertex, origin ({5},{6})",
+                "at {4} m/vertex, origin ({5},{6}), seaLevel={7}",
                 vw, vh, totalVerts, triangleCount,
-                spacing, worldOriginX, worldOriginZ);
+                spacing, worldOriginX, worldOriginZ, seaLevelBlock);
         }
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
-            if (meshRef == null) return;
+            if (meshRef == null || shaderProg == null) return;
+
+            frameCount++;
+            if (frameCount <= 3)
+            {
+                var p = capi.World.Player?.Entity?.Pos;
+                capi.Logger.Notification(
+                    "[TopoHorizon] OnRenderFrame #{0} stage={1} player=({2:F0},{3:F0},{4:F0})",
+                    frameCount, stage,
+                    p?.X ?? 0, p?.Y ?? 0, p?.Z ?? 0);
+            }
 
             IRenderAPI rpi = capi.Render;
 
-            // Build model matrix: translate vertices from local (mesh) space
-            // into world space at (worldOriginX, 0, worldOriginZ).
             float[] modelMat = Mat4f.Create();
             Mat4f.Translate(modelMat, modelMat, worldOriginX, 0, worldOriginZ);
 
             float[] viewMatrix = new float[16];
             for (int i = 0; i < 16; i++) viewMatrix[i] = (float)rpi.CameraMatrixOrigin[i];
 
-            IStandardShaderProgram prog = rpi.PreparedStandardShader(
-                worldOriginX, 0, worldOriginZ);
-            prog.ModelMatrix = modelMat;
-            prog.ViewMatrix = viewMatrix;
-            // No texture — mesh uses per-vertex Rgba only.
-            prog.Tex2D = 0;
-            prog.AlphaTest = 0.01f;
+            float[] projMatrix = new float[16];
+            for (int i = 0; i < 16; i++) projMatrix[i] = (float)rpi.CurrentProjectionMatrix[i];
 
-            rpi.RenderMesh(meshRef);
-            prog.Stop();
+            float[] mvp = Mat4f.Create();
+            Mat4f.Mul(mvp, projMatrix, viewMatrix);
+            Mat4f.Mul(mvp, mvp, modelMat);
+
+            try
+            {
+                shaderProg.Use();
+                shaderProg.UniformMatrix("mvpMatrix", mvp);
+                shaderProg.Uniform("seaLevelBlock", (float)seaLevelBlock);
+                rpi.RenderMesh(meshRef);
+                shaderProg.Stop();
+            }
+            catch (Exception ex)
+            {
+                if (frameCount == 1)
+                    capi.Logger.Error("[TopoHorizon] Render exception: {0}", ex.Message);
+            }
         }
 
         public void Dispose()
@@ -154,21 +172,41 @@ namespace TopoHorizon
                 capi.Render.DeleteMesh(meshRef);
                 meshRef = null;
             }
+            shaderProg?.Dispose();
+            shaderProg = null;
         }
 
-        /// <summary>
-        /// Per-vertex color from elevation. Simple step gradient: water →
-        /// lowland green → hills → mountain brown → alpine pale. Refine to
-        /// biome-aware in a later pass.
-        /// </summary>
-        private static (byte r, byte g, byte b) ElevationColor(short m)
-        {
-            if (m <= 0)    return (60,  90,  150);   // water / nodata
-            if (m < 30)    return (95,  125, 70);    // riparian / lowland
-            if (m < 100)   return (80,  115, 55);    // green hills
-            if (m < 250)   return (100, 95,  55);    // wooded mountain
-            if (m < 400)   return (120, 95,  65);    // bare mountain
-            return (185, 180, 195);                  // alpine / snow
-        }
+        private const string VertexShaderCode = @"
+#version 330 core
+layout(location = 0) in vec3 vertex;
+uniform mat4 mvpMatrix;
+out float vY;
+void main() {
+    gl_Position = mvpMatrix * vec4(vertex, 1.0);
+    vY = vertex.y;
+}
+";
+
+        // NOTE: shader source is parsed as bytes by VS's GLSL compiler — keep
+        // it strict ASCII. Multi-byte UTF-8 chars in comments break parsing
+        // ("unexpected end of file" because the comment never terminates).
+        private const string FragmentShaderCode = @"
+#version 330 core
+in float vY;
+uniform float seaLevelBlock;
+out vec4 outColor;
+void main() {
+    // Elevation gradient: water -> lowland green -> brown -> pale alpine.
+    float h = vY - seaLevelBlock;
+    vec3 color;
+    if (h < 0.0)        color = vec3(0.23, 0.35, 0.59);
+    else if (h <  30.0) color = vec3(0.37, 0.49, 0.27);
+    else if (h < 100.0) color = vec3(0.31, 0.45, 0.22);
+    else if (h < 250.0) color = vec3(0.39, 0.37, 0.22);
+    else if (h < 400.0) color = vec3(0.47, 0.37, 0.25);
+    else                color = vec3(0.73, 0.72, 0.77);
+    outColor = vec4(color, 1.0);
+}
+";
     }
 }
