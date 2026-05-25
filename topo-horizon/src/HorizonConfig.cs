@@ -14,8 +14,14 @@ namespace TopoHorizon
         /// </summary>
         public string Name { get; set; } = "portland";
 
-        /// <summary>Meters per LOD-mesh vertex. Sets the coarseness of the mesh.</summary>
-        public int VertexSpacingMeters { get; set; } = 32;
+        /// <summary>
+        /// Meters per LOD-mesh vertex. Sets the coarseness of the mesh.
+        /// Lower = finer silhouette but more GPU memory & build time.
+        /// 16 is ~1.6M verts / ~40MB on a 20km map. 8 is ~6.3M verts / ~150MB.
+        /// Sub-vertex silhouette jitter on rotation goes as ~ spacing / distance,
+        /// so doubling density halves the jitter step size.
+        /// </summary>
+        public int VertexSpacingMeters { get; set; } = 16;
 
         public int? SeaLevelBlockOverride { get; set; } = null;
         public int? VerticalMetersPerBlockOverride { get; set; } = null;
@@ -29,6 +35,6 @@ namespace TopoHorizon
         /// doesn't, the bug is in our mesh/shader; if neither draws, the bug
         /// is upstream of rendering.
         /// </summary>
-        public bool EnableDebugCube { get; set; } = true;
+        public bool EnableDebugCube { get; set; } = false;
     }
 }

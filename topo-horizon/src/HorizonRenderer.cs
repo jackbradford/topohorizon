@@ -170,27 +170,73 @@ namespace TopoHorizon
         // NOTE: shader source is parsed as bytes by VS's GLSL compiler -- keep
         // it strict ASCII. Multi-byte UTF-8 chars in comments break parsing
         // ("unexpected end of file" because the comment never terminates).
+        //
+        // Vertex shader applies natural perspective depth + two adjustments:
+        //
+        //  1. A uniform +bias on clip-space z, so LOD geometry always sits
+        //     slightly behind chunks at the same world position. Without this,
+        //     LOD vertices and chunk surfaces at identical world coords write
+        //     identical depth and z-fight (the bug where the eastern shore got
+        //     occluded by LOD across the river: chunks at ~500m had natural
+        //     depth ~0.9998 and the previous blanket z=0.999*w override gave
+        //     LOD a smaller (closer) depth, so LOD won).
+        //
+        //  2. A min-clamp at 0.99999*w so geometry beyond the original far
+        //     plane (the chunks' far-plane is sized for chunk render distance,
+        //     a few km; our LOD extends 20km) is forced just inside the far
+        //     plane instead of being clipped. Without this, distant peaks
+        //     shrink as you look at them directly (view-space depth maxes when
+        //     looking on-axis, more of the peak gets far-clipped).
+        //
+        // Within the original frustum, depth is natural, so LOD self-occludes
+        // correctly (near LOD covers far LOD). Beyond the original frustum all
+        // LOD shares depth = 0.99999 and z-fights internally; that's tolerable
+        // because nothing else renders out there.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 out float vY;
+out float vCameraDist;
 void main() {
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(vertex, 1.0);
+    vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
+    vec4 clipPos = projectionMatrix * viewPos;
+    clipPos.z += clipPos.w * 0.0001;
+    clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
+    gl_Position = clipPos;
     vY = vertex.y;
+    vCameraDist = length(viewPos.xz);
 }
 ";
 
-        // DEBUG: solid magenta to prove the mesh draws in world space.
-        // Once we see magenta hills, swap in the real elevation-gradient color.
+        // Fragment shader: elevation-gradient color, discard fragments inside
+        // a near-camera ring so the real chunk terrain takes over (no z-fight).
+        // Soft fade-in across the next stretch keeps the seam from being a
+        // hard line.
         private const string FragmentShaderCode = @"
 #version 330 core
 in float vY;
+in float vCameraDist;
 uniform float seaLevelBlock;
 out vec4 outColor;
+
+const float nearCutoff = 256.0;
+const float fadeIn     = 512.0;
+
 void main() {
-    outColor = vec4(1.0, 0.0, 1.0, 1.0);
+    if (vCameraDist < nearCutoff) discard;
+
+    float elev = clamp((vY - seaLevelBlock) / 200.0, 0.0, 1.0);
+    vec3 lowColor  = vec3(0.20, 0.45, 0.18);
+    vec3 midColor  = vec3(0.50, 0.42, 0.22);
+    vec3 highColor = vec3(0.92, 0.94, 0.98);
+    vec3 c = (elev < 0.5)
+        ? mix(lowColor,  midColor,  elev * 2.0)
+        : mix(midColor,  highColor, (elev - 0.5) * 2.0);
+
+    float alpha = smoothstep(nearCutoff, nearCutoff + fadeIn, vCameraDist);
+    outColor = vec4(c, alpha);
 }
 ";
     }
