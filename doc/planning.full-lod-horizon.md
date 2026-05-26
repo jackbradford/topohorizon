@@ -303,14 +303,34 @@ input is the part that changes from here on.
 
 ### Phase 1 — Summary capture (server-side)
 
-- Pin down the on-disk summary format (start with `(height,
-  surfaceBlockId)` 4×4 per chunk; iterate if it falls short).
-- Hook `IServerEvents.ChunkColumnLoaded` / similar for chunk-gen capture.
-- Hook block-change events for live invalidation.
-- Persist to a sibling cache file (`<world>/topo-horizon.lod`) — sparse,
-  mmap-friendly layout indexed by `(chunkX, chunkZ)`.
-- Sanity-check: fresh world, walk a few chunks, dump the cache and verify
-  it matches what the player sees.
+- New ModSystem `HorizonServerMod` in the same `topo-horizon` project,
+  `ShouldLoad` server-only.
+- Hook `sapi.Event.ChunkDirty` (inherited from `IEventAPI`). Single
+  event covers all three cases via `EnumChunkDirtyReason`:
+  - `NewlyCreated` / `NewlyLoaded` — initial summary write.
+  - `MarkedDirty` — invalidate + recompute. Fires for player edits,
+    explosions, fluid spread, plant growth — every path through
+    `ServerWorldMap.MarkChunkDirty`. (Threading: main server thread,
+    verified in `ServerWorldMap.cs:307-317`.)
+- Coalesce dirty events: stash chunk coords in a `HashSet`, drain on a
+  short timer (start with 100 ms) so a tick with many block changes per
+  chunk recomputes that chunk's summary once.
+- Sample 4×4 per chunk using `chunk.MapChunk.RainHeightMap`
+  (precomputed `ushort[32*32]` of top non-rain-permeable block Y).
+  Block IDs via `sapi.World.BlockAccessor.GetBlockId(pos)`.
+- Persist as a single binary file at
+  `sapi.GetOrCreateDataPath("topo-horizon/" + sapi.WorldManager.SaveGame.SavegameIdentifier) + "/summary.lod"`.
+  (VS's public API doesn't expose the savegame's own directory, so we
+  namespace by `SavegameIdentifier` GUID under the VS data dir instead
+  of literally adjacent to the `.vcdbs`. Same per-world isolation, no
+  save-file bloat, dumpable with `xxd`.)
+- Format v1: 16 B header (magic + version + count), then records of
+  `[chunkX:int, chunkZ:int, heights:16×ushort, ids:16×int]` (104 B
+  each). Whole-file rewrite on `GameWorldSave`. Load on
+  `SaveGameLoaded`.
+- Verification: in-game chat command `/topohorizon dumpsummary <cx> <cz>`
+  prints the 4×4 heights + block IDs for one chunk so we can eyeball
+  against what the world actually shows.
 
 ### Phase 2 — Summary → mesh, on the client
 

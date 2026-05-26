@@ -162,6 +162,49 @@ change a mod, or VS will keep loading the previously-extracted version.
 installed in the client's `Mods/` directory — see "Running the VS client"
 below.
 
+#### Per-world deploy (Pattern A workflow)
+
+If you're using per-world data dirs (see [Multiple worlds → Pattern A](#pattern-a-separate-data-dirs-per-world-recommended)),
+`$VINTAGE_STORY_DATA` is not the server's data dir for the world you're
+actually running. Replace it with the world-specific path.
+
+The Portland world lives at `~/.config/vs-worlds/portland/`, so the
+canonical deploy + cache-clear there is:
+
+```bash
+# topo-horizon (worldgen + LOD)
+cp /tmp/TopoHorizon_v0.1.0-dev.zip ~/.config/vs-worlds/portland/Mods/ \
+  && rm -rf ~/.config/vs-worlds/portland/Cache/unpack/TopoHorizon*
+
+# topo (server-side worldgen) — same pattern
+cp /tmp/Topo_v0.1.0-dev.zip ~/.config/vs-worlds/portland/Mods/ \
+  && rm -rf ~/.config/vs-worlds/portland/Cache/unpack/Topo*
+```
+
+Staging via `/tmp` is the standard cross-user handoff (the repo lives
+under `dev` at `/home/dev/var/repos/vs/` which is `drwx------`; the
+`jack` user, who runs the VS client, can only see files staged in
+world-readable locations like `/tmp`).
+
+For server deploy as `dev`, copy straight from the build output:
+
+```bash
+cp /home/dev/var/repos/vs/topo-horizon/bin/Release/TopoHorizon_v0.1.0-dev.zip \
+   ~/.config/vs-worlds/portland/Mods/
+rm -rf ~/.config/vs-worlds/portland/Cache/unpack/TopoHorizon*
+```
+
+For client deploy (as `jack`, after `dev` has staged the zip in `/tmp`):
+
+```bash
+cp /tmp/TopoHorizon_v0.1.0-dev.zip ~/.config/VintagestoryData/Mods/
+rm -rf ~/.config/VintagestoryData/Cache/unpack/TopoHorizon*
+```
+
+(The client uses its own data dir at `~/.config/VintagestoryData/`,
+unrelated to the per-world server dirs — the client doesn't care which
+world it connects to; the server does.)
+
 ---
 
 ## Generating a heightmap
