@@ -30,6 +30,14 @@ Hard constraints:
    target bbox ahead of time (offline batch), then served from disk. The
    LOD layer captures summaries for those pre-generated chunks the same
    way it would for chunks generated during play.
+4. **Two independent, user-configurable distance settings.** Vanilla VS
+   already exposes a render-distance knob (`MaxChunkRadius`) controlling
+   how far full-fidelity chunks load. `topo-horizon` adds a separate
+   `LodChunkRadius` setting controlling how far the LOD layer extends.
+   Both are configured independently. The LOD radius must be strictly
+   greater than the vanilla radius (the LOD only shows past where chunks
+   stop); if a user sets it lower, clamp to `MaxChunkRadius + 1` at
+   startup and warn. Units: chunks, for symmetry with VS.
 
 What this excludes:
 
@@ -268,6 +276,13 @@ canonical source pointers live in `doc/notes.custom-mesh-rendering.md`.
   `MeshRef` per tile.
 - **Pyramid levels:** 2×, 4×, 8×, 16×, 32× chunk spacing. Tile picks a
   level by camera distance.
+- **Distance settings.** Two independent user knobs, both in chunks:
+  - VS's `MaxChunkRadius` (`serverconfig.json`, already exists) — how
+    far full-fidelity chunks render.
+  - `LodChunkRadius` (new, in `HorizonConfig`) — how far the LOD layer
+    renders past the vanilla chunks. **Default: 256 chunks** (≈ 8 km at
+    VS's 32 m chunk spacing). Clamped to `MaxChunkRadius + 1` at
+    startup if the user sets it lower, with a warning logged.
 - **Pre-gen for Portland:** bbox-driven server admin command,
   idempotent, resumable.
 
@@ -326,9 +341,13 @@ input is the part that changes from here on.
 
 ### Phase 5 — Streaming + culling
 
-- Maintain a resident working set of tile meshes around the camera.
+- Wire up the `LodChunkRadius` config knob. At startup, validate against
+  VS's `MaxChunkRadius` (clamp + warn if `LodChunkRadius <=
+  MaxChunkRadius`); this is the bound the rest of this phase uses.
+- Maintain a resident working set of tile meshes around the camera out
+  to `LodChunkRadius`.
 - Frustum-cull off-screen tiles per frame.
-- Evict tiles past max LOD distance to bound GPU memory.
+- Evict tiles past `LodChunkRadius` to bound GPU memory.
 - Trigger upload/rebuild as the camera crosses tile boundaries.
 
 ### Phase 6 — Pre-generation tool
