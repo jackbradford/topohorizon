@@ -1,9 +1,18 @@
-# Vintage Story Topo Mod — Onboarding
+# Vintage Story Topo Mods — Onboarding
 
-A mod for Vintage Story 1.21.x that drives world generation from real-world DEM
-heightmaps via the IWRW core. This document covers the development environment,
-the build/run loop, generating heightmaps, configuring worlds, and the moving
-parts you'll touch most often.
+Two mods for Vintage Story 1.21.x:
+
+- **`topo`** — server-side worldgen, drives terrain from real-world DEM
+  heightmaps via the IWRW core.
+- **`topo-horizon`** — Universal (client+server), Distant-Horizons-style
+  LOD renderer for distant terrain. Phase 0 prototype renders a coarse
+  DEM-derived mesh; long-term direction is per-chunk summaries from real
+  generated block content. See `doc/planning.full-lod-horizon.md` for
+  goals and roadmap.
+
+This document covers the development environment, the build/run loop,
+generating heightmaps, configuring worlds, and the moving parts you'll
+touch most often.
 
 ---
 
@@ -11,7 +20,7 @@ parts you'll touch most often.
 
 ```
 .
-├── topo/                                             the mod itself
+├── topo/                                             worldgen mod (server-side)
 │   ├── Topo.csproj                                   .NET 8, builds RealisticWorlds.Topo.dll
 │   ├── modinfo.json                                  modid=topo, depends on iwantrealisticworlds
 │   ├── src/
@@ -23,9 +32,21 @@ parts you'll touch most often.
 │   └── assets/
 │       ├── game/worldgen/landforms.json              flattens vanilla landforms
 │       └── iwrw-topo/config/topo.json                bundled default config
+├── topo-horizon/                                     LOD renderer mod (Universal)
+│   ├── TopoHorizon.csproj                            .NET 8, builds TopoHorizon.dll
+│   ├── modinfo.json                                  modid=topohorizon, requiredOnServer:false
+│   └── src/
+│       ├── HorizonMod.cs                             ModSystem entry point
+│       ├── HorizonConfig.cs                          user config schema
+│       ├── HorizonRenderer.cs                        IRenderer; builds + draws LOD mesh
+│       ├── DebugCubeRenderer.cs                      known-good wireframe-cube bisect probe
+│       └── Heightmap.cs                              loader (copied from topo for Phase 0)
 ├── pipeline/
 │   ├── build_heightmap.py                            DEM → .bin + .png + .meta.json
 │   └── .venv/                                        Python deps (gitignored)
+├── doc/
+│   ├── notes.custom-mesh-rendering.md                VS custom-mesh rendering reference
+│   └── planning.full-lod-horizon.md                  topo-horizon goals + roadmap
 ├── reference/                                        upstream clones (gitignored)
 │   ├── iwrw/
 │   └── vsmodexamples/
@@ -99,6 +120,8 @@ and is referenced by `topo/Topo.csproj` as a sibling `<ProjectReference>`.
 
 ## Build loop
 
+### `topo` (worldgen)
+
 ```bash
 cd topo
 dotnet build -c Release
@@ -108,18 +131,36 @@ Produces:
 - `bin/Release/net8.0/RealisticWorlds.Topo.dll` (the mod binary)
 - `bin/Release/Topo_v0.1.0-dev.zip` (deployable mod package)
 
+### `topo-horizon` (LOD renderer)
+
+```bash
+cd topo-horizon
+dotnet build -c Release
+```
+
+Produces:
+- `bin/Release/net8.0/TopoHorizon.dll`
+- `bin/Release/TopoHorizon_v0.1.0-dev.zip`
+
 ### Deploy to VS
 
 ```bash
-cp topo/bin/Release/Topo_v0.1.0-dev.zip $VINTAGE_STORY_DATA/Mods/
+cp topo/bin/Release/Topo_v0.1.0-dev.zip                $VINTAGE_STORY_DATA/Mods/
+cp topo-horizon/bin/Release/TopoHorizon_v0.1.0-dev.zip $VINTAGE_STORY_DATA/Mods/
 rm -rf $VINTAGE_STORY_DATA/Cache/unpack/Topo*
+rm -rf $VINTAGE_STORY_DATA/Cache/unpack/TopoHorizon*
 ```
 
 The IWRW Core zip also needs to be deployed once. Build it the same way from
 `reference/iwrw/IWantRealisticWorlds - Core/`, copy to `Mods/`.
 
-**Important:** clear `Cache/unpack/Topo*` whenever you change the mod, or VS
-will keep loading the previously-extracted version.
+**Important:** clear the matching `Cache/unpack/...` directory whenever you
+change a mod, or VS will keep loading the previously-extracted version.
+
+`topo` is server-side only; `topo-horizon` is Universal
+(`requiredOnClient: true`, `requiredOnServer: false`), so it must also be
+installed in the client's `Mods/` directory — see "Running the VS client"
+below.
 
 ---
 
@@ -213,15 +254,23 @@ bypasses the save handler.
 
 ## Running the VS client
 
-The client needs a real VS account (the server doesn't). It also needs the
-**IWRW Core** mod installed even though that mod is "Universal" — without
-the assembly the client refuses to connect because it can't load shared
-code referenced by `topo`. The `topo` mod itself is server-side only.
+The client needs a real VS account (the server doesn't). Mods to install
+on the client:
+
+- **IWRW Core** — required. Universal, but without the assembly on the
+  client side the client refuses to connect because it can't load shared
+  code referenced by `topo`.
+- **`topo-horizon`** — required if you want the distant-LOD view.
+  Universal mod with `requiredOnServer: false`, so the server tolerates
+  clients that lack it, but to actually see the LOD mesh the client
+  needs the zip.
+- **`topo`** itself is server-side only; do not deploy it on the client.
 
 ```bash
 # As jack:
 mkdir -p ~/.config/VintagestoryData/Mods
-cp /tmp/IWRW-Core_v1.0.0-dev.1.zip ~/.config/VintagestoryData/Mods/
+cp /tmp/IWRW-Core_v1.0.0-dev.1.zip          ~/.config/VintagestoryData/Mods/
+cp /tmp/TopoHorizon_v0.1.0-dev.zip          ~/.config/VintagestoryData/Mods/
 # (Stage via /tmp because /home/dev is drwx------)
 
 cd ~/.local/share/vintagestory   # or wherever you installed it
