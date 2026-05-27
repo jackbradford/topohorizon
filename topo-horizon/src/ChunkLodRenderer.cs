@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -6,55 +7,62 @@ using Vintagestory.API.MathTools;
 namespace TopoHorizon
 {
     /// <summary>
-    /// Phase 2 renderer: builds a single triangle mesh from the per-chunk
-    /// LOD summaries received over the network into HorizonClientStoreMod.
-    /// Rebuilt whenever a new batch arrives. Per-chunk 4x4 grid; no
-    /// inter-chunk stitching in v1 (visible 7-block gaps at chunk borders
-    /// — fix in a Phase 2 polish pass).
+    /// Per-tile LOD renderer. The store of per-chunk summaries is partitioned
+    /// into TileSize×TileSize-chunk tiles, each with its own MeshRef. A chunk
+    /// update touches at most 4 tiles (own + W/S/SW neighbors when on a tile
+    /// boundary), each tile rebuild is a tiny VBO instead of the whole world.
+    /// Replaces the previous whole-mesh rebuild that crashed the amdgpu
+    /// driver during long LOD-ring fills (2026-05-27 incident).
     ///
-    /// Render protocol mirrors HorizonRenderer (camera-relative MV, depth
-    /// bias to lose to real chunks, far-plane clamp, near fade-in).
+    /// Global-grid stitching from b50db01 is preserved: each tile additionally
+    /// pulls in its N/E/NE skirt chunks, so cells crossing a tile boundary are
+    /// emitted by the tile to the SW with no visible gap.
+    ///
+    /// Render protocol unchanged from v2 — camera-relative MV (origin-relative
+    /// vertices to keep fp32 well-behaved), depth bias, far-plane clamp,
+    /// near fade-in. See doc/notes.custom-mesh-rendering.md.
     /// </summary>
     public class ChunkLodRenderer : IRenderer
     {
-        private const int N = LodSummary.SamplesPerAxis;
+        private const int N = LodSummary.SamplesPerAxis;     // 4
         private const int InChunkBase = 4;
         private const int InChunkStep = 8;
+
+        // 16 chunks/axis = 256 chunks/tile. At full Phase 5 LOD radius (256),
+        // ~1024 tiles, each ~4k verts (~50 KB VBO) — well below any size the
+        // amdgpu MES has trouble freeing while a draw is in flight.
+        private const int TileSize = 16;
+
+        private const int HeightCap = 4096;
+
+        // Per-frame rebuild budget. With server-side budget at 10 chunks/sec
+        // and each chunk dirtying up to 4 tiles, worst case is 40 dirty tiles
+        // per second. At 60 fps that's <1 rebuild/frame on average — this cap
+        // just bounds spike behavior during initial flood.
+        private const int MaxTileRebuildsPerFrame = 4;
 
         private readonly ICoreClientAPI capi;
         private readonly HorizonClientStoreMod store;
 
-        // Mesh origin: vertices are stored as (worldX - originX, Y, worldZ -
-        // originZ) so the values stay near 0 instead of 500_000+. This is
-        // load-bearing — fp32 on the GPU loses several blocks of precision
-        // when subtracting two large camera-relative coords, which breaks
-        // length(viewPos.xz) and therefore the near-camera discard. Phase 0
-        // uses the same trick (heightmap origin). Origin is set on first
-        // arrival of summaries and stays put — Portland fits in ±15 km of
-        // its centre, well within fp32's usable range.
+        // Mesh-wide origin: tile vertices are stored as (worldX - originX, Y,
+        // worldZ - originZ) so fp32 GPU math stays well-behaved. Set once on
+        // first arrival of any summary and stays put — Portland fits within
+        // ±20 km of the chosen origin.
         private double originX;
         private double originZ;
         private bool originSet;
 
-        private MeshRef meshRef;
         private IShaderProgram shaderProg;
         private readonly Matrixf mvMat = new Matrixf();
-        private bool dirty = true;
 
-        // Throttle whole-mesh rebuilds: during LOD-ring fill the server can
-        // push batches several times per second, and the current renderer
-        // does a full DeleteMesh + UploadMesh on every batch. Sustained
-        // delete/upload churn correlated with amdgpu TCP page faults
-        // (driver use-after-free between in-flight draw and buffer free)
-        // and eventually a full SMU/MES lockup that took the system down on
-        // 2026-05-27 — see doc/planning.full-lod-horizon.md. Coalesce to at
-        // most one rebuild per RebuildThrottleSeconds. The first batch
-        // rebuilds immediately (timeSinceRebuild starts at +inf).
-        // Per-tile MeshRef refactor is the proper fix; this is a fast
-        // mitigation. Hard-coded for now; promote to HorizonConfig in
-        // Phase 6 if the value needs tuning.
-        private const float RebuildThrottleSeconds = 1.0f;
-        private float timeSinceRebuild = float.PositiveInfinity;
+        private class TileEntry
+        {
+            public int TX, TZ;
+            public MeshRef Ref;
+            public bool Dirty;
+        }
+
+        private readonly Dictionary<(int TX, int TZ), TileEntry> tiles = new();
 
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
@@ -67,7 +75,7 @@ namespace TopoHorizon
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
 
-            store.SummaryUpdated += _ => dirty = true;
+            store.SummaryUpdated += OnSummaryUpdated;
         }
 
         private bool LoadShader()
@@ -84,20 +92,55 @@ namespace TopoHorizon
             return ok;
         }
 
-        private void RebuildMesh()
+        private void OnSummaryUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
-            int chunkCount = store.Count;
-            if (chunkCount == 0)
-            {
-                if (meshRef != null) { capi.Render.DeleteMesh(meshRef); meshRef = null; }
-                return;
-            }
+            foreach (var (cx, cz) in keys) MarkDirty(cx, cz);
+        }
 
-            // Pick a mesh origin once: the first chunk's world position rounded
-            // to a chunk boundary. Stable across rebuilds so existing vertex
-            // values remain valid; sized to keep relative coords in the ±20 km
-            // range where fp32 is well-behaved.
-            if (!originSet)
+        private void MarkDirty(int cx, int cz)
+        {
+            int tx = ChunkToTile(cx);
+            int tz = ChunkToTile(cz);
+            GetOrCreate(tx, tz).Dirty = true;
+
+            // If the chunk sits on its tile's W or S boundary chunk row, it
+            // also belongs to the next-door tile's E/N skirt — that tile's
+            // boundary cells reach into our chunk for their NE corners.
+            bool onWest  = Mod(cx, TileSize) == 0;
+            bool onSouth = Mod(cz, TileSize) == 0;
+            if (onWest)             GetOrCreate(tx - 1, tz).Dirty = true;
+            if (onSouth)            GetOrCreate(tx, tz - 1).Dirty = true;
+            if (onWest && onSouth)  GetOrCreate(tx - 1, tz - 1).Dirty = true;
+        }
+
+        private TileEntry GetOrCreate(int tx, int tz)
+        {
+            var key = (tx, tz);
+            if (!tiles.TryGetValue(key, out var tile))
+            {
+                tile = new TileEntry { TX = tx, TZ = tz, Dirty = true };
+                tiles[key] = tile;
+            }
+            return tile;
+        }
+
+        // Floor-divide so negative chunk coords (south/west of world origin)
+        // map to the correct tile.
+        private static int ChunkToTile(int c) =>
+            c >= 0 ? c / TileSize : -((-c + TileSize - 1) / TileSize);
+
+        private static int Mod(int a, int b)
+        {
+            int r = a % b;
+            return r < 0 ? r + b : r;
+        }
+
+        public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
+        {
+            // Set the mesh-wide origin the first time we have any data — must
+            // happen before any tile rebuild since vertex coords are
+            // origin-relative.
+            if (!originSet && store.Count > 0)
             {
                 foreach (var kvp in store.Map)
                 {
@@ -107,137 +150,25 @@ namespace TopoHorizon
                 }
                 originSet = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] ChunkLodRenderer v2 (precision-fix) mesh origin set to ({0:F0}, {1:F0})",
+                    "[TopoHorizon] ChunkLodRenderer v3 (per-tile) mesh origin set to ({0:F0}, {1:F0})",
                     originX, originZ);
             }
+            if (!originSet) return;
 
-            // Sample positions globally form a uniform 8-block grid offset by
-            // 4 (positions ..4, 12, 20, 28, 36, 44, ...). We can index a
-            // sample by (globalSampleX, globalSampleZ) = (chunkX*N + sampleX,
-            // chunkZ*N + sampleZ) and triangulate the global grid as one
-            // continuous mesh — adjacent chunks' edge samples become triangle
-            // corners just like internal ones, with no per-chunk fan
-            // discontinuity. Cells with any corner missing (edge of loaded
-            // area) just don't emit triangles; the alpha-fade hides those.
-            int vertsPerChunk = N * N;
-            int totalVerts = chunkCount * vertsPerChunk;
-            // Worst-case index count: every vertex is the lower-left corner of
-            // a cell. 2 tris * 3 indices = 6 per cell. Real count is lower
-            // because actual edge vertices have no upper/right neighbor; we
-            // set IndicesCount to the real count after the grid walk.
-            int maxIndices = totalVerts * 6;
-
-            var mesh = new MeshData(totalVerts, maxIndices, withNormals: false, withUv: false, withRgba: true, withFlags: false)
+            int rebuilt = 0;
+            foreach (var tile in tiles.Values)
             {
-                xyz = new float[totalVerts * 3],
-                Rgba = new byte[totalVerts * 4],
-                Indices = new int[maxIndices],
-                VerticesCount = totalVerts,
-                IndicesCount = 0,
-            };
-
-            // (globalSampleX, globalSampleZ) -> vertex index in mesh arrays.
-            var vertexAt = new System.Collections.Generic.Dictionary<(int gx, int gz), int>(totalVerts);
-
-            int vi = 0;
-            foreach (var kvp in store.Map)
-            {
-                int cx = kvp.Key.X;
-                int cz = kvp.Key.Z;
-                var summary = kvp.Value;
-
-                // Defense against pre-existing bogus heights persisted by an
-                // older build before the server-side filter landed. Anything
-                // above this cap (well above any reasonable MapSizeY) is a
-                // RainHeightMap underflow sentinel; substitute the chunk's
-                // mean valid height so it doesn't render as a sky spike.
-                int heightCap = 4096;
-                int chunkValid = 0;
-                int chunkSum = 0;
-                for (int s = 0; s < N * N; s++)
-                {
-                    if (summary.Heights[s] < heightCap) { chunkValid++; chunkSum += summary.Heights[s]; }
-                }
-                int chunkFallback = chunkValid > 0 ? chunkSum / chunkValid : 128;
-
-                for (int sz = 0; sz < N; sz++)
-                {
-                    int worldZ = cz * 32 + InChunkBase + sz * InChunkStep;
-                    int gz = cz * N + sz;
-                    for (int sx = 0; sx < N; sx++)
-                    {
-                        int worldX = cx * 32 + InChunkBase + sx * InChunkStep;
-                        int gx = cx * N + sx;
-                        int s = sz * N + sx;
-                        int y = summary.Heights[s] < heightCap ? summary.Heights[s] : chunkFallback;
-                        int blockId = summary.SurfaceBlockIds[s];
-
-                        // Store origin-relative — keeps values near 0 for fp32 GPU math.
-                        mesh.xyz[vi * 3 + 0] = (float)(worldX - originX);
-                        mesh.xyz[vi * 3 + 1] = y;
-                        mesh.xyz[vi * 3 + 2] = (float)(worldZ - originZ);
-
-                        ColorFor(blockId, out byte r, out byte g, out byte b);
-                        mesh.Rgba[vi * 4 + 0] = r;
-                        mesh.Rgba[vi * 4 + 1] = g;
-                        mesh.Rgba[vi * 4 + 2] = b;
-                        mesh.Rgba[vi * 4 + 3] = 255;
-
-                        vertexAt[(gx, gz)] = vi;
-                        vi++;
-                    }
-                }
+                if (!tile.Dirty) continue;
+                RebuildTile(tile);
+                rebuilt++;
+                if (rebuilt >= MaxTileRebuildsPerFrame) break;
             }
 
-            // Second pass: triangulate by global grid. For each populated
-            // sample, treat it as the (gx, gz) corner of a cell and emit two
-            // triangles if all four corners exist in the dictionary.
-            int ii = 0;
-            foreach (var entry in vertexAt)
-            {
-                int gx = entry.Key.gx;
-                int gz = entry.Key.gz;
-                int i00 = entry.Value;
-                if (vertexAt.TryGetValue((gx + 1, gz), out int i10)
-                    && vertexAt.TryGetValue((gx, gz + 1), out int i01)
-                    && vertexAt.TryGetValue((gx + 1, gz + 1), out int i11))
-                {
-                    mesh.Indices[ii++] = i00;
-                    mesh.Indices[ii++] = i10;
-                    mesh.Indices[ii++] = i01;
-                    mesh.Indices[ii++] = i10;
-                    mesh.Indices[ii++] = i11;
-                    mesh.Indices[ii++] = i01;
-                }
-            }
-            mesh.IndicesCount = ii;
-
-            if (meshRef != null) capi.Render.DeleteMesh(meshRef);
-            meshRef = capi.Render.UploadMesh(mesh);
-            dirty = false;
-
-            capi.Logger.Notification(
-                "[TopoHorizon] ChunkLOD mesh rebuilt: {0} chunks, {1} verts, {2} tris (global-grid triangulation)",
-                chunkCount, totalVerts, ii / 3);
-        }
-
-        public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
-        {
-            timeSinceRebuild += deltaTime;
-            if (dirty && timeSinceRebuild >= RebuildThrottleSeconds)
-            {
-                RebuildMesh();
-                timeSinceRebuild = 0f;
-            }
-            if (meshRef == null || shaderProg == null) return;
+            if (shaderProg == null) return;
 
             EntityPlayer entity = capi.World?.Player?.Entity;
             if (entity == null) return;
 
-            // Vertices are stored origin-relative. Translate by
-            // (origin - cam) so the GPU receives small camera-relative
-            // values; the (large - large) subtraction happens here in
-            // doubles, not on the GPU in fp32.
             mvMat.Identity()
                  .Set(capi.Render.CameraMatrixOrigin)
                  .Translate(
@@ -251,22 +182,127 @@ namespace TopoHorizon
             capi.Render.GlToggleBlend(true);
             shaderProg.UniformMatrix("projectionMatrix", capi.Render.CurrentProjectionMatrix);
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
-            capi.Render.RenderMesh(meshRef);
+            foreach (var tile in tiles.Values)
+            {
+                if (tile.Ref != null) capi.Render.RenderMesh(tile.Ref);
+            }
             shaderProg.Stop();
+        }
+
+        private void RebuildTile(TileEntry tile)
+        {
+            // Walk body chunks plus 1-chunk N/E/NE skirt. Skirt provides the
+            // NE corner samples for cells whose SW corner sits on the body's
+            // upper/right edge — preserves global-grid stitching across tile
+            // boundaries.
+            int bodyChunkX0 = tile.TX * TileSize;
+            int bodyChunkX1 = bodyChunkX0 + TileSize;
+            int bodyChunkZ0 = tile.TZ * TileSize;
+            int bodyChunkZ1 = bodyChunkZ0 + TileSize;
+
+            var verts   = new List<float>(TileSize * TileSize * N * N * 3);
+            var colors  = new List<byte>(TileSize * TileSize * N * N * 4);
+            var vertexAt = new Dictionary<(int gx, int gz), int>();
+
+            for (int cx = bodyChunkX0; cx <= bodyChunkX1; cx++)
+            {
+                for (int cz = bodyChunkZ0; cz <= bodyChunkZ1; cz++)
+                {
+                    if (!store.TryGet(cx, cz, out var summary)) continue;
+
+                    int chunkFallback = ComputeChunkFallback(summary);
+                    for (int sz = 0; sz < N; sz++)
+                    {
+                        int worldZ = cz * 32 + InChunkBase + sz * InChunkStep;
+                        int gz = cz * N + sz;
+                        for (int sx = 0; sx < N; sx++)
+                        {
+                            int s = sz * N + sx;
+                            int worldX = cx * 32 + InChunkBase + sx * InChunkStep;
+                            int gx = cx * N + sx;
+                            int y = summary.Heights[s] < HeightCap ? summary.Heights[s] : chunkFallback;
+                            int blockId = summary.SurfaceBlockIds[s];
+
+                            int idx = verts.Count / 3;
+                            verts.Add((float)(worldX - originX));
+                            verts.Add(y);
+                            verts.Add((float)(worldZ - originZ));
+
+                            ColorFor(blockId, out byte r, out byte g, out byte b);
+                            colors.Add(r); colors.Add(g); colors.Add(b); colors.Add(255);
+
+                            vertexAt[(gx, gz)] = idx;
+                        }
+                    }
+                }
+            }
+
+            // Cells whose SW corner (gx, gz) maps to a body chunk emit
+            // triangles. Skirt-only cells (SW corner in the skirt chunks)
+            // belong to the next-door tile and are skipped here.
+            int bodyGx0 = bodyChunkX0 * N;
+            int bodyGx1 = bodyChunkX1 * N;
+            int bodyGz0 = bodyChunkZ0 * N;
+            int bodyGz1 = bodyChunkZ1 * N;
+
+            var indices = new List<int>(vertexAt.Count * 6);
+            foreach (var (key, i00) in vertexAt)
+            {
+                var (gx, gz) = key;
+                if (gx < bodyGx0 || gx >= bodyGx1 || gz < bodyGz0 || gz >= bodyGz1) continue;
+                if (!vertexAt.TryGetValue((gx + 1, gz),     out int i10)) continue;
+                if (!vertexAt.TryGetValue((gx,     gz + 1), out int i01)) continue;
+                if (!vertexAt.TryGetValue((gx + 1, gz + 1), out int i11)) continue;
+                indices.Add(i00); indices.Add(i10); indices.Add(i01);
+                indices.Add(i10); indices.Add(i11); indices.Add(i01);
+            }
+
+            if (vertexAt.Count == 0 || indices.Count == 0)
+            {
+                if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
+                tile.Dirty = false;
+                return;
+            }
+
+            int vertCount = verts.Count / 3;
+            var mesh = new MeshData(vertCount, indices.Count, withNormals: false, withUv: false, withRgba: true, withFlags: false)
+            {
+                xyz = verts.ToArray(),
+                Rgba = colors.ToArray(),
+                Indices = indices.ToArray(),
+                VerticesCount = vertCount,
+                IndicesCount = indices.Count,
+            };
+
+            if (tile.Ref != null) capi.Render.DeleteMesh(tile.Ref);
+            tile.Ref = capi.Render.UploadMesh(mesh);
+            tile.Dirty = false;
+        }
+
+        private int ComputeChunkFallback(LodSummary summary)
+        {
+            int valid = 0, sum = 0;
+            for (int s = 0; s < N * N; s++)
+            {
+                if (summary.Heights[s] < HeightCap) { valid++; sum += summary.Heights[s]; }
+            }
+            return valid > 0 ? sum / valid : 128;
         }
 
         public void Dispose()
         {
-            if (meshRef != null) { capi.Render.DeleteMesh(meshRef); meshRef = null; }
+            foreach (var tile in tiles.Values)
+            {
+                if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
+            }
+            tiles.Clear();
             shaderProg?.Dispose();
             shaderProg = null;
         }
 
         /// <summary>
         /// Maps a block id to an approximate surface color via the block's
-        /// EnumBlockMaterial. Crude but covers the common cases (soil, grass,
-        /// stone, water, wood, leaves, sand, snow, ...). Refine to texture-
-        /// averaged colors in a later pass if needed.
+        /// EnumBlockMaterial. Crude but covers the common cases.
         /// </summary>
         private void ColorFor(int blockId, out byte r, out byte g, out byte b)
         {
@@ -297,9 +333,6 @@ namespace TopoHorizon
             }
         }
 
-        // Vertex shader: depth bias + far-plane clamp identical to
-        // HorizonRenderer (see doc/notes.custom-mesh-rendering.md). Pass per-
-        // vertex color and camera distance through to the fragment shader.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
