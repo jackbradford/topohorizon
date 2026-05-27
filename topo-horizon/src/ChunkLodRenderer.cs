@@ -41,6 +41,21 @@ namespace TopoHorizon
         private readonly Matrixf mvMat = new Matrixf();
         private bool dirty = true;
 
+        // Throttle whole-mesh rebuilds: during LOD-ring fill the server can
+        // push batches several times per second, and the current renderer
+        // does a full DeleteMesh + UploadMesh on every batch. Sustained
+        // delete/upload churn correlated with amdgpu TCP page faults
+        // (driver use-after-free between in-flight draw and buffer free)
+        // and eventually a full SMU/MES lockup that took the system down on
+        // 2026-05-27 — see doc/planning.full-lod-horizon.md. Coalesce to at
+        // most one rebuild per RebuildThrottleSeconds. The first batch
+        // rebuilds immediately (timeSinceRebuild starts at +inf).
+        // Per-tile MeshRef refactor is the proper fix; this is a fast
+        // mitigation. Hard-coded for now; promote to HorizonConfig in
+        // Phase 6 if the value needs tuning.
+        private const float RebuildThrottleSeconds = 1.0f;
+        private float timeSinceRebuild = float.PositiveInfinity;
+
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
 
@@ -208,7 +223,12 @@ namespace TopoHorizon
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
-            if (dirty) RebuildMesh();
+            timeSinceRebuild += deltaTime;
+            if (dirty && timeSinceRebuild >= RebuildThrottleSeconds)
+            {
+                RebuildMesh();
+                timeSinceRebuild = 0f;
+            }
             if (meshRef == null || shaderProg == null) return;
 
             EntityPlayer entity = capi.World?.Player?.Entity;
