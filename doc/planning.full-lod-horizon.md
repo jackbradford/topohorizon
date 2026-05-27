@@ -301,7 +301,7 @@ Knowledge captured in `doc/notes.custom-mesh-rendering.md`. The current
 `HorizonRenderer` serves as the rendering scaffold; its mesh-building
 input is the part that changes from here on.
 
-### Phase 1 — Summary capture (server-side)
+### Phase 1 — Summary capture (server-side) (done)
 
 - New ModSystem `HorizonServerMod` in the same `topo-horizon` project,
   `ShouldLoad` server-only.
@@ -332,7 +332,7 @@ input is the part that changes from here on.
   prints the 4×4 heights + block IDs for one chunk so we can eyeball
   against what the world actually shows.
 
-### Phase 2 — Summary → mesh, on the client
+### Phase 2 — Summary → mesh, on the client (done)
 
 - Replace `HorizonRenderer`'s DEM mesh build with a summary-driven one.
   Same `MeshData`/shader/render protocol; different vertex generation.
@@ -359,28 +359,107 @@ input is the part that changes from here on.
 - Result: silhouette monotonically refines as the player approaches a
   distant feature, the way DH does.
 
-### Phase 5 — Streaming + culling
+### Phase 5 — On-demand LOD-ring chunk gen
 
-- Wire up the `LodChunkRadius` config knob. At startup, validate against
-  VS's `MaxChunkRadius` (clamp + warn if `LodChunkRadius <=
-  MaxChunkRadius`); this is the bound the rest of this phase uses.
-- Maintain a resident working set of tile meshes around the camera out
-  to `LodChunkRadius`.
+The "extension of vanilla render distance" behavior: every connected
+player has a ring of un-summarized chunks between `MaxChunkRadius` and
+`LodChunkRadius` that we eagerly generate, without waiting for the
+player to actually explore there. Mirrors Distant Horizons' own
+pattern.
+
+Load-bearing API (verified 2026-05-26):
+`sapi.WorldManager.PeekChunkColumn(cx, cz, ChunkPeekOptions { UntilPass
+= EnumWorldGenPass.Terrain, OnGenerated = ... })`.
+
+- Runs full server-side worldgen up to but not past the **Terrain**
+  pass: 3D rock terrain + rock strata + caves + soil/gravel/sand/grass
+  layers. Skips `TerrainFeatures` (lakes, deposits, structures),
+  `Vegetation` (trees, shrubs, rivulets), `NeighbourSunLightFlood`,
+  `PreDone` (creatures). Those late passes are the bulk of worldgen
+  cost and we don't capture them at 4×4 resolution anyway.
+- Generated chunks are *discarded immediately* — they never enter the
+  loaded-chunks list, no memory pressure. (Doc: "completely bypassing
+  any existing world data and caching methods... without keeping it in
+  the list of loaded chunks.")
+- A chunk later actually approached by a player fires
+  `ChunkDirty(NewlyCreated)` through the normal path, and our existing
+  capture re-emits the summary with the *full* data (vegetation,
+  features, edits). Self-healing.
+
+Measured throughput on dev box (`/topohorizon benchmark`, 2026-05-26):
+
+| N    | total   | ms/chunk | chunks/sec |
+|------|---------|----------|------------|
+| 20   | 874 ms  | 43.7     | 22.9       |
+| 100  | 4731 ms | 47.3     | 21.1       |
+| 500  | 21.2 s  | 42.4     | 23.6       |
+
+Stable ~43 ms/chunk, ~23 chunks/sec — VS's worldgen parallelism
+saturates by N=20. For `LodChunkRadius = 256` (ring ≈ 200k chunks):
+- Saturated: ~2.4 hr wall-clock.
+- 10 chunks/sec budget (leave headroom for normal gameplay): ~5.5 hr.
+
+Architecture:
+- Single global candidate queue, sorted by minimum chunk-Chebyshev
+  distance to any connected player.
+- Per-tick drain at a rate-limited budget (default `10` chunks/sec,
+  configurable). Pop the closest candidate, fire
+  `PeekChunkColumn(Terrain)`, mark in-flight. The existing
+  `OnGenerated` → `TryComputeSummary` → `Put` → broadcast path takes
+  over from there.
+- Re-scan ring per connected player every N seconds (default `30`s,
+  configurable). Enqueue chunks in `(MaxChunkRadius, LodChunkRadius]`
+  that are not in the store and not in-flight.
+- On disconnect: drop re-scans for that player. Keep running for any
+  remaining connected players. Empty server → queue idles.
+- No eviction needed server-side: generate, capture, discard. Disk
+  store grows monotonically; bounded by `LodChunkRadius²` per player.
+
+New config (`HorizonConfig`):
+- `LodGenChunksPerSec` (default 10) — server gen budget.
+- `LodGenRescanIntervalSec` (default 30) — per-player ring re-scan
+  cadence.
+
+For minimum viable v1, hard-code `LodChunkRadius = 256` and
+`MaxChunkRadius` (read from `serverconfig.json`) directly. Phase 6
+moves both to `HorizonConfig` with proper validation and exposes the
+config knob to the user.
+
+Verification:
+- Connect, stand still. `/topohorizon stats` count should grow at
+  roughly the configured rate without exploring.
+- LOD mesh should visibly extend outward into never-visited area
+  over the course of a session.
+- Combines with Phase 7 (offline pre-gen): the bulk of a known
+  region gets baked offline; on-demand fills any gaps and handles
+  unknown worlds.
+
+### Phase 6 — Streaming + culling + `LodChunkRadius` wiring
+
+- Wire up the `LodChunkRadius` config knob (`HorizonConfig`). At
+  startup, validate against VS's `MaxChunkRadius` (clamp + warn if
+  `LodChunkRadius <= MaxChunkRadius`); this is the bound the rest of
+  this phase uses, replacing the hard-coded value used in Phase 5.
+- Client-side: maintain a resident working set of tile meshes around
+  the camera out to `LodChunkRadius`.
 - Frustum-cull off-screen tiles per frame.
 - Evict tiles past `LodChunkRadius` to bound GPU memory.
 - Trigger upload/rebuild as the camera crosses tile boundaries.
 
-### Phase 6 — Pre-generation tool
+### Phase 7 — Pre-generation tool (offline batch)
 
 - Admin command `/topohorizon pregen <bbox>` (or modlauncher tool) that
-  drives worldgen across the configured area, capturing summaries via the
-  Phase 1 path.
-- Idempotent: skip chunks that already have a summary.
+  drives `PeekChunkColumn(Terrain)` across the configured area at full
+  throughput, capturing summaries via the Phase 1 path.
+- Idempotent: skip chunks already in the store.
 - Survives restart cleanly, logs progress, produces a final report.
-- This is the step that bakes the accurate-Portland world ahead of time
-  so the LOD shows it before any player flies near it.
+- For the Portland 20×20 km bbox at ~23 chunks/sec saturated, expect
+  ~5 hour wall-clock on the dev box. Overnight job.
+- Distinction from Phase 6: Phase 6 is *continuous, per-player,
+  rate-limited during play*. Phase 7 is *one-shot, bbox-scoped,
+  full-throughput* — for cold-starting a known region before play.
 
-### Phase 7 — Polish
+### Phase 8 — Polish
 
 - Lighting / fog / time-of-day parity with chunks. Probably ride
   `IStandardShaderProgram` if the vertex layout permits; otherwise sample
@@ -388,6 +467,9 @@ input is the part that changes from here on.
 - Edge fade between LOD and real chunks (mostly already working, retune
   against summary-driven geometry).
 - Profile and tune tile size, pyramid depth, vertex format.
+- Inter-chunk stitching to close the 7-block boundary gaps (sample
+  positions at chunk edges instead of `{4,12,20,28}`), or accept gaps
+  as a feature.
 
 ## Open design questions (current)
 
