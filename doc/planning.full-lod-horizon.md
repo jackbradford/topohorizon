@@ -467,9 +467,6 @@ Verification:
 - Edge fade between LOD and real chunks (mostly already working, retune
   against summary-driven geometry).
 - Profile and tune tile size, pyramid depth, vertex format.
-- Inter-chunk stitching to close the 7-block boundary gaps (sample
-  positions at chunk edges instead of `{4,12,20,28}`), or accept gaps
-  as a feature.
 
 ## Open design questions (current)
 
