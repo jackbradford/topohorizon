@@ -96,34 +96,46 @@ namespace TopoHorizon
                     originX, originZ);
             }
 
-            int vertsPerChunk = N * N;                              // 16
-            int trisPerChunk = (N - 1) * (N - 1) * 2;               // 18
+            // Sample positions globally form a uniform 8-block grid offset by
+            // 4 (positions ..4, 12, 20, 28, 36, 44, ...). We can index a
+            // sample by (globalSampleX, globalSampleZ) = (chunkX*N + sampleX,
+            // chunkZ*N + sampleZ) and triangulate the global grid as one
+            // continuous mesh — adjacent chunks' edge samples become triangle
+            // corners just like internal ones, with no per-chunk fan
+            // discontinuity. Cells with any corner missing (edge of loaded
+            // area) just don't emit triangles; the alpha-fade hides those.
+            int vertsPerChunk = N * N;
             int totalVerts = chunkCount * vertsPerChunk;
-            int totalIndices = chunkCount * trisPerChunk * 3;       // 54 per chunk
+            // Worst-case index count: every vertex is the lower-left corner of
+            // a cell. 2 tris * 3 indices = 6 per cell. Real count is lower
+            // because actual edge vertices have no upper/right neighbor; we
+            // set IndicesCount to the real count after the grid walk.
+            int maxIndices = totalVerts * 6;
 
-            var mesh = new MeshData(totalVerts, totalIndices, withNormals: false, withUv: false, withRgba: true, withFlags: false)
+            var mesh = new MeshData(totalVerts, maxIndices, withNormals: false, withUv: false, withRgba: true, withFlags: false)
             {
                 xyz = new float[totalVerts * 3],
                 Rgba = new byte[totalVerts * 4],
-                Indices = new int[totalIndices],
+                Indices = new int[maxIndices],
                 VerticesCount = totalVerts,
-                IndicesCount = totalIndices,
+                IndicesCount = 0,
             };
 
+            // (globalSampleX, globalSampleZ) -> vertex index in mesh arrays.
+            var vertexAt = new System.Collections.Generic.Dictionary<(int gx, int gz), int>(totalVerts);
+
             int vi = 0;
-            int ii = 0;
             foreach (var kvp in store.Map)
             {
                 int cx = kvp.Key.X;
                 int cz = kvp.Key.Z;
                 var summary = kvp.Value;
-                int chunkVertBase = vi;
 
                 // Defense against pre-existing bogus heights persisted by an
                 // older build before the server-side filter landed. Anything
                 // above this cap (well above any reasonable MapSizeY) is a
                 // RainHeightMap underflow sentinel; substitute the chunk's
-                // median valid height so it doesn't render as a sky spike.
+                // mean valid height so it doesn't render as a sky spike.
                 int heightCap = 4096;
                 int chunkValid = 0;
                 int chunkSum = 0;
@@ -136,9 +148,11 @@ namespace TopoHorizon
                 for (int sz = 0; sz < N; sz++)
                 {
                     int worldZ = cz * 32 + InChunkBase + sz * InChunkStep;
+                    int gz = cz * N + sz;
                     for (int sx = 0; sx < N; sx++)
                     {
                         int worldX = cx * 32 + InChunkBase + sx * InChunkStep;
+                        int gx = cx * N + sx;
                         int s = sz * N + sx;
                         int y = summary.Heights[s] < heightCap ? summary.Heights[s] : chunkFallback;
                         int blockId = summary.SurfaceBlockIds[s];
@@ -154,35 +168,42 @@ namespace TopoHorizon
                         mesh.Rgba[vi * 4 + 2] = b;
                         mesh.Rgba[vi * 4 + 3] = 255;
 
+                        vertexAt[(gx, gz)] = vi;
                         vi++;
                     }
                 }
+            }
 
-                for (int sz = 0; sz < N - 1; sz++)
+            // Second pass: triangulate by global grid. For each populated
+            // sample, treat it as the (gx, gz) corner of a cell and emit two
+            // triangles if all four corners exist in the dictionary.
+            int ii = 0;
+            foreach (var entry in vertexAt)
+            {
+                int gx = entry.Key.gx;
+                int gz = entry.Key.gz;
+                int i00 = entry.Value;
+                if (vertexAt.TryGetValue((gx + 1, gz), out int i10)
+                    && vertexAt.TryGetValue((gx, gz + 1), out int i01)
+                    && vertexAt.TryGetValue((gx + 1, gz + 1), out int i11))
                 {
-                    for (int sx = 0; sx < N - 1; sx++)
-                    {
-                        int i0 = chunkVertBase + sz * N + sx;
-                        int i1 = i0 + 1;
-                        int i2 = i0 + N;
-                        int i3 = i2 + 1;
-                        mesh.Indices[ii++] = i0;
-                        mesh.Indices[ii++] = i1;
-                        mesh.Indices[ii++] = i2;
-                        mesh.Indices[ii++] = i1;
-                        mesh.Indices[ii++] = i3;
-                        mesh.Indices[ii++] = i2;
-                    }
+                    mesh.Indices[ii++] = i00;
+                    mesh.Indices[ii++] = i10;
+                    mesh.Indices[ii++] = i01;
+                    mesh.Indices[ii++] = i10;
+                    mesh.Indices[ii++] = i11;
+                    mesh.Indices[ii++] = i01;
                 }
             }
+            mesh.IndicesCount = ii;
 
             if (meshRef != null) capi.Render.DeleteMesh(meshRef);
             meshRef = capi.Render.UploadMesh(mesh);
             dirty = false;
 
             capi.Logger.Notification(
-                "[TopoHorizon] ChunkLOD mesh rebuilt: {0} chunks, {1} verts, {2} tris",
-                chunkCount, totalVerts, totalIndices / 3);
+                "[TopoHorizon] ChunkLOD mesh rebuilt: {0} chunks, {1} verts, {2} tris (global-grid triangulation)",
+                chunkCount, totalVerts, ii / 3);
         }
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
