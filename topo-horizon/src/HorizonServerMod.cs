@@ -73,6 +73,11 @@ namespace TopoHorizon
                 .BeginSubCommand("tallest")
                 .WithDescription("List the 20 chunks with the highest sampled heights (find outliers)")
                 .HandleWith(OnTallestCommand)
+                .EndSubCommand()
+                .BeginSubCommand("benchmark")
+                .WithDescription("Time PeekChunkColumn(Terrain) on N never-loaded chunks 100 chunks NE of caller")
+                .WithArgs(api.ChatCommands.Parsers.Int("count"))
+                .HandleWith(OnBenchmarkCommand)
                 .EndSubCommand();
         }
 
@@ -310,6 +315,55 @@ namespace TopoHorizon
             return TextCommandResult.Success(
                 $"LOD store: {store.Count} chunk summaries, " +
                 $"{dirtyColumns.Count} pending dirty. File: {lodFilePath ?? "<not loaded yet>"}");
+        }
+
+        private TextCommandResult OnBenchmarkCommand(TextCommandCallingArgs args)
+        {
+            int n = (int)args[0];
+            if (n <= 0 || n > 1000)
+            {
+                return TextCommandResult.Error("count must be in 1..1000");
+            }
+            var pos = args.Caller?.Pos;
+            if (pos == null)
+            {
+                return TextCommandResult.Error("Need a positioned caller (run as a player)");
+            }
+            var caller = args.Caller.Player as IServerPlayer;
+
+            int startCx = (int)System.Math.Floor(pos.X / 32.0) + 100;
+            int startCz = (int)System.Math.Floor(pos.Z / 32.0) + 100;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int completed = 0;
+            for (int i = 0; i < n; i++)
+            {
+                int cx = startCx + i;
+                int cz = startCz;
+                var options = new ChunkPeekOptions
+                {
+                    UntilPass = EnumWorldGenPass.Terrain,
+                    OnGenerated = chunks =>
+                    {
+                        int done = System.Threading.Interlocked.Increment(ref completed);
+                        if (done == n)
+                        {
+                            sw.Stop();
+                            double total = sw.Elapsed.TotalMilliseconds;
+                            double avg = total / n;
+                            double rate = n * 1000.0 / total;
+                            string msg = $"[TopoHorizon] benchmark: {n} chunks via PeekChunkColumn(Terrain) " +
+                                         $"in {total:F0} ms = {avg:F1} ms/chunk avg ({rate:F1} chunks/sec, parallel-batched)";
+                            sapi.Logger.Notification(msg);
+                            caller?.SendMessage(0, msg, EnumChatType.CommandSuccess);
+                        }
+                    }
+                };
+                sapi.WorldManager.PeekChunkColumn(cx, cz, options);
+            }
+
+            return TextCommandResult.Success(
+                $"Submitted {n} PeekChunkColumn(Terrain) requests at ({startCx},{startCz})..({startCx + n - 1},{startCz}). Result follows when complete.");
         }
 
         private TextCommandResult OnTallestCommand(TextCommandCallingArgs args)
