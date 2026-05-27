@@ -69,6 +69,10 @@ namespace TopoHorizon
                 .BeginSubCommand("stats")
                 .WithDescription("Print LOD summary store stats")
                 .HandleWith(OnStatsCommand)
+                .EndSubCommand()
+                .BeginSubCommand("tallest")
+                .WithDescription("List the 20 chunks with the highest sampled heights (find outliers)")
+                .HandleWith(OnTallestCommand)
                 .EndSubCommand();
         }
 
@@ -306,6 +310,33 @@ namespace TopoHorizon
             return TextCommandResult.Success(
                 $"LOD store: {store.Count} chunk summaries, " +
                 $"{dirtyColumns.Count} pending dirty. File: {lodFilePath ?? "<not loaded yet>"}");
+        }
+
+        private TextCommandResult OnTallestCommand(TextCommandCallingArgs args)
+        {
+            var entries = new List<KeyValuePair<(int X, int Z), LodSummary>>(store.Count);
+            store.CopyTo(entries);
+            var scored = new List<((int X, int Z) Key, ushort MaxH, int Mode)>(entries.Count);
+            foreach (var e in entries)
+            {
+                ushort max = 0;
+                for (int s = 0; s < LodSummary.SampleCount; s++)
+                {
+                    if (e.Value.Heights[s] > max) max = e.Value.Heights[s];
+                }
+                scored.Add((e.Key, max, e.Value.SurfaceBlockIds[0]));
+            }
+            scored.Sort((a, b) => b.MaxH.CompareTo(a.MaxH));
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Top 20 chunks by max sampled height (of {scored.Count} total):");
+            int n = System.Math.Min(20, scored.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var s = scored[i];
+                sb.AppendLine($"  chunk ({s.Key.X}, {s.Key.Z})  maxH={s.MaxH}  sample0blk={s.Mode}");
+            }
+            return TextCommandResult.Success(sb.ToString());
         }
     }
 }
