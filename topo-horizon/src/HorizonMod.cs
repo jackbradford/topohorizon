@@ -15,7 +15,8 @@ namespace TopoHorizon
     public class HorizonMod : ModSystem
     {
         private ICoreClientAPI capi;
-        private HorizonRenderer renderer;
+        private HorizonRenderer demRenderer;
+        private ChunkLodRenderer summaryRenderer;
         private DebugCubeRenderer debugCube;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
@@ -33,6 +34,39 @@ namespace TopoHorizon
                 api.Logger.Notification("[TopoHorizon] DebugCubeRenderer registered on Opaque stage");
             }
 
+            string ds = (config.DataSource ?? "dem").ToLowerInvariant();
+            if (ds == "summaries")
+            {
+                StartSummariesRenderer(api);
+                return;
+            }
+            if (ds != "dem")
+            {
+                api.Logger.Warning(
+                    "[TopoHorizon] Unknown DataSource '{0}'; falling back to 'dem'", config.DataSource);
+            }
+            StartDemRenderer(api, config);
+        }
+
+        private void StartSummariesRenderer(ICoreClientAPI api)
+        {
+            var store = api.ModLoader.GetModSystem<HorizonClientStoreMod>();
+            if (store == null)
+            {
+                api.Logger.Error(
+                    "[TopoHorizon] DataSource=summaries but HorizonClientStoreMod is missing. " +
+                    "LOD rendering disabled.");
+                return;
+            }
+
+            summaryRenderer = new ChunkLodRenderer(api, store);
+            api.Event.RegisterRenderer(summaryRenderer, EnumRenderStage.Opaque);
+            api.Logger.Notification(
+                "[TopoHorizon] ChunkLodRenderer (summaries) registered for Opaque stage");
+        }
+
+        private void StartDemRenderer(ICoreClientAPI api, HorizonConfig config)
+        {
             string hmDir = api.GetOrCreateDataPath("Heightmaps");
             string binPath = Path.Combine(hmDir, $"{config.Name}.bin");
             string metaPath = Path.Combine(hmDir, $"{config.Name}.meta.json");
@@ -62,15 +96,16 @@ namespace TopoHorizon
                 "[TopoHorizon] Loaded {0}.bin: {1}×{2} blocks @ {3} m/block",
                 config.Name, map.Width, map.Height, map.BlockSizeMeters);
 
-            renderer = new HorizonRenderer(api, map, config);
-            api.Event.RegisterRenderer(renderer, EnumRenderStage.Opaque);
+            demRenderer = new HorizonRenderer(api, map, config);
+            api.Event.RegisterRenderer(demRenderer, EnumRenderStage.Opaque);
 
-            api.Logger.Notification("[TopoHorizon] Renderer registered for Opaque stage");
+            api.Logger.Notification("[TopoHorizon] HorizonRenderer (dem) registered for Opaque stage");
         }
 
         public override void Dispose()
         {
-            renderer?.Dispose();
+            demRenderer?.Dispose();
+            summaryRenderer?.Dispose();
             debugCube?.Dispose();
             base.Dispose();
         }

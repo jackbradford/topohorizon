@@ -40,6 +40,11 @@ namespace TopoHorizon
             map[(chunkX, chunkZ)] = summary;
         }
 
+        public void CopyTo(List<KeyValuePair<(int X, int Z), LodSummary>> dest)
+        {
+            foreach (var kvp in map) dest.Add(kvp);
+        }
+
         public void Load(string path)
         {
             map.Clear();

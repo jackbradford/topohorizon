@@ -15,24 +15,41 @@ namespace TopoHorizon
     /// </summary>
     public class HorizonServerMod : ModSystem
     {
+        public const string ChannelName = "topohorizon";
+
         private const int DrainIntervalMs = 100;
 
         private ICoreServerAPI sapi;
         private LodSummaryStore store;
         private HashSet<(int X, int Z)> dirtyColumns;
+        private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
+        private IServerNetworkChannel channel;
         private string lodFilePath;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
+
+        public override void Start(ICoreAPI api)
+        {
+            // Symmetric channel + message-type registration (both sides must
+            // register in the same order — protobuf-net tags are positional).
+            // HorizonClientStoreMod mirrors this on the client side.
+            api.Network
+                .RegisterChannel(ChannelName)
+                .RegisterMessageType<LodSummaryBatch>();
+        }
 
         public override void StartServerSide(ICoreServerAPI api)
         {
             sapi = api;
             store = new LodSummaryStore();
             dirtyColumns = new HashSet<(int, int)>();
+            dirtyForPush = new HashSet<(int, int)>();
+            channel = api.Network.GetChannel(ChannelName);
 
             api.Event.SaveGameLoaded += OnSaveGameLoaded;
             api.Event.GameWorldSave += OnGameWorldSave;
             api.Event.ChunkDirty += OnChunkDirty;
+            api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
             api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
 
             api.ChatCommands
@@ -102,8 +119,8 @@ namespace TopoHorizon
 
         private void OnDrainTick(float dt)
         {
-            if (dirtyColumns.Count == 0) return;
-            DrainDirty();
+            if (dirtyColumns.Count > 0) DrainDirty();
+            if (dirtyForPush.Count > 0) PushDirty();
         }
 
         private void DrainDirty()
@@ -113,9 +130,51 @@ namespace TopoHorizon
                 if (TryComputeSummary(key.X, key.Z, out var summary))
                 {
                     store.Put(key.X, key.Z, summary);
+                    dirtyForPush.Add(key);
                 }
             }
             dirtyColumns.Clear();
+        }
+
+        /// <summary>
+        /// Broadcast everything in dirtyForPush as a single batch. v1: every
+        /// playing client gets every update; no per-player radius filter.
+        /// </summary>
+        private void PushDirty()
+        {
+            if (channel == null || dirtyForPush.Count == 0) return;
+
+            int n = dirtyForPush.Count;
+            var entries = new List<KeyValuePair<(int X, int Z), LodSummary>>(n);
+            foreach (var key in dirtyForPush)
+            {
+                if (store.TryGet(key.X, key.Z, out var summary))
+                {
+                    entries.Add(new KeyValuePair<(int X, int Z), LodSummary>(key, summary));
+                }
+            }
+            dirtyForPush.Clear();
+
+            if (entries.Count == 0) return;
+            var batch = LodSummaryBatch.FromSummaries(entries, entries.Count);
+            channel.BroadcastPacket(batch);
+        }
+
+        private void OnPlayerNowPlaying(IServerPlayer player)
+        {
+            if (channel == null || store.Count == 0) return;
+
+            // Initial sync: dump the entire current store to the joining
+            // client in one batch. For Portland-scale (~400k chunks max) this
+            // is ~40 MB serialized. Fine for first cut; split into multiple
+            // batches if memory or packet size becomes a problem.
+            var entries = new List<KeyValuePair<(int X, int Z), LodSummary>>(store.Count);
+            store.CopyTo(entries);
+            var batch = LodSummaryBatch.FromSummaries(entries, entries.Count);
+            channel.SendPacket(batch, player);
+            sapi.Logger.Notification(
+                "[TopoHorizon] Sent {0} initial summaries to player {1}",
+                entries.Count, player.PlayerName);
         }
 
         private bool TryComputeSummary(int chunkX, int chunkZ, out LodSummary summary)
@@ -129,8 +188,39 @@ namespace TopoHorizon
             var ba = sapi.World.BlockAccessor;
             int chunkWorldX = chunkX * 32;
             int chunkWorldZ = chunkZ * 32;
+            int mapSizeY = ba.MapSizeY;
             var pos = new BlockPos(0);  // dimension 0 = overworld
 
+            // First pass: collect raw heights and find median of valid ones.
+            // RainHeightMap can hold sentinel-like values (e.g. 65533 from
+            // an underflow inside BlockSchematicStructure.cs:270 when a
+            // never-initialized column gets decremented). We clamp those to
+            // the chunk's median valid height so they don't render as
+            // sky-piercing spikes.
+            var raw = new ushort[LodSummary.SampleCount];
+            int validCount = 0;
+            for (int sz = 0; sz < LodSummary.SamplesPerAxis; sz++)
+            {
+                int inZ = LodSummary.SampleToInChunk(sz);
+                for (int sx = 0; sx < LodSummary.SamplesPerAxis; sx++)
+                {
+                    int inX = LodSummary.SampleToInChunk(sx);
+                    ushort h = rain[inZ * 32 + inX];
+                    raw[sz * LodSummary.SamplesPerAxis + sx] = h;
+                    if (h < mapSizeY) validCount++;
+                }
+            }
+            ushort medianH = (ushort)(mapSizeY / 2);
+            if (validCount > 0)
+            {
+                var valid = new ushort[validCount];
+                int vi = 0;
+                foreach (var h in raw) if (h < mapSizeY) valid[vi++] = h;
+                System.Array.Sort(valid);
+                medianH = valid[validCount / 2];
+            }
+
+            bool warned = false;
             for (int sz = 0; sz < LodSummary.SamplesPerAxis; sz++)
             {
                 int inZ = LodSummary.SampleToInChunk(sz);
@@ -138,7 +228,18 @@ namespace TopoHorizon
                 {
                     int inX = LodSummary.SampleToInChunk(sx);
                     int idx = sz * LodSummary.SamplesPerAxis + sx;
-                    ushort h = rain[inZ * 32 + inX];
+                    ushort h = raw[idx];
+                    if (h >= mapSizeY)
+                    {
+                        if (!warned)
+                        {
+                            sapi.Logger.Warning(
+                                "[TopoHorizon] Chunk ({0},{1}) has bogus RainHeightMap value {2} at sample ({3},{4}); clamping to median {5}",
+                                chunkX, chunkZ, h, sx, sz, medianH);
+                            warned = true;
+                        }
+                        h = medianH;
+                    }
                     summary.Heights[idx] = h;
                     pos.Set(chunkWorldX + inX, h, chunkWorldZ + inZ);
                     summary.SurfaceBlockIds[idx] = ba.GetBlockId(pos);
