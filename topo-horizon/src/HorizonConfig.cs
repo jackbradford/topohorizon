@@ -47,5 +47,25 @@ namespace TopoHorizon
         /// is upstream of rendering.
         /// </summary>
         public bool EnableDebugCube { get; set; } = false;
+
+        // --- Phase 5: on-demand LOD-ring chunk gen (server-side) -------------
+
+        /// <summary>
+        /// Server-side budget for `PeekChunkColumn(Terrain)` calls per second.
+        /// Each peek costs ~40 ms of single-thread worldgen on the dev box;
+        /// the value here is "calls issued per second", not CPU saturation.
+        /// VS parallelizes peeks internally, so the effective wall-clock rate
+        /// is the lower of (this value) and (~23 chunks/sec saturated).
+        /// Default 10 leaves ~13 chunks/sec headroom for normal play.
+        /// </summary>
+        public int LodGenChunksPerSec { get; set; } = 10;
+
+        /// <summary>
+        /// How often the server re-scans the LOD ring around each connected
+        /// player to find newly un-summarized chunks (player has moved since
+        /// the last scan). Lower = more responsive to player movement,
+        /// higher = less CPU spent on rescans.
+        /// </summary>
+        public int LodGenRescanIntervalSec { get; set; } = 30;
     }
 }

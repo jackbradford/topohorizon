@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
@@ -19,12 +21,26 @@ namespace TopoHorizon
 
         private const int DrainIntervalMs = 100;
 
+        // Phase 5 — On-demand LOD-ring chunk gen.
+        // LodChunkRadius is hardcoded here; Phase 6 moves it to config with
+        // validation against MaxChunkRadius.
+        private const int LodChunkRadius = 256;
+        private const int LodGenTickIntervalMs = 100;
+
         private ICoreServerAPI sapi;
+        private HorizonConfig config;
         private LodSummaryStore store;
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         private IServerNetworkChannel channel;
         private string lodFilePath;
+
+        // Phase 5 state
+        private HashSet<(int X, int Z)> lodCandidates;  // ring chunks awaiting gen
+        private HashSet<(int X, int Z)> lodInFlight;    // PeekChunkColumn issued, callback pending
+        private long lastRescanMs;
+        private int genBudgetPerTick;
+        private long rescanIntervalMs;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
 
@@ -41,16 +57,29 @@ namespace TopoHorizon
         public override void StartServerSide(ICoreServerAPI api)
         {
             sapi = api;
+            config = LoadConfig();
             store = new LodSummaryStore();
             dirtyColumns = new HashSet<(int, int)>();
             dirtyForPush = new HashSet<(int, int)>();
             channel = api.Network.GetChannel(ChannelName);
+
+            // Phase 5 state
+            lodCandidates = new HashSet<(int, int)>();
+            lodInFlight = new HashSet<(int, int)>();
+            lastRescanMs = -1;  // force a rescan as soon as a player is connected
+            genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
+            rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
 
             api.Event.SaveGameLoaded += OnSaveGameLoaded;
             api.Event.GameWorldSave += OnGameWorldSave;
             api.Event.ChunkDirty += OnChunkDirty;
             api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
             api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
+            api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
+
+            api.Logger.Notification(
+                "[TopoHorizon] Phase 5 on-demand gen: ring={0}, budget={1} chunks/sec ({2}/tick), rescan every {3}s",
+                LodChunkRadius, config.LodGenChunksPerSec, genBudgetPerTick, config.LodGenRescanIntervalSec);
 
             api.ChatCommands
                 .GetOrCreate("topohorizon")
@@ -255,6 +284,297 @@ namespace TopoHorizon
                 }
             }
             return true;
+        }
+
+        // --- Phase 5: on-demand LOD-ring chunk gen ---------------------------
+
+        /// <summary>
+        /// Every tick: maybe rescan the ring (cheap when time hasn't elapsed),
+        /// then pop up to `genBudgetPerTick` nearest candidates and issue a
+        /// `PeekChunkColumn(Terrain)` for each. The peek callback (main
+        /// thread, see ServerSystemSupplyChunks.cs:1253) captures the summary
+        /// straight from the returned chunks[] array, puts into the store, and
+        /// adds to dirtyForPush — the existing drain tick broadcasts to
+        /// connected clients.
+        /// </summary>
+        private void OnLodGenTick(float dt)
+        {
+            long now = sapi.World.ElapsedMilliseconds;
+            int playerCount = CountConnectedPlayers();
+            if (playerCount == 0) return;
+
+            if (lastRescanMs < 0 || now - lastRescanMs >= rescanIntervalMs)
+            {
+                RescanRingForAllPlayers();
+                lastRescanMs = now;
+            }
+
+            int issued = 0;
+            while (issued < genBudgetPerTick && lodCandidates.Count > 0)
+            {
+                if (!TryPopNearestCandidate(out var coord)) break;
+                IssuePeek(coord.X, coord.Z);
+                issued++;
+            }
+        }
+
+        private int CountConnectedPlayers()
+        {
+            int n = 0;
+            foreach (var p in sapi.World.AllOnlinePlayers)
+            {
+                if (p.Entity != null) n++;
+            }
+            return n;
+        }
+
+        private void RescanRingForAllPlayers()
+        {
+            int maxR = sapi.Server.Config.MaxChunkRadius;
+            int added = 0;
+            foreach (var p in sapi.World.AllOnlinePlayers)
+            {
+                if (p.Entity == null) continue;
+                int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
+                int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
+
+                for (int dz = -LodChunkRadius; dz <= LodChunkRadius; dz++)
+                {
+                    for (int dx = -LodChunkRadius; dx <= LodChunkRadius; dx++)
+                    {
+                        int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
+                        if (cheb <= maxR) continue;  // vanilla chunk render handles these
+
+                        var key = (pcx + dx, pcz + dz);
+                        if (store.TryGet(key.Item1, key.Item2, out _)) continue;
+                        if (lodInFlight.Contains(key)) continue;
+                        if (lodCandidates.Add(key)) added++;
+                    }
+                }
+            }
+            if (added > 0)
+            {
+                sapi.Logger.Notification(
+                    "[TopoHorizon] LOD ring rescan: +{0} candidates (queue now {1}, in-flight {2})",
+                    added, lodCandidates.Count, lodInFlight.Count);
+            }
+        }
+
+        /// <summary>
+        /// O(n) scan over all candidates to find the one with smallest
+        /// chunk-Chebyshev distance to any connected player. Removes and
+        /// returns it. For up to 200k candidates and a 100 ms tick this is
+        /// trivial CPU; refine later if needed.
+        /// </summary>
+        private bool TryPopNearestCandidate(out (int X, int Z) coord)
+        {
+            coord = default;
+            if (lodCandidates.Count == 0) return false;
+
+            // Snapshot player chunk coords once (avoid per-candidate dereference)
+            var players = sapi.World.AllOnlinePlayers;
+            int playerCount = 0;
+            Span<int> playerCx = stackalloc int[16];
+            Span<int> playerCz = stackalloc int[16];
+            foreach (var p in players)
+            {
+                if (p.Entity == null) continue;
+                if (playerCount >= 16) break;
+                playerCx[playerCount] = (int)Math.Floor(p.Entity.Pos.X / 32.0);
+                playerCz[playerCount] = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
+                playerCount++;
+            }
+            if (playerCount == 0) return false;
+
+            int bestDist = int.MaxValue;
+            (int X, int Z) best = default;
+            bool found = false;
+            foreach (var c in lodCandidates)
+            {
+                int minDist = int.MaxValue;
+                for (int i = 0; i < playerCount; i++)
+                {
+                    int d = Math.Max(Math.Abs(c.X - playerCx[i]), Math.Abs(c.Z - playerCz[i]));
+                    if (d < minDist) minDist = d;
+                }
+                if (minDist < bestDist)
+                {
+                    bestDist = minDist;
+                    best = c;
+                    found = true;
+                }
+            }
+            if (!found) return false;
+            lodCandidates.Remove(best);
+            coord = best;
+            return true;
+        }
+
+        private void IssuePeek(int cx, int cz)
+        {
+            lodInFlight.Add((cx, cz));
+            var options = new ChunkPeekOptions
+            {
+                UntilPass = EnumWorldGenPass.Terrain,
+                OnGenerated = chunks => OnChunkPeeked(cx, cz, chunks)
+            };
+            sapi.WorldManager.PeekChunkColumn(cx, cz, options);
+        }
+
+        private void OnChunkPeeked(int cx, int cz, Dictionary<Vec2i, IServerChunk[]> chunksByCoord)
+        {
+            lodInFlight.Remove((cx, cz));
+
+            // PeekChunkArea generates a square area; for UntilPass=Terrain
+            // the area is 1x1 (verified in PeekChunkAreaLocking decompile).
+            // Extract our requested column from the returned dict.
+            if (chunksByCoord == null) return;
+            if (!chunksByCoord.TryGetValue(new Vec2i(cx, cz), out var column)) return;
+            if (column == null || column.Length == 0) return;
+
+            if (TryComputeSummaryFromChunks(cx, cz, column, out var summary))
+            {
+                store.Put(cx, cz, summary);
+                // Push immediately via dirtyForPush; the next OnDrainTick
+                // broadcasts the batch to all connected clients.
+                dirtyForPush.Add((cx, cz));
+            }
+        }
+
+        /// <summary>
+        /// Variant of TryComputeSummary that reads from a directly-supplied
+        /// IServerChunk[] (from PeekChunkColumn's OnGenerated callback) rather
+        /// than via BlockAccessor. Peeked chunks are NOT loaded into the
+        /// world, so the global BlockAccessor doesn't see them. Same height
+        /// filter (median-substitute for impossible RainHeightMap values) as
+        /// the load-driven path.
+        /// </summary>
+        private bool TryComputeSummaryFromChunks(int chunkX, int chunkZ, IServerChunk[] column, out LodSummary summary)
+        {
+            summary = default;
+            var mapChunk = column[0].MapChunk;
+            if (mapChunk?.RainHeightMap == null) return false;
+
+            int mapSizeY = sapi.World.BlockAccessor.MapSizeY;
+            var rain = mapChunk.RainHeightMap;
+
+            // First pass: median of valid heights (same filter as the
+            // load-driven TryComputeSummary)
+            var raw = new ushort[LodSummary.SampleCount];
+            int validCount = 0;
+            for (int sz = 0; sz < LodSummary.SamplesPerAxis; sz++)
+            {
+                int inZ = LodSummary.SampleToInChunk(sz);
+                for (int sx = 0; sx < LodSummary.SamplesPerAxis; sx++)
+                {
+                    int inX = LodSummary.SampleToInChunk(sx);
+                    ushort h = rain[inZ * 32 + inX];
+                    raw[sz * LodSummary.SamplesPerAxis + sx] = h;
+                    if (h < mapSizeY) validCount++;
+                }
+            }
+            ushort medianH = (ushort)(mapSizeY / 2);
+            if (validCount > 0)
+            {
+                var valid = new ushort[validCount];
+                int vi = 0;
+                foreach (var h in raw) if (h < mapSizeY) valid[vi++] = h;
+                Array.Sort(valid);
+                medianH = valid[validCount / 2];
+            }
+
+            summary = LodSummary.Empty();
+            bool warned = false;
+            int columnCount = column.Length;
+
+            for (int sz = 0; sz < LodSummary.SamplesPerAxis; sz++)
+            {
+                int inZ = LodSummary.SampleToInChunk(sz);
+                for (int sx = 0; sx < LodSummary.SamplesPerAxis; sx++)
+                {
+                    int inX = LodSummary.SampleToInChunk(sx);
+                    int idx = sz * LodSummary.SamplesPerAxis + sx;
+                    ushort h = raw[idx];
+                    if (h >= mapSizeY)
+                    {
+                        if (!warned)
+                        {
+                            sapi.Logger.Warning(
+                                "[TopoHorizon] Peeked chunk ({0},{1}) has bogus RainHeightMap value {2} at sample ({3},{4}); clamping to median {5}",
+                                chunkX, chunkZ, h, sx, sz, medianH);
+                            warned = true;
+                        }
+                        h = medianH;
+                    }
+                    summary.Heights[idx] = h;
+
+                    // Block id read directly from the chunk column. Each
+                    // IServerChunk in the array is a 32x32x32 voxel slice;
+                    // index3d = (y * 32 + z) * 32 + x.
+                    int chunkY = h / 32;
+                    int withinY = h % 32;
+                    if (chunkY < 0 || chunkY >= columnCount)
+                    {
+                        summary.SurfaceBlockIds[idx] = 0;
+                        continue;
+                    }
+                    var slice = column[chunkY];
+                    if (slice?.Data == null)
+                    {
+                        summary.SurfaceBlockIds[idx] = 0;
+                        continue;
+                    }
+                    summary.SurfaceBlockIds[idx] = slice.Data[(withinY * 32 + inZ) * 32 + inX];
+                }
+            }
+            return true;
+        }
+
+        // --- Config loading --------------------------------------------------
+
+        private HorizonConfig LoadConfig()
+        {
+            string configPath = Path.Combine(
+                sapi.GetOrCreateDataPath("ModConfig"),
+                "IWantRealisticWorlds",
+                "topohorizon.json");
+
+            string json = null;
+            if (File.Exists(configPath))
+            {
+                try
+                {
+                    json = File.ReadAllText(configPath);
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Warning("[TopoHorizon] Could not read server config {0}: {1}", configPath, ex.Message);
+                }
+            }
+            if (string.IsNullOrEmpty(json))
+            {
+                sapi.Logger.Notification(
+                    "[TopoHorizon] No server config at {0}, using defaults (LodGenChunksPerSec=10, LodGenRescanIntervalSec=30)",
+                    configPath);
+                return new HorizonConfig();
+            }
+
+            json = Regex.Replace(json, @"//.*$", "", RegexOptions.Multiline);
+            try
+            {
+                var opts = new JsonSerializerOptions
+                {
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                };
+                return JsonSerializer.Deserialize<HorizonConfig>(json, opts) ?? new HorizonConfig();
+            }
+            catch (Exception ex)
+            {
+                sapi.Logger.Error("[TopoHorizon] Server config parse error: {0}; using defaults", ex.Message);
+                return new HorizonConfig();
+            }
         }
 
         private TextCommandResult OnDumpSummaryCommand(TextCommandCallingArgs args)
