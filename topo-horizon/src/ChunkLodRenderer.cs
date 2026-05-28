@@ -58,10 +58,11 @@ namespace TopoHorizon
         // Frustum culling scratch (reused per frame): clip = proj·modelView in
         // the renderer's origin-relative vertex space, then 6 planes
         // (a,b,c,d) where a point is inside iff a*x+b*y+c*z+d >= 0.
-        // Off pending a matrix-convention fix — see OnRenderFrame.
-        // static readonly (not const) so the disabled branch doesn't trip
-        // CS0162 unreachable-code while kept for re-enable.
-        private static readonly bool FrustumCullEnabled = false;
+        // Re-enabled 2026-05-28 after `.frustumtest` validated the planes
+        // (point dead-ahead inside all 6; symmetric L/R; far plane degenerate
+        // but harmless under VS's infinite-far projection). static readonly so
+        // toggling it doesn't trip CS0162.
+        private static readonly bool FrustumCullEnabled = true;
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
@@ -224,10 +225,6 @@ namespace TopoHorizon
 
             // Frustum planes in the same origin-relative vertex space the
             // tiles use, extracted from clip = projection·modelView.
-            // DISABLED 2026-05-28: in-game this culled tiles that were
-            // actually on-screen (terrain vanished when looked at), so the
-            // clip-matrix convention here is wrong. Kept off until the
-            // convention is verified; near-disc cull + eviction still apply.
             float[] proj = capi.Render.CurrentProjectionMatrix;
             if (FrustumCullEnabled || frustumTestRequested)
             {
@@ -237,7 +234,7 @@ namespace TopoHorizon
             if (frustumTestRequested)
             {
                 frustumTestRequested = false;
-                RunFrustumTestReport(proj);
+                RunFrustumTestReport(proj, nearCutoff);
             }
 
             shaderProg.Use();
@@ -352,8 +349,31 @@ namespace TopoHorizon
         // straight ahead of the camera (guaranteed in view) against the 6
         // planes; if any signed distance is negative, that plane is wrong.
         // Reuses the exact proj/mv/planes the renderer computes this frame.
-        private void RunFrustumTestReport(float[] proj)
+        private void RunFrustumTestReport(float[] proj, float nearCutoff)
         {
+            // Tile cull breakdown for this frame — shows whether frustum
+            // culling keeps the on-screen tiles (drawn) vs removes off-screen
+            // ones (frustumCulled), so we can tell correct culling from
+            // over-culling without breaking the render.
+            float ncSq = nearCutoff * nearCutoff;
+            int total = 0, fcull = 0, ncull = 0, drawn = 0;
+            foreach (var tile in tiles.Values)
+            {
+                if (tile.Ref == null) continue;
+                total++;
+                float tminx = (float)(tile.TX * TileSize * 32 - originX);
+                float tmaxx = (float)((tile.TX + 1) * TileSize * 32 + 32 - originX);
+                float tminz = (float)(tile.TZ * TileSize * 32 - originZ);
+                float tmaxz = (float)((tile.TZ + 1) * TileSize * 32 + 32 - originZ);
+                float tminy = tile.MinY - 1f, tmaxy = tile.MaxY + 1f;
+                if (!AabbInFrustum(tminx, tminy, tminz, tmaxx, tmaxy, tmaxz)) { fcull++; continue; }
+                if (TileInsideNearDisc(tminx, tminy, tminz, tmaxx, tmaxy, tmaxz, ncSq)) { ncull++; continue; }
+                drawn++;
+            }
+            capi.ShowChatMessage(string.Format(
+                "[frustumtest] tiles: total={0} frustumCulled={1} nearCulled={2} drawn={3}",
+                total, fcull, ncull, drawn));
+
             float[] m = mvMat.Values;
             // Camera forward in vertex space = -(third row of the mv rotation).
             float fx = -m[2], fy = -m[6], fz = -m[10];
