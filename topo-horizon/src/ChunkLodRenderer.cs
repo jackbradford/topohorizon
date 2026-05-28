@@ -337,6 +337,14 @@ namespace TopoHorizon
                 float b = frustumPlanes[i * 4 + 1];
                 float c = frustumPlanes[i * 4 + 2];
                 float d = frustumPlanes[i * 4 + 3];
+                // Skip degenerate planes (near-zero normal = no constraint).
+                // VS's infinite-far projection yields a far plane that should
+                // be (0,0,0,d); fp rounding leaves a ~1e-8 normal which, dotted
+                // against tile coords up to ±16k, flips the sign and wrongly
+                // culls distant tiles (worse as the camera turns). Real planes
+                // have |normal|² ~ O(1), so this threshold only drops the
+                // garbage far plane. Distance is already bounded by eviction.
+                if (a * a + b * b + c * c < 1e-6f) continue;
                 float px = a >= 0 ? maxx : minx;
                 float py = b >= 0 ? maxy : miny;
                 float pz = c >= 0 ? maxz : minz;
