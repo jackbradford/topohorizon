@@ -4,8 +4,12 @@
 Summary-driven LOD with on-demand ring generation renders a gap-free
 horizon out to `LodChunkRadius`. The 2026-05-27/28 incident-01 work (GPU
 lockup, then three layers of near-field gaps) is resolved — see
-`incident-01.full-lod-horizon.md`. **Phase 6 (streaming + culling) is
-next.** Phase 1+ replanned 2026-05-25 — see "Goals (codified)" and
+`incident-01.full-lod-horizon.md`. **Phase 6 (streaming + culling)
+implemented 2026-05-28, pending in-game verification** — per-tile frustum
+culling, working-set eviction, near-disc cull, config-driven
+LodChunkRadius (clamped vs MaxChunkRadius), batched initial sync, live
+view-distance reactivity. Next: verify in-game, then Phase 7 (offline
+pre-gen). Phase 1+ replanned 2026-05-25 — see "Goals (codified)" and
 "Phased build plan (revised)" below; older sections are kept for
 historical context but superseded where they conflict.
 
