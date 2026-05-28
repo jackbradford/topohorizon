@@ -27,6 +27,14 @@ namespace TopoHorizon
         private const int LodChunkRadius = 256;
         private const int LodGenTickIntervalMs = 100;
 
+        // PeekChunkColumn occasionally never fires its OnGenerated callback
+        // (seen when a ring chunk races with normal chunk-loading near the
+        // player's sent-radius edge). Such chunks would otherwise sit in
+        // lodInFlight forever — never stored, never re-queued — leaving
+        // permanent voids (the NW/NE holes, 2026-05-28). Entries older than
+        // this are swept so the next rescan re-queues and re-issues them.
+        private const long InFlightTimeoutMs = 60_000;
+
         private ICoreServerAPI sapi;
         private HorizonConfig config;
         private LodSummaryStore store;
@@ -37,7 +45,8 @@ namespace TopoHorizon
 
         // Phase 5 state
         private HashSet<(int X, int Z)> lodCandidates;  // ring chunks awaiting gen
-        private HashSet<(int X, int Z)> lodInFlight;    // PeekChunkColumn issued, callback pending
+        private Dictionary<(int X, int Z), long> lodInFlight;  // PeekChunkColumn issued -> issue time (ms); timed out if stuck
+        private readonly List<(int X, int Z)> staleInFlight = new();  // scratch for the timeout sweep
         private long lastRescanMs;
         private int genBudgetPerTick;
         private long rescanIntervalMs;
@@ -65,7 +74,7 @@ namespace TopoHorizon
 
             // Phase 5 state
             lodCandidates = new HashSet<(int, int)>();
-            lodInFlight = new HashSet<(int, int)>();
+            lodInFlight = new Dictionary<(int, int), long>();
             lastRescanMs = -1;  // force a rescan as soon as a player is connected
             genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
             rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
@@ -303,6 +312,21 @@ namespace TopoHorizon
             int playerCount = CountConnectedPlayers();
             if (playerCount == 0) return;
 
+            // Recover stuck peeks whose callback never fired (see
+            // InFlightTimeoutMs). Removing them here lets the rescan below
+            // re-queue any that are still inside a player's ring.
+            if (lodInFlight.Count > 0)
+            {
+                long cutoff = now - InFlightTimeoutMs;
+                staleInFlight.Clear();
+                foreach (var kv in lodInFlight)
+                    if (kv.Value < cutoff) staleInFlight.Add(kv.Key);
+                foreach (var key in staleInFlight) lodInFlight.Remove(key);
+                if (staleInFlight.Count > 0)
+                    sapi.Logger.Notification(
+                        "[TopoHorizon] timed out {0} stuck in-flight peeks; will re-queue", staleInFlight.Count);
+            }
+
             if (lastRescanMs < 0 || now - lastRescanMs >= rescanIntervalMs)
             {
                 RescanRingForAllPlayers();
@@ -362,7 +386,7 @@ namespace TopoHorizon
 
                         var key = (pcx + dx, pcz + dz);
                         if (store.TryGet(key.Item1, key.Item2, out _)) continue;
-                        if (lodInFlight.Contains(key)) continue;
+                        if (lodInFlight.ContainsKey(key)) continue;
                         if (lodCandidates.Add(key)) added++;
                     }
                 }
@@ -431,7 +455,7 @@ namespace TopoHorizon
 
         private void IssuePeek(int cx, int cz)
         {
-            lodInFlight.Add((cx, cz));
+            lodInFlight[(cx, cz)] = sapi.World.ElapsedMilliseconds;
             var options = new ChunkPeekOptions
             {
                 UntilPass = EnumWorldGenPass.Terrain,

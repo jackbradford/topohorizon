@@ -161,3 +161,13 @@ So at most 4 tiles dirty per chunk update.
       `nearCutoff` from `LastApprovedViewDistance` with a 48-block fade so
       the LOD turns opaque at the real-chunk edge. Proper shape-matched
       boundary still scoped into Phase 6.
+- [x] Residual NW/NE triangular voids after the annulus fix (2026-05-28).
+      Store inspection: 589 chunks genuinely missing (no summary; not
+      nodata/flat), clustered just north of the player, and **not being
+      retried** (no rescan `+N` churn). Cause: `PeekChunkColumn`
+      sometimes never fires `OnGenerated`, leaving the chunk stuck in
+      `lodInFlight` forever (likely a peek-vs-normal-load race near the
+      moving sent-radius edge). Fix: track issue-time per in-flight peek
+      and sweep entries older than `InFlightTimeoutMs` (60 s) so the
+      rescan re-queues them. Restart also clears in-flight, so the
+      existing 589 re-peek on next boot.
