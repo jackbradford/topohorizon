@@ -62,10 +62,9 @@ namespace TopoHorizon
         private readonly float[] frustumPlanes = new float[24];
 
         // Resident working set: keep tile VBOs only within LodChunkRadius of
-        // the camera. Hard-coded to match the server's Phase 5 value; Phase 6
-        // task 4 moves it to shared config. Re-evaluated when the camera
-        // crosses a tile boundary (tracked by lastWsTX/TZ).
-        private const int LodRenderRadiusChunks = 256;
+        // the camera (from HorizonConfig, should match the server's value).
+        // Re-evaluated when the camera crosses a tile boundary (lastWsTX/TZ).
+        private readonly int lodRenderRadiusChunks;
         private int lastWsTX = int.MinValue, lastWsTZ = int.MinValue;
 
         private class TileEntry
@@ -81,10 +80,11 @@ namespace TopoHorizon
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
 
-        public ChunkLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store)
+        public ChunkLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store, int lodChunkRadius)
         {
             this.capi = capi;
             this.store = store;
+            this.lodRenderRadiusChunks = lodChunkRadius;
 
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
@@ -336,7 +336,7 @@ namespace TopoHorizon
         // hovering on a boundary doesn't thrash build/free.
         private void UpdateWorkingSet(int ptx, int ptz)
         {
-            int residentTiles = (LodRenderRadiusChunks + TileSize - 1) / TileSize + 1;
+            int residentTiles = (lodRenderRadiusChunks + TileSize - 1) / TileSize + 1;
             int evictTiles = residentTiles + 2;
             foreach (var tile in tiles.Values)
             {

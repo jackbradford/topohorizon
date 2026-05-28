@@ -67,5 +67,15 @@ namespace TopoHorizon
         /// higher = less CPU spent on rescans.
         /// </summary>
         public int LodGenRescanIntervalSec { get; set; } = 30;
+
+        /// <summary>
+        /// LOD render/generation radius in chunks around the player. The
+        /// server generates summaries out to this radius; the client keeps
+        /// tile meshes resident out to it and evicts beyond. Must exceed VS's
+        /// `MaxChunkRadius` (real chunks cover the interior); the server
+        /// clamps + warns at startup if it doesn't. Cost scales ~radius²:
+        /// 256 ≈ a 512-chunk-wide disc (~200k summaries for the full ring).
+        /// </summary>
+        public int LodChunkRadius { get; set; } = 256;
     }
 }

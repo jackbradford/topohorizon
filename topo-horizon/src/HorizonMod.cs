@@ -37,7 +37,7 @@ namespace TopoHorizon
             string ds = (config.DataSource ?? "dem").ToLowerInvariant();
             if (ds == "summaries")
             {
-                StartSummariesRenderer(api);
+                StartSummariesRenderer(api, config);
                 return;
             }
             if (ds != "dem")
@@ -48,7 +48,7 @@ namespace TopoHorizon
             StartDemRenderer(api, config);
         }
 
-        private void StartSummariesRenderer(ICoreClientAPI api)
+        private void StartSummariesRenderer(ICoreClientAPI api, HorizonConfig config)
         {
             var store = api.ModLoader.GetModSystem<HorizonClientStoreMod>();
             if (store == null)
@@ -59,7 +59,7 @@ namespace TopoHorizon
                 return;
             }
 
-            summaryRenderer = new ChunkLodRenderer(api, store);
+            summaryRenderer = new ChunkLodRenderer(api, store, config.LodChunkRadius);
             api.Event.RegisterRenderer(summaryRenderer, EnumRenderStage.Opaque);
             api.Logger.Notification(
                 "[TopoHorizon] ChunkLodRenderer (summaries) registered for Opaque stage");

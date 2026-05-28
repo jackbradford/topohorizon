@@ -21,5 +21,20 @@
   "seaLevelBlockOverride":          220,
   "verticalMetersPerBlockOverride": null,
   "worldOriginXOverride":           501891,
-  "worldOriginZOverride":           501957
+  "worldOriginZOverride":           501957,
+
+  // --- Server-side LOD generation (DataSource=summaries) ---------------
+  // Read by the server; ignored by a client that isn't hosting.
+
+  // PeekChunkColumn(Terrain) calls issued per second. ~23/sec saturates
+  // worldgen on the dev box; 10 leaves headroom for normal play.
+  "lodGenChunksPerSec": 10,
+
+  // Seconds between LOD-ring rescans around each player.
+  "lodGenRescanIntervalSec": 30,
+
+  // LOD radius in chunks around the player (generation + client render
+  // window). Must exceed the server's MaxChunkRadius (real chunks cover
+  // the interior) — the server clamps + warns at startup otherwise.
+  "lodChunkRadius": 256
 }

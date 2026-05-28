@@ -21,10 +21,9 @@ namespace TopoHorizon
 
         private const int DrainIntervalMs = 100;
 
-        // Phase 5 — On-demand LOD-ring chunk gen.
-        // LodChunkRadius is hardcoded here; Phase 6 moves it to config with
-        // validation against MaxChunkRadius.
-        private const int LodChunkRadius = 256;
+        // LOD ring radius in chunks, from HorizonConfig and clamped against
+        // VS's MaxChunkRadius at startup (see StartServerSide).
+        private int lodChunkRadius;
         private const int LodGenTickIntervalMs = 100;
 
         // PeekChunkColumn occasionally never fires its OnGenerated callback
@@ -79,6 +78,22 @@ namespace TopoHorizon
             genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
             rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
 
+            // LodChunkRadius must exceed MaxChunkRadius — the ring generates
+            // cheb in (sentRadius, LodChunkRadius], and sentRadius can be as
+            // large as MaxChunkRadius, so anything <= MaxChunkRadius yields an
+            // empty/degenerate ring. Clamp + warn.
+            int maxChunkRadius = api.Server.Config.MaxChunkRadius;
+            lodChunkRadius = config.LodChunkRadius;
+            if (lodChunkRadius <= maxChunkRadius)
+            {
+                int clamped = maxChunkRadius + 1;
+                api.Logger.Warning(
+                    "[TopoHorizon] LodChunkRadius ({0}) <= MaxChunkRadius ({1}); clamping to {2}. "
+                    + "LOD only covers ground beyond the real-chunk radius, so it must be larger.",
+                    lodChunkRadius, maxChunkRadius, clamped);
+                lodChunkRadius = clamped;
+            }
+
             api.Event.SaveGameLoaded += OnSaveGameLoaded;
             api.Event.GameWorldSave += OnGameWorldSave;
             api.Event.ChunkDirty += OnChunkDirty;
@@ -88,8 +103,8 @@ namespace TopoHorizon
             api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
 
             api.Logger.Notification(
-                "[TopoHorizon] Phase 5 on-demand gen: ring={0}, budget={1} chunks/sec ({2}/tick), rescan every {3}s",
-                LodChunkRadius, config.LodGenChunksPerSec, genBudgetPerTick, config.LodGenRescanIntervalSec);
+                "[TopoHorizon] LOD gen: ring={0} chunks, MaxChunkRadius={1}, budget={2} chunks/sec ({3}/tick), rescan every {4}s",
+                lodChunkRadius, maxChunkRadius, config.LodGenChunksPerSec, genBudgetPerTick, config.LodGenRescanIntervalSec);
 
             api.ChatCommands
                 .GetOrCreate("topohorizon")
@@ -398,9 +413,9 @@ namespace TopoHorizon
                 int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
 
-                for (int dz = -LodChunkRadius; dz <= LodChunkRadius; dz++)
+                for (int dz = -lodChunkRadius; dz <= lodChunkRadius; dz++)
                 {
-                    for (int dx = -LodChunkRadius; dx <= LodChunkRadius; dx++)
+                    for (int dx = -lodChunkRadius; dx <= lodChunkRadius; dx++)
                     {
                         if ((long)dx * dx + (long)dz * dz <= maxRSq) continue;  // real chunks (circular) cover these
 
