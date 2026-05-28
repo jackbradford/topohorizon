@@ -453,28 +453,25 @@ fix (`2200f48`); see `doc/incident-01.full-lod-horizon.md`.
 - Evict tiles past `LodChunkRadius` to bound GPU memory.
 - Trigger upload/rebuild as the camera crosses tile boundaries.
 
-**Correct near-field LOD/real-chunk transition** (supersedes the
-incident-01 short-term fix). The short-term fix drives a *circular*
-`nearCutoff` uniform from `LastApprovedViewDistance` so the LOD turns
-opaque at the real-chunk edge. That closes the dead band but leaves two
-known imperfections to resolve properly here:
-- **Shape match.** Real chunks load as a Chebyshev *square*
-  (`max(|dx|,|dz|) <= MaxChunkRadius`, see `HorizonServerMod.cs`), but
-  the cutoff is a circle. Replace the circular `length(viewPos.xz)`
-  discard with a Chebyshev test against the player chunk-center and
-  `MaxChunkRadius` (passed as uniforms), so the LOD inner boundary is the
-  *same square* the real chunks fill — no direction-dependent gap or
-  overlap.
-- **Cull, don't discard.** Once the inner boundary is a known square,
-  skip drawing whole tiles that fall entirely inside it rather than
-  relying on per-fragment `discard` — exact and cheaper. Tiles
-  straddling the boundary keep the fragment test for the partial edge.
-- **React at runtime.** Re-read view distance / loaded-chunk extent when
-  the player changes it mid-session (settings-change event or per-frame
-  read), so the boundary tracks live rather than being fixed at connect.
+**Correct near-field LOD/real-chunk transition.** The near-field
+boundary is now resolved and verified **circular**: VS culls/renders
+real chunks by squared distance (`FrustumCulling.ViewDistanceSq =
+vd*vd + 400`), so real coverage is a disc of radius = view distance. As
+of the incident-01 fixes both sides already match that disc — the client
+`nearCutoff` is circular (`length(viewPos.xz)`), and the server ring-skip
+is circular (`dx*dx + dz*dz <= maxR*maxR`, gated on
+`CurrentChunkSentRadius`). The earlier "match a Chebyshev square" plan
+was wrong; do NOT reintroduce a square test. Remaining polish here:
+- **Cull, don't discard.** Skip drawing whole tiles that fall entirely
+  inside the real-chunk disc rather than relying on per-fragment
+  `discard` — exact and cheaper. Tiles straddling the boundary keep the
+  fragment test for the partial edge.
+- **React at runtime.** Re-read view distance when the player changes it
+  mid-session (settings-change event or per-frame read) so both the
+  cutoff and the ring-skip track live rather than being fixed at connect.
 - Stretch: query VS for the *actual* loaded-chunk extent rather than
-  assuming a perfect square from `MaxChunkRadius`, to stay correct at
-  world edges and in partially-loaded regions.
+  assuming a perfect disc from view distance, to stay correct at world
+  edges and in partially-loaded regions.
 
 ### Phase 7 — Pre-generation tool (offline batch)
 

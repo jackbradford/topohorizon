@@ -376,16 +376,24 @@ namespace TopoHorizon
                 // end (CurrentChunkSentRadius), not the server's configured
                 // MaxChunkRadius. When a player's view distance is below
                 // MaxChunkRadius (e.g. MaxChunkRadius=48 but the client only
-                // pulls ~16 rings), real chunks stop well short of the config
-                // max. Gating on MaxChunkRadius left the annulus between the
-                // two with neither real chunks nor LOD summaries — the
-                // medium-distance band of missing terrain seen 2026-05-28.
-                // Overlap inward by one ring so LOD data exists right at the
-                // real-chunk seam (the overlap is hidden under real chunks by
-                // the client's depth bias + near cutoff).
+                // pulls ~32 rings), real chunks stop well short of the config
+                // max, leaving a band with neither real chunks nor LOD
+                // summaries (the medium-distance void, 2026-05-28).
+                //
+                // The skip must be CIRCULAR (Euclidean), not a Chebyshev
+                // square: VS culls/renders real chunks by squared distance
+                // (FrustumCulling.ViewDistanceSq = vd*vd + 400), so real
+                // coverage is a disc of radius = view distance. A square skip
+                // (cheb <= R) left the square's corners — cheb <= R but
+                // Euclidean > R — uncovered by real chunks AND ungenerated,
+                // producing the diagonal NW/NE triangular voids. Skip the
+                // disc instead; overlap inward one ring so LOD data exists
+                // right at the seam (hidden under real chunks by the client
+                // depth bias + near cutoff).
                 int sentRadius = (p as IServerPlayer)?.CurrentChunkSentRadius ?? 0;
                 if (sentRadius <= 0) continue;  // chunks still streaming; catch it next rescan
                 int maxR = Math.Max(sentRadius - 1, 1);
+                long maxRSq = (long)maxR * maxR;
 
                 int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
@@ -394,8 +402,7 @@ namespace TopoHorizon
                 {
                     for (int dx = -LodChunkRadius; dx <= LodChunkRadius; dx++)
                     {
-                        int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
-                        if (cheb <= maxR) continue;  // real chunks cover these
+                        if ((long)dx * dx + (long)dz * dz <= maxRSq) continue;  // real chunks (circular) cover these
 
                         var key = (pcx + dx, pcz + dz);
                         if (store.TryGet(key.Item1, key.Item2, out _)) continue;

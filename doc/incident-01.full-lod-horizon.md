@@ -173,11 +173,24 @@ So at most 4 tiles dirty per chunk update.
       `ChunkDirty` — and the capture path only hooked `ChunkDirty`. So
       disk-loaded inner columns never got a summary. Fix: also hook
       `api.Event.ChunkColumnLoaded` and capture any loaded column not
-      already in the store (DrainDirty reads it via BlockAccessor). On
-      server restart the player's area reloads from disk, firing the
-      event and healing the existing wedge.
+      already in the store (DrainDirty reads it via BlockAccessor). This
+      heals the *interior* part of the wedge (Euclidean ≤ view distance),
+      which is hidden under real chunks anyway — necessary for when the
+      player later moves away, but NOT the visible-void fix (see next).
+- [x] **The actual visible-void fix: circular (Euclidean) inner skip.**
+      View distance was 1024 blocks = 32 chunks, matching
+      `CurrentChunkSentRadius=32`. VS culls/renders real chunks by
+      *squared distance* (`FrustumCulling.ViewDistanceSq = vd*vd + 400`),
+      so real coverage is a **disc** of radius = view distance. But the
+      ring-skip used a Chebyshev **square** (`cheb <= maxR`). The square's
+      corners — `cheb <= maxR` yet Euclidean > maxR — were covered by
+      neither the circular real chunks nor Phase 5, producing the two
+      diagonal NW/NE triangular voids (due-north, Euclidean < radius, was
+      covered → the voids are split). Fix: skip the disc
+      (`dx*dx + dz*dz <= maxR*maxR`) instead of the square, so Phase 5
+      generates the corner chunks. Corollary: the client's circular
+      `nearCutoff` was correct all along — VS is circular, not square.
 - [x] (Same investigation) `lodInFlight` had no timeout — a genuinely
       stuck ring peek (`PeekChunkColumn` not firing `OnGenerated`) would
-      leak forever. Not the cause of the wedge above, but a real latent
-      bug: added a 60 s in-flight sweep (`InFlightTimeoutMs`) so stuck
-      ring peeks get re-queued. Defensive.
+      leak forever. Not a cause of these voids, but a real latent bug:
+      added a 60 s in-flight sweep (`InFlightTimeoutMs`). Defensive.
