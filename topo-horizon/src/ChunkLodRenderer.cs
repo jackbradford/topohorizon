@@ -58,6 +58,10 @@ namespace TopoHorizon
         // Frustum culling scratch (reused per frame): clip = proj·modelView in
         // the renderer's origin-relative vertex space, then 6 planes
         // (a,b,c,d) where a point is inside iff a*x+b*y+c*z+d >= 0.
+        // Off pending a matrix-convention fix — see OnRenderFrame.
+        // static readonly (not const) so the disabled branch doesn't trip
+        // CS0162 unreachable-code while kept for re-enable.
+        private static readonly bool FrustumCullEnabled = false;
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
@@ -214,12 +218,17 @@ namespace TopoHorizon
             float nearCutoff = Math.Max(viewDist - FadeBand, 64f);
 
             // Frustum planes in the same origin-relative vertex space the
-            // tiles use, extracted from clip = projection·modelView. Built
-            // from the exact matrices we render with, so a tile is culled
-            // precisely when it would land off-screen.
+            // tiles use, extracted from clip = projection·modelView.
+            // DISABLED 2026-05-28: in-game this culled tiles that were
+            // actually on-screen (terrain vanished when looked at), so the
+            // clip-matrix convention here is wrong. Kept off until the
+            // convention is verified; near-disc cull + eviction still apply.
             float[] proj = capi.Render.CurrentProjectionMatrix;
-            MultiplyMat4(clipMat, proj, mvMat.Values);
-            ExtractFrustumPlanes(clipMat);
+            if (FrustumCullEnabled)
+            {
+                MultiplyMat4(clipMat, proj, mvMat.Values);
+                ExtractFrustumPlanes(clipMat);
+            }
 
             shaderProg.Use();
             capi.Render.GLEnableDepthTest();
@@ -241,7 +250,7 @@ namespace TopoHorizon
                 float minz = (float)(tile.TZ * TileSize * 32 - originZ);
                 float maxz = (float)((tile.TZ + 1) * TileSize * 32 + 32 - originZ);
                 float miny = tile.MinY - 1f, maxy = tile.MaxY + 1f;
-                if (!AabbInFrustum(minx, miny, minz, maxx, maxy, maxz)) continue;
+                if (FrustumCullEnabled && !AabbInFrustum(minx, miny, minz, maxx, maxy, maxz)) continue;
 
                 // Cull-don't-discard: if the whole tile is inside the near
                 // disc, every fragment would hit the shader's `discard`. Skip
