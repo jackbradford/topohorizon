@@ -50,6 +50,18 @@ namespace TopoHorizon
         private int genBudgetPerTick;
         private long rescanIntervalMs;
 
+        // Initial-sync jobs: the full store can be tens of MB serialized,
+        // which exceeds VS's non-creative 1 MB packet cap. Each joining player
+        // gets a job that drains in <1 MB batches across drain ticks.
+        private const int InitialSyncBatchChunks = 8000;  // ~700 KB/packet, safely under the cap
+        private sealed class SyncJob
+        {
+            public IServerPlayer Player;
+            public List<KeyValuePair<(int X, int Z), LodSummary>> Entries;
+            public int Next;
+        }
+        private readonly List<SyncJob> syncJobs = new();
+
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
 
         public override void Start(ICoreAPI api)
@@ -196,6 +208,7 @@ namespace TopoHorizon
         {
             if (dirtyColumns.Count > 0) DrainDirty();
             if (dirtyForPush.Count > 0) PushDirty();
+            if (syncJobs.Count > 0) DrainSyncJobs();
         }
 
         private void DrainDirty()
@@ -239,17 +252,43 @@ namespace TopoHorizon
         {
             if (channel == null || store.Count == 0) return;
 
-            // Initial sync: dump the entire current store to the joining
-            // client in one batch. For Portland-scale (~400k chunks max) this
-            // is ~40 MB serialized. Fine for first cut; split into multiple
-            // batches if memory or packet size becomes a problem.
+            // Snapshot the store and queue it for batched delivery (see
+            // InitialSyncBatchChunks). The KeyValuePairs reference the store's
+            // existing arrays, so the snapshot is cheap; chunks generated after
+            // join still reach this player via the dirtyForPush broadcast.
             var entries = new List<KeyValuePair<(int X, int Z), LodSummary>>(store.Count);
             store.CopyTo(entries);
-            var batch = LodSummaryBatch.FromSummaries(entries, entries.Count);
-            channel.SendPacket(batch, player);
+            syncJobs.Add(new SyncJob { Player = player, Entries = entries, Next = 0 });
             sapi.Logger.Notification(
-                "[TopoHorizon] Sent {0} initial summaries to player {1}",
-                entries.Count, player.PlayerName);
+                "[TopoHorizon] Queued initial sync for {0}: {1} summaries in batches of {2}",
+                player.PlayerName, entries.Count, InitialSyncBatchChunks);
+        }
+
+        // Send one bounded batch per active sync job per tick until drained.
+        private void DrainSyncJobs()
+        {
+            for (int i = syncJobs.Count - 1; i >= 0; i--)
+            {
+                var job = syncJobs[i];
+                if (job.Player.ConnectionState == EnumClientState.Offline)
+                {
+                    syncJobs.RemoveAt(i);
+                    continue;
+                }
+
+                int count = Math.Min(InitialSyncBatchChunks, job.Entries.Count - job.Next);
+                var slice = job.Entries.GetRange(job.Next, count);
+                channel.SendPacket(LodSummaryBatch.FromSummaries(slice, count), job.Player);
+                job.Next += count;
+
+                if (job.Next >= job.Entries.Count)
+                {
+                    sapi.Logger.Notification(
+                        "[TopoHorizon] Initial sync complete for {0}: {1} summaries",
+                        job.Player.PlayerName, job.Entries.Count);
+                    syncJobs.RemoveAt(i);
+                }
+            }
         }
 
         private bool TryComputeSummary(int chunkX, int chunkZ, out LodSummary summary)
