@@ -403,6 +403,37 @@ namespace TopoHorizon
             }
             capi.ShowChatMessage(sb.ToString());
             capi.ShowChatMessage("[frustumtest] in-view point inside all planes? " + allInside);
+
+            // Test the actual tile ~D blocks dead-ahead — the thing that
+            // "vanishes" — and report each plane's positive-vertex distance.
+            // A negative one names the plane wrongly culling an in-view tile.
+            const float D = 2000f;
+            int ttx = ChunkToTile((int)Math.Floor((cam.X + D * fx) / 32.0));
+            int ttz = ChunkToTile((int)Math.Floor((cam.Z + D * fz) / 32.0));
+            float amnx = (float)(ttx * TileSize * 32 - originX);
+            float amxx = (float)((ttx + 1) * TileSize * 32 + 32 - originX);
+            float amnz = (float)(ttz * TileSize * 32 - originZ);
+            float amxz = (float)((ttz + 1) * TileSize * 32 + 32 - originZ);
+            float amny = (float)cam.Y - 40f, amxy = (float)cam.Y + 40f;
+            bool present = tiles.TryGetValue((ttx, ttz), out var lookTile) && lookTile.Ref != null;
+            if (present) { amny = lookTile.MinY - 1f; amxy = lookTile.MaxY + 1f; }
+
+            var sb2 = new System.Text.StringBuilder(string.Format(
+                "[frustumtest] lookTile@{0}b ({1},{2}) hasMesh={3} posVtxDist: ", D, ttx, ttz, present));
+            for (int i = 0; i < 6; i++)
+            {
+                float a = frustumPlanes[i * 4 + 0];
+                float b = frustumPlanes[i * 4 + 1];
+                float c = frustumPlanes[i * 4 + 2];
+                float pd = frustumPlanes[i * 4 + 3];
+                float vpx = a >= 0 ? amxx : amnx;
+                float vpy = b >= 0 ? amxy : amny;
+                float vpz = c >= 0 ? amxz : amnz;
+                sb2.AppendFormat("{0}={1:F1} ", names[i], a * vpx + b * vpy + c * vpz + pd);
+            }
+            sb2.Append("culled=").Append(!AabbInFrustum(amnx, amny, amnz, amxx, amxy, amxz));
+            capi.ShowChatMessage(sb2.ToString());
+
             capi.ShowChatMessage("[frustumtest] proj=[" +
                 string.Join(",", Array.ConvertAll(proj, v => v.ToString("F3"))) + "]");
         }
