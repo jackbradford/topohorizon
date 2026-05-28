@@ -63,6 +63,18 @@ namespace TopoHorizon
             api.Event.RegisterRenderer(summaryRenderer, EnumRenderStage.Opaque);
             api.Logger.Notification(
                 "[TopoHorizon] ChunkLodRenderer (summaries) registered for Opaque stage");
+
+            // Client diagnostic for the disabled frustum cull: invoke as
+            // `.frustumtest`. Prints per-plane signed distances for a point
+            // 100 blocks dead-ahead, which must be inside all 6 planes.
+            api.ChatCommands
+                .Create("frustumtest")
+                .WithDescription("TopoHorizon: test the LOD frustum planes against a point in view")
+                .HandleWith(_ =>
+                {
+                    summaryRenderer.RequestFrustumTest();
+                    return TextCommandResult.Success("frustumtest queued — result prints in chat next frame.");
+                });
         }
 
         private void StartDemRenderer(ICoreClientAPI api, HorizonConfig config)

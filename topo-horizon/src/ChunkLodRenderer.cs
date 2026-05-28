@@ -65,6 +65,11 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
+        // Set by the `.frustumtest` chat command; serviced next Opaque frame
+        // (where proj/mv are the world matrices, not the GUI ortho).
+        private bool frustumTestRequested;
+        public void RequestFrustumTest() => frustumTestRequested = true;
+
         // Resident working set: keep tile VBOs only within LodChunkRadius of
         // the camera (from HorizonConfig, should match the server's value).
         // Re-evaluated when the camera crosses a tile boundary (lastWsTX/TZ).
@@ -224,10 +229,15 @@ namespace TopoHorizon
             // clip-matrix convention here is wrong. Kept off until the
             // convention is verified; near-disc cull + eviction still apply.
             float[] proj = capi.Render.CurrentProjectionMatrix;
-            if (FrustumCullEnabled)
+            if (FrustumCullEnabled || frustumTestRequested)
             {
                 MultiplyMat4(clipMat, proj, mvMat.Values);
                 ExtractFrustumPlanes(clipMat);
+            }
+            if (frustumTestRequested)
+            {
+                frustumTestRequested = false;
+                RunFrustumTestReport(proj);
             }
 
             shaderProg.Use();
@@ -336,6 +346,45 @@ namespace TopoHorizon
                 if (a * px + b * py + c * pz + d < 0) return false;
             }
             return true;
+        }
+
+        // Diagnostic for the disabled frustum cull. Tests a point 100 blocks
+        // straight ahead of the camera (guaranteed in view) against the 6
+        // planes; if any signed distance is negative, that plane is wrong.
+        // Reuses the exact proj/mv/planes the renderer computes this frame.
+        private void RunFrustumTestReport(float[] proj)
+        {
+            float[] m = mvMat.Values;
+            // Camera forward in vertex space = -(third row of the mv rotation).
+            float fx = -m[2], fy = -m[6], fz = -m[10];
+            var cam = capi.World.Player.Entity.CameraPos;
+            float cvx = (float)(cam.X - originX);
+            float cvy = (float)cam.Y;
+            float cvz = (float)(cam.Z - originZ);
+            const float d = 100f;
+            float px = cvx + d * fx, py = cvy + d * fy, pz = cvz + d * fz;
+
+            capi.ShowChatMessage(string.Format(
+                "[frustumtest] camVtx=({0:F1},{1:F1},{2:F1}) fwd=({3:F3},{4:F3},{5:F3})",
+                cvx, cvy, cvz, fx, fy, fz));
+
+            string[] names = { "L", "R", "B", "T", "N", "F" };
+            var sb = new System.Text.StringBuilder("[frustumtest] dist@fwd100 (inside if>=0): ");
+            bool allInside = true;
+            for (int i = 0; i < 6; i++)
+            {
+                float a = frustumPlanes[i * 4 + 0];
+                float b = frustumPlanes[i * 4 + 1];
+                float c = frustumPlanes[i * 4 + 2];
+                float pd = frustumPlanes[i * 4 + 3];
+                float dist = a * px + b * py + c * pz + pd;
+                if (dist < 0) allInside = false;
+                sb.AppendFormat("{0}={1:F1} ", names[i], dist);
+            }
+            capi.ShowChatMessage(sb.ToString());
+            capi.ShowChatMessage("[frustumtest] in-view point inside all planes? " + allInside);
+            capi.ShowChatMessage("[frustumtest] proj=[" +
+                string.Join(",", Array.ConvertAll(proj, v => v.ToString("F3"))) + "]");
         }
 
         // Evict tile VBOs beyond the LOD radius and re-queue ones that come
