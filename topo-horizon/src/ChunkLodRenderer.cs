@@ -55,11 +55,18 @@ namespace TopoHorizon
         private IShaderProgram shaderProg;
         private readonly Matrixf mvMat = new Matrixf();
 
+        // Frustum culling scratch (reused per frame): clip = proj·modelView in
+        // the renderer's origin-relative vertex space, then 6 planes
+        // (a,b,c,d) where a point is inside iff a*x+b*y+c*z+d >= 0.
+        private readonly float[] clipMat = new float[16];
+        private readonly float[] frustumPlanes = new float[24];
+
         private class TileEntry
         {
             public int TX, TZ;
             public MeshRef Ref;
             public bool Dirty;
+            public int MinY, MaxY;  // sampled height bounds, for the cull AABB
         }
 
         private readonly Dictionary<(int TX, int TZ), TileEntry> tiles = new();
@@ -187,19 +194,89 @@ namespace TopoHorizon
             int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
             float nearCutoff = Math.Max(viewDist - FadeBand, 64f);
 
+            // Frustum planes in the same origin-relative vertex space the
+            // tiles use, extracted from clip = projection·modelView. Built
+            // from the exact matrices we render with, so a tile is culled
+            // precisely when it would land off-screen.
+            float[] proj = capi.Render.CurrentProjectionMatrix;
+            MultiplyMat4(clipMat, proj, mvMat.Values);
+            ExtractFrustumPlanes(clipMat);
+
             shaderProg.Use();
             capi.Render.GLEnableDepthTest();
             capi.Render.GLDepthMask(true);
             capi.Render.GlToggleBlend(true);
-            shaderProg.UniformMatrix("projectionMatrix", capi.Render.CurrentProjectionMatrix);
+            shaderProg.UniformMatrix("projectionMatrix", proj);
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("fadeBand", FadeBand);
             foreach (var tile in tiles.Values)
             {
-                if (tile.Ref != null) capi.Render.RenderMesh(tile.Ref);
+                if (tile.Ref == null) continue;
+
+                // Tile AABB in vertex space. +32 on the max edges covers the
+                // N/E/NE skirt chunk; ±1 on Y pads the sampled height range.
+                float minx = (float)(tile.TX * TileSize * 32 - originX);
+                float maxx = (float)((tile.TX + 1) * TileSize * 32 + 32 - originX);
+                float minz = (float)(tile.TZ * TileSize * 32 - originZ);
+                float maxz = (float)((tile.TZ + 1) * TileSize * 32 + 32 - originZ);
+                if (!AabbInFrustum(minx, tile.MinY - 1f, minz, maxx, tile.MaxY + 1f, maxz)) continue;
+
+                capi.Render.RenderMesh(tile.Ref);
             }
             shaderProg.Stop();
+        }
+
+        // outM = a * b, both column-major (OpenGL) float[16].
+        private static void MultiplyMat4(float[] outM, float[] a, float[] b)
+        {
+            for (int c = 0; c < 4; c++)
+                for (int r = 0; r < 4; r++)
+                    outM[c * 4 + r] =
+                        a[0 * 4 + r] * b[c * 4 + 0] +
+                        a[1 * 4 + r] * b[c * 4 + 1] +
+                        a[2 * 4 + r] * b[c * 4 + 2] +
+                        a[3 * 4 + r] * b[c * 4 + 3];
+        }
+
+        // Gribb–Hartmann plane extraction (column-major). Each plane is
+        // row3 ± rowK of the clip matrix; a point is inside iff
+        // a*x + b*y + c*z + d >= 0. Matches VS's own CalcFrustumEquations.
+        private void ExtractFrustumPlanes(float[] m)
+        {
+            SetPlane(0, m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]); // left
+            SetPlane(1, m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]); // right
+            SetPlane(2, m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]); // bottom
+            SetPlane(3, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]); // top
+            SetPlane(4, m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]); // near
+            SetPlane(5, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]); // far
+        }
+
+        private void SetPlane(int i, float a, float b, float c, float d)
+        {
+            frustumPlanes[i * 4 + 0] = a;
+            frustumPlanes[i * 4 + 1] = b;
+            frustumPlanes[i * 4 + 2] = c;
+            frustumPlanes[i * 4 + 3] = d;
+        }
+
+        // Conservative AABB-vs-frustum: cull only if the box is fully outside
+        // some plane (tested via the box's positive vertex). May keep a few
+        // boxes that straddle frustum corners — harmless.
+        private bool AabbInFrustum(float minx, float miny, float minz, float maxx, float maxy, float maxz)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                float a = frustumPlanes[i * 4 + 0];
+                float b = frustumPlanes[i * 4 + 1];
+                float c = frustumPlanes[i * 4 + 2];
+                float d = frustumPlanes[i * 4 + 3];
+                float px = a >= 0 ? maxx : minx;
+                float py = b >= 0 ? maxy : miny;
+                float pz = c >= 0 ? maxz : minz;
+                if (a * px + b * py + c * pz + d < 0) return false;
+            }
+            return true;
         }
 
         private void RebuildTile(TileEntry tile)
@@ -216,6 +293,7 @@ namespace TopoHorizon
             var verts   = new List<float>(TileSize * TileSize * N * N * 3);
             var colors  = new List<byte>(TileSize * TileSize * N * N * 4);
             var vertexAt = new Dictionary<(int gx, int gz), int>();
+            int tileMinY = int.MaxValue, tileMaxY = int.MinValue;
 
             for (int cx = bodyChunkX0; cx <= bodyChunkX1; cx++)
             {
@@ -235,6 +313,8 @@ namespace TopoHorizon
                             int gx = cx * N + sx;
                             int y = summary.Heights[s] < HeightCap ? summary.Heights[s] : chunkFallback;
                             int blockId = summary.SurfaceBlockIds[s];
+                            if (y < tileMinY) tileMinY = y;
+                            if (y > tileMaxY) tileMaxY = y;
 
                             int idx = verts.Count / 3;
                             verts.Add((float)(worldX - originX));
@@ -286,6 +366,9 @@ namespace TopoHorizon
                 VerticesCount = vertCount,
                 IndicesCount = indices.Count,
             };
+
+            tile.MinY = tileMinY;
+            tile.MaxY = tileMaxY;
 
             if (tile.Ref != null) capi.Render.DeleteMesh(tile.Ref);
             tile.Ref = capi.Render.UploadMesh(mesh);
