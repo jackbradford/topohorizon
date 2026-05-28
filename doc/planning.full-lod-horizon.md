@@ -452,11 +452,36 @@ Verification:
 Builds on the per-tile `MeshRef` structure introduced in the incident-01
 fix (`2200f48`); see `doc/incident-01.full-lod-horizon.md`.
 
-**`LodChunkRadius` wiring**
+**`LodChunkRadius` + `MaxChunkRadius` wiring**
 - Wire up the `LodChunkRadius` config knob (`HorizonConfig`). At
   startup, validate against VS's `MaxChunkRadius` (clamp + warn if
   `LodChunkRadius <= MaxChunkRadius`); this is the bound the rest of
   this phase uses, replacing the hard-coded value used in Phase 5.
+- **Resolve the `MaxChunkRadius` knob (folded in from loose-end #2).**
+  Right now `serverconfig.json` has `MaxChunkRadius: 48`, which the ring
+  logic no longer reads (it gates on per-player `CurrentChunkSentRadius`)
+  but which still lets clients *request* an expensive 48-ring view
+  distance. Decide and implement: either (a) leave it and just document
+  that LOD coverage tracks the player's actual sent radius regardless, or
+  (b) clamp/advise a saner `MaxChunkRadius` for topo worlds. At minimum,
+  log the effective `MaxChunkRadius` and each player's sent radius at
+  startup so the relationship is visible. No code currently depends on
+  the value, so this is config hygiene, not a correctness fix.
+
+**Batched server→client streaming (folded in from loose-end #1)**
+- The `PlayerNowPlaying` initial sync currently sends the *entire* store
+  in one packet (`HorizonServerMod.OnPlayerNowPlaying`). At Portland
+  scale that's ~20 MB, which exceeds VS's non-creative packet cap
+  (`MaxPacketSize = 1_000_000`; `int.MaxValue` only in creative — see
+  `VintagestoryLib` `DisconnectForBadPacket`). It works today only
+  because testing is in creative. **Split the initial sync into bounded
+  batches** (target well under 1 MB each; a `LodSummaryBatch` record is
+  ~12 B serialized, so ~50k chunks/MB → chunk at e.g. 20k summaries per
+  packet) sent across several ticks. The incremental `dirtyForPush` path
+  is already small-batch and fine.
+- While here, consider a per-player area subscription so a joining client
+  isn't sent the whole store regardless of where it is — relevant once
+  `LodChunkRadius` is large or multiple players are spread out.
 
 **Streaming + culling (per-tile)**
 - Client-side: maintain a resident working set of tile meshes around
@@ -517,8 +542,7 @@ was wrong; do NOT reintroduce a square test. Remaining polish here:
   on `PlayerNowPlaying`, then incremental `dirtyForPush` batches as
   chunks are captured/generated. (Note: the full-store join push is a
   single packet — fine in creative, but exceeds VS's 1 MB non-creative
-  packet cap at scale; splitting it is a known TODO if survival
-  multiplayer matters.)
+  packet cap at scale; batching it is now a **Phase 6** task.)
 - **Block → LOD color mapping.** Current: `EnumBlockMaterial` → palette
   in `ChunkLodRenderer.ColorFor`. Good enough; refine to texture-averaged
   colors later if it matters. Texture averaging is closest to truth but
