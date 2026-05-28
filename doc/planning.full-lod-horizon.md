@@ -1,9 +1,13 @@
 # Full LOD Horizon Mod — Planning
 
-**Status:** Phase 0 (DEM-driven prototype) complete and renders correctly.
-Phase 1+ replanned 2026-05-25 — see "Goals (codified)" and "Phased build
-plan (revised)" below; older sections in this doc are kept for historical
-context but are superseded where they conflict.
+**Status:** Phases 0–5 complete and validated in-game (2026-05-28).
+Summary-driven LOD with on-demand ring generation renders a gap-free
+horizon out to `LodChunkRadius`. The 2026-05-27/28 incident-01 work (GPU
+lockup, then three layers of near-field gaps) is resolved — see
+`incident-01.full-lod-horizon.md`. **Phase 6 (streaming + culling) is
+next.** Phase 1+ replanned 2026-05-25 — see "Goals (codified)" and
+"Phased build plan (revised)" below; older sections are kept for
+historical context but superseded where they conflict.
 
 ## Goals (codified 2026-05-25)
 
@@ -420,10 +424,19 @@ New config (`HorizonConfig`):
 - `LodGenRescanIntervalSec` (default 30) — per-player ring re-scan
   cadence.
 
-For minimum viable v1, hard-code `LodChunkRadius = 256` and
-`MaxChunkRadius` (read from `serverconfig.json`) directly. Phase 6
-moves both to `HorizonConfig` with proper validation and exposes the
-config knob to the user.
+For minimum viable v1, `LodChunkRadius` is hard-coded to 256; Phase 6
+moves it to `HorizonConfig` with validation and exposes the knob.
+
+**Inner boundary (as built, post-incident-01):** the ring-skip is gated
+per-player on `IServerPlayer.CurrentChunkSentRadius` (the player's actual
+loaded radius), NOT the server's `MaxChunkRadius` — gating on the config
+max left an ungenerated annulus when the player's view distance was
+lower. The skip is **circular** (`dx*dx + dz*dz <= maxR*maxR`), matching
+VS's Euclidean view-distance culling; a Chebyshev-square skip left the
+square's corners uncovered (the NW/NE triangular voids). Two capture
+gaps were also closed: hook `ChunkColumnLoaded` (disk-loaded columns
+don't fire `ChunkDirty`) and a 60 s `lodInFlight` timeout (a peek whose
+`OnGenerated` never fires would leak forever). See incident-01.
 
 Verification:
 - Connect, stand still. `/topohorizon stats` count should grow at
@@ -497,15 +510,18 @@ was wrong; do NOT reintroduce a square test. Remaining polish here:
 
 ## Open design questions (current)
 
-- **Summary cache format.** Sibling file (`<world>/topo-horizon.lod`),
-  storage inside VS's save SQLite, or a per-region sparse file. Sibling
-  is simplest; save-DB integration buys backup/atomicity for free.
-- **Server → client streaming protocol.** Push from server based on
-  player position, or client-pulls based on need. Probably push, with a
-  "subscribe to area" message on join / teleport.
-- **Block → LOD color mapping.** Sample VS's actual block textures
-  (per-block average), use a `Block.GetColor`-style API, or hand-curate
-  a palette per block class. Texture averaging is closest to truth but
+- ~~**Summary cache format.**~~ RESOLVED: sibling binary file
+  `<world>/topo-horizon/<saveUUID>/summary.lod` (`THLD` header + 104 B
+  records; see `LodSummaryStore`). Saved on `GameWorldSave`.
+- ~~**Server → client streaming protocol.**~~ RESOLVED: push. Full store
+  on `PlayerNowPlaying`, then incremental `dirtyForPush` batches as
+  chunks are captured/generated. (Note: the full-store join push is a
+  single packet — fine in creative, but exceeds VS's 1 MB non-creative
+  packet cap at scale; splitting it is a known TODO if survival
+  multiplayer matters.)
+- **Block → LOD color mapping.** Current: `EnumBlockMaterial` → palette
+  in `ChunkLodRenderer.ColorFor`. Good enough; refine to texture-averaged
+  colors later if it matters. Texture averaging is closest to truth but
   needs textures resident on the client.
 - **Pyramid aggregation knobs.** `max(height)` preserves silhouette;
   `mean(height)` smooths. Likely a tunable blend, or `max` at deep
