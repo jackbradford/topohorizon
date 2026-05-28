@@ -82,6 +82,7 @@ namespace TopoHorizon
             api.Event.SaveGameLoaded += OnSaveGameLoaded;
             api.Event.GameWorldSave += OnGameWorldSave;
             api.Event.ChunkDirty += OnChunkDirty;
+            api.Event.ChunkColumnLoaded += OnChunkColumnLoaded;
             api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
             api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
             api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
@@ -162,6 +163,18 @@ namespace TopoHorizon
         private void OnChunkDirty(Vec3i chunkCoord, IWorldChunk chunk, EnumChunkDirtyReason reason)
         {
             dirtyColumns.Add((chunkCoord.X, chunkCoord.Z));
+        }
+
+        // Columns loaded from disk (generated in a prior session) do NOT fire
+        // ChunkDirty, so without this they never get a summary. Inside the
+        // ring-skip radius (cheb <= sent radius) Phase 5 never generates them
+        // either, leaving permanent voids — the triangular wedge of missing
+        // chunks seen 2026-05-28. Capture any loaded column we don't have yet;
+        // DrainDirty reads it via the BlockAccessor (it's loaded) and stores it.
+        private void OnChunkColumnLoaded(Vec2i chunkCoord, IWorldChunk[] chunks)
+        {
+            if (!store.TryGet(chunkCoord.X, chunkCoord.Y, out _))
+                dirtyColumns.Add((chunkCoord.X, chunkCoord.Y));
         }
 
         private void OnDrainTick(float dt)

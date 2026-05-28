@@ -162,12 +162,22 @@ So at most 4 tiles dirty per chunk update.
       the LOD turns opaque at the real-chunk edge. Proper shape-matched
       boundary still scoped into Phase 6.
 - [x] Residual NW/NE triangular voids after the annulus fix (2026-05-28).
-      Store inspection: 589 chunks genuinely missing (no summary; not
-      nodata/flat), clustered just north of the player, and **not being
-      retried** (no rescan `+N` churn). Cause: `PeekChunkColumn`
-      sometimes never fires `OnGenerated`, leaving the chunk stuck in
-      `lodInFlight` forever (likely a peek-vs-normal-load race near the
-      moving sent-radius edge). Fix: track issue-time per in-flight peek
-      and sweep entries older than `InFlightTimeoutMs` (60 s) so the
-      rescan re-queues them. Restart also clears in-flight, so the
-      existing 589 re-peek on next boot.
+      Store inspection (parse `summary.lod`): 588 chunks genuinely
+      missing (no summary; not nodata/flat), forming a **contiguous
+      triangular wedge directly north of the player at cheb 18–31** —
+      i.e. *inside* the sent-radius region that both Phase 5 ring-gen and
+      the rescan deliberately skip (`cheb <= maxR`). Confirmed inner by
+      the rescan logging zero `+N candidates` despite the holes existing.
+      Root cause: these chunks were generated in a **prior session and
+      reloaded from disk**, which fires `ChunkColumnLoaded` but **not**
+      `ChunkDirty` — and the capture path only hooked `ChunkDirty`. So
+      disk-loaded inner columns never got a summary. Fix: also hook
+      `api.Event.ChunkColumnLoaded` and capture any loaded column not
+      already in the store (DrainDirty reads it via BlockAccessor). On
+      server restart the player's area reloads from disk, firing the
+      event and healing the existing wedge.
+- [x] (Same investigation) `lodInFlight` had no timeout — a genuinely
+      stuck ring peek (`PeekChunkColumn` not firing `OnGenerated`) would
+      leak forever. Not the cause of the wedge above, but a real latent
+      bug: added a 60 s in-flight sweep (`InFlightTimeoutMs`) so stuck
+      ring peeks get re-queued. Defensive.
