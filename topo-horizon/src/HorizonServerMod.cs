@@ -444,6 +444,9 @@ namespace TopoHorizon
                 // disc instead; overlap inward one ring so LOD data exists
                 // right at the seam (hidden under real chunks by the client
                 // depth bias + near cutoff).
+                // Re-read each rescan (NOT cached at connect): CurrentChunkSentRadius
+                // tracks the player's live view distance, so a mid-session change
+                // retunes the ring within one rescan interval.
                 int sentRadius = (p as IServerPlayer)?.CurrentChunkSentRadius ?? 0;
                 if (sentRadius <= 0) continue;  // chunks still streaming; catch it next rescan
                 int maxR = Math.Max(sentRadius - 1, 1);

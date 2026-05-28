@@ -207,6 +207,8 @@ namespace TopoHorizon
             // band (hidden behind real chunks by the depth bias). This circle
             // matches VS's circular (Euclidean) real-chunk coverage and the
             // server's circular ring-skip — no dead band in any direction.
+            // Read live every frame (NOT cached at connect) so changing view
+            // distance mid-session retunes the boundary immediately.
             const float FadeBand = 48f;
             int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
             float nearCutoff = Math.Max(viewDist - FadeBand, 64f);
