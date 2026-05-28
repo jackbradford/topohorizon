@@ -61,6 +61,13 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
+        // Resident working set: keep tile VBOs only within LodChunkRadius of
+        // the camera. Hard-coded to match the server's Phase 5 value; Phase 6
+        // task 4 moves it to shared config. Re-evaluated when the camera
+        // crosses a tile boundary (tracked by lastWsTX/TZ).
+        private const int LodRenderRadiusChunks = 256;
+        private int lastWsTX = int.MinValue, lastWsTZ = int.MinValue;
+
         private class TileEntry
         {
             public int TX, TZ;
@@ -162,6 +169,21 @@ namespace TopoHorizon
             }
             if (!originSet) return;
 
+            EntityPlayer entity = capi.World?.Player?.Entity;
+            if (entity == null) return;
+
+            // Bound the resident tile set to LodChunkRadius around the camera:
+            // evict far tiles' VBOs, bring near ones back in. Only when the
+            // camera crosses a tile boundary (cheap, avoids per-frame churn).
+            int ptx = ChunkToTile((int)Math.Floor(entity.CameraPos.X / 32.0));
+            int ptz = ChunkToTile((int)Math.Floor(entity.CameraPos.Z / 32.0));
+            if (ptx != lastWsTX || ptz != lastWsTZ)
+            {
+                UpdateWorkingSet(ptx, ptz);
+                lastWsTX = ptx;
+                lastWsTZ = ptz;
+            }
+
             int rebuilt = 0;
             foreach (var tile in tiles.Values)
             {
@@ -173,9 +195,6 @@ namespace TopoHorizon
 
             if (shaderProg == null) return;
 
-            EntityPlayer entity = capi.World?.Player?.Entity;
-            if (entity == null) return;
-
             mvMat.Identity()
                  .Set(capi.Render.CameraMatrixOrigin)
                  .Translate(
@@ -185,11 +204,9 @@ namespace TopoHorizon
 
             // Cutoff tracks the server-approved view distance: the LOD fades
             // to opaque right at the real-chunk edge, with a small overlap
-            // band (hidden behind real chunks by the depth bias). The circle
-            // of radius = view distance is inscribed in the Chebyshev square
-            // of loaded real chunks, so there's no dead band even on the
-            // diagonals where the square reaches furthest. The remaining
-            // circle-vs-square mismatch is handled properly in Phase 6.
+            // band (hidden behind real chunks by the depth bias). This circle
+            // matches VS's circular (Euclidean) real-chunk coverage and the
+            // server's circular ring-skip — no dead band in any direction.
             const float FadeBand = 48f;
             int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
             float nearCutoff = Math.Max(viewDist - FadeBand, 64f);
@@ -210,6 +227,7 @@ namespace TopoHorizon
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("fadeBand", FadeBand);
+            float nearCutoffSq = nearCutoff * nearCutoff;
             foreach (var tile in tiles.Values)
             {
                 if (tile.Ref == null) continue;
@@ -220,11 +238,41 @@ namespace TopoHorizon
                 float maxx = (float)((tile.TX + 1) * TileSize * 32 + 32 - originX);
                 float minz = (float)(tile.TZ * TileSize * 32 - originZ);
                 float maxz = (float)((tile.TZ + 1) * TileSize * 32 + 32 - originZ);
-                if (!AabbInFrustum(minx, tile.MinY - 1f, minz, maxx, tile.MaxY + 1f, maxz)) continue;
+                float miny = tile.MinY - 1f, maxy = tile.MaxY + 1f;
+                if (!AabbInFrustum(minx, miny, minz, maxx, maxy, maxz)) continue;
+
+                // Cull-don't-discard: if the whole tile is inside the near
+                // disc, every fragment would hit the shader's `discard`. Skip
+                // the draw entirely. Tiles straddling the boundary still draw
+                // and let the fragment test handle the partial edge.
+                if (TileInsideNearDisc(minx, miny, minz, maxx, maxy, maxz, nearCutoffSq)) continue;
 
                 capi.Render.RenderMesh(tile.Ref);
             }
             shaderProg.Stop();
+        }
+
+        // True iff the tile's entire geometry has view-space xz-distance below
+        // the cutoff (== the shader's discard region). length(viewPos.xz) is
+        // convex, so its max over the AABB is attained at a corner; testing
+        // the 8 corners is therefore a safe upper bound — we never skip a tile
+        // that has a visible fragment. Mirrors the vertex shader's metric
+        // (viewPos = modelView · vertex; vCameraDist = length(viewPos.xz)).
+        private bool TileInsideNearDisc(float minx, float miny, float minz, float maxx, float maxy, float maxz, float nearCutoffSq)
+        {
+            float[] m = mvMat.Values;
+            float maxSq = 0f;
+            for (int ci = 0; ci < 8; ci++)
+            {
+                float x = (ci & 1) == 0 ? minx : maxx;
+                float y = (ci & 2) == 0 ? miny : maxy;
+                float z = (ci & 4) == 0 ? minz : maxz;
+                float vx = m[0] * x + m[4] * y + m[8] * z + m[12];
+                float vz = m[2] * x + m[6] * y + m[10] * z + m[14];
+                float dSq = vx * vx + vz * vz;
+                if (dSq > maxSq) maxSq = dSq;
+            }
+            return maxSq < nearCutoffSq;
         }
 
         // outM = a * b, both column-major (OpenGL) float[16].
@@ -277,6 +325,32 @@ namespace TopoHorizon
                 if (a * px + b * py + c * pz + d < 0) return false;
             }
             return true;
+        }
+
+        // Evict tile VBOs beyond the LOD radius and re-queue ones that come
+        // back into range, bounding resident GPU memory to a window around
+        // the camera regardless of how large the stored region is. TileEntry
+        // objects (and the client-side summaries they read) are kept — only
+        // the GPU mesh is freed — so a re-entering tile just rebuilds.
+        // Hysteresis: evict a little beyond the resident radius so a camera
+        // hovering on a boundary doesn't thrash build/free.
+        private void UpdateWorkingSet(int ptx, int ptz)
+        {
+            int residentTiles = (LodRenderRadiusChunks + TileSize - 1) / TileSize + 1;
+            int evictTiles = residentTiles + 2;
+            foreach (var tile in tiles.Values)
+            {
+                int d = Math.Max(Math.Abs(tile.TX - ptx), Math.Abs(tile.TZ - ptz));
+                if (d > evictTiles)
+                {
+                    if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
+                    tile.Dirty = false;  // don't rebuild while out of range
+                }
+                else if (d <= residentTiles && tile.Ref == null && !tile.Dirty)
+                {
+                    tile.Dirty = true;   // bring back into the working set
+                }
+            }
         }
 
         private void RebuildTile(TileEntry tile)
