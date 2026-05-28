@@ -147,9 +147,17 @@ So at most 4 tiles dirty per chunk update.
 - [ ] Phase 6 frustum culling + eviction now operate naturally on the
       per-tile `MeshRef`s introduced here.
 - [x] Near-field LOD/real-chunk transition gap (observed 2026-05-28).
-      Root cause: fixed circular `nearCutoff`/`fadeIn` (256/512) left a
-      dead band wherever real chunks stopped before the LOD turned
-      opaque, made direction-dependent by the circle-vs-Chebyshev-square
-      mismatch. Short-term fix: drive `nearCutoff` from
-      `LastApprovedViewDistance` with a 48-block fade band. Proper
-      shape-matched fix scoped into Phase 6.
+      **Actual root cause (data gap, not render gap):** Phase 5 ring-gen
+      excluded `cheb <= MaxChunkRadius` (server config = 48), assuming
+      real chunks fill chunk-radius 48. But the client only renders real
+      chunks out to its *own* view distance (`CurrentChunkSentRadius`,
+      well below 48 here). The annulus between the client's sent radius
+      and 48 had **neither real chunks nor LOD summaries generated** — an
+      ungenerated band, which is why no client-side cutoff change could
+      fill it. Fix: gate ring-gen per-player on `CurrentChunkSentRadius`
+      (overlap inward one ring), not the config max. Requires server
+      restart + regenerating the now-included annulus (~minutes).
+      Secondary/complementary render-side change (already shipped): drive
+      `nearCutoff` from `LastApprovedViewDistance` with a 48-block fade so
+      the LOD turns opaque at the real-chunk edge. Proper shape-matched
+      boundary still scoped into Phase 6.

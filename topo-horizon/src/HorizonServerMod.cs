@@ -330,11 +330,26 @@ namespace TopoHorizon
 
         private void RescanRingForAllPlayers()
         {
-            int maxR = sapi.Server.Config.MaxChunkRadius;
             int added = 0;
             foreach (var p in sapi.World.AllOnlinePlayers)
             {
                 if (p.Entity == null) continue;
+
+                // Gate the ring on where THIS player's real chunks actually
+                // end (CurrentChunkSentRadius), not the server's configured
+                // MaxChunkRadius. When a player's view distance is below
+                // MaxChunkRadius (e.g. MaxChunkRadius=48 but the client only
+                // pulls ~16 rings), real chunks stop well short of the config
+                // max. Gating on MaxChunkRadius left the annulus between the
+                // two with neither real chunks nor LOD summaries — the
+                // medium-distance band of missing terrain seen 2026-05-28.
+                // Overlap inward by one ring so LOD data exists right at the
+                // real-chunk seam (the overlap is hidden under real chunks by
+                // the client's depth bias + near cutoff).
+                int sentRadius = (p as IServerPlayer)?.CurrentChunkSentRadius ?? 0;
+                if (sentRadius <= 0) continue;  // chunks still streaming; catch it next rescan
+                int maxR = Math.Max(sentRadius - 1, 1);
+
                 int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
 
@@ -343,7 +358,7 @@ namespace TopoHorizon
                     for (int dx = -LodChunkRadius; dx <= LodChunkRadius; dx++)
                     {
                         int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
-                        if (cheb <= maxR) continue;  // vanilla chunk render handles these
+                        if (cheb <= maxR) continue;  // real chunks cover these
 
                         var key = (pcx + dx, pcz + dz);
                         if (store.TryGet(key.Item1, key.Item2, out _)) continue;
@@ -351,6 +366,10 @@ namespace TopoHorizon
                         if (lodCandidates.Add(key)) added++;
                     }
                 }
+
+                sapi.Logger.Notification(
+                    "[TopoHorizon] rescan {0}: chunkSentRadius={1}, LOD ring from chunk {2}",
+                    p.PlayerName, sentRadius, maxR + 1);
             }
             if (added > 0)
             {
