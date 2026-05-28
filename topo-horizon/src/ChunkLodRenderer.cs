@@ -176,12 +176,25 @@ namespace TopoHorizon
                      (float)(0      - entity.CameraPos.Y),
                      (float)(originZ - entity.CameraPos.Z));
 
+            // Cutoff tracks the server-approved view distance: the LOD fades
+            // to opaque right at the real-chunk edge, with a small overlap
+            // band (hidden behind real chunks by the depth bias). The circle
+            // of radius = view distance is inscribed in the Chebyshev square
+            // of loaded real chunks, so there's no dead band even on the
+            // diagonals where the square reaches furthest. The remaining
+            // circle-vs-square mismatch is handled properly in Phase 6.
+            const float FadeBand = 48f;
+            int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
+            float nearCutoff = Math.Max(viewDist - FadeBand, 64f);
+
             shaderProg.Use();
             capi.Render.GLEnableDepthTest();
             capi.Render.GLDepthMask(true);
             capi.Render.GlToggleBlend(true);
             shaderProg.UniformMatrix("projectionMatrix", capi.Render.CurrentProjectionMatrix);
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
+            shaderProg.Uniform("nearCutoff", nearCutoff);
+            shaderProg.Uniform("fadeBand", FadeBand);
             foreach (var tile in tiles.Values)
             {
                 if (tile.Ref != null) capi.Render.RenderMesh(tile.Ref);
@@ -358,12 +371,15 @@ in vec4 vColor;
 in float vCameraDist;
 out vec4 outColor;
 
-const float nearCutoff = 256.0;
-const float fadeIn     = 512.0;
+// Driven per-frame from the player's server-approved view distance so the
+// LOD turns opaque right where real chunks stop, instead of a fixed radius
+// that leaves a dead band in the medium distance. See incident-01 doc.
+uniform float nearCutoff;
+uniform float fadeBand;
 
 void main() {
     if (vCameraDist < nearCutoff) discard;
-    float alpha = smoothstep(nearCutoff, nearCutoff + fadeIn, vCameraDist) * vColor.a;
+    float alpha = smoothstep(nearCutoff, nearCutoff + fadeBand, vCameraDist) * vColor.a;
     outColor = vec4(vColor.rgb, alpha);
 }
 ";
