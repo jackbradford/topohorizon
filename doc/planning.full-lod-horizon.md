@@ -111,6 +111,38 @@ triangular.
 
 ## Milestone 2 — phased plan (DH-faithful voxel LOD)
 
+### Storage & streaming architecture (confirmed 2026-05-29)
+
+DH-faithful, adapted to VS:
+
+1. **Detail-0 column grids are the source of truth**, stored
+   **region-organized** on disk (region = 16×16 chunks; tunable — matches
+   the M1 render tile size). A block edit invalidates only the affected
+   column(s) / region.
+2. **Coarse detail levels are computed lazily and cached**, not
+   precomputed into a full on-disk pyramid: a memory LRU keyed by
+   `(region, detail)`. First request downsamples + caches; repeats and
+   other players hit the cache; an edit drops a region's cached coarse
+   levels. (Disk-persisting the cache is a later option if cold-start
+   recompute matters.) Chosen over an eager full pyramid because it gives
+   the same client perf and wire size without the ~1.33× disk or
+   precomputing levels no one views.
+3. **Serve the per-distance level**, streamed batched (<1 MB packets) +
+   distance-prioritized (reuses the Phase 6 push). The client receives
+   ready-to-mesh grids and never downsamples or holds detail-0 for distant
+   areas. Per-distance selection + batching compound to keep the wire
+   small even at a large radius.
+4. **Extraction is event-driven (chunk gen/edit), rate-limited,
+   incremental (re-extract only changed columns), and off the main
+   thread** (snapshot block/light on the tick, downsample/coalesce on a
+   worker) — so capture never stalls the server tick.
+
+The client `VoxelLodRenderer` transitions from client-extracting loaded
+chunks (the M2.3/M2.4 proof data source) to **consuming server-streamed
+grids**, rendered *past* the real-chunk edge with the near cutoff restored
+(no more overlay). The M2.3/M2.4 mesher + downsampler + detail-selection
+are reused unchanged; only the data source swaps.
+
 **M2.1 — Voxel-column data model. [DONE]** A column at (x,z) is a stack of
 segments `{bottomY, topY, blockId, blockLight, skyLight}`. Captures
 overhangs/caves/floating geometry; replaces `LodSummary` (added
@@ -175,22 +207,45 @@ detail change re-extracts the full chunk (~6 ms); caching detail-0 grids
 to avoid that is an M2.7 optimization. Seam cracks between detail levels
 are deferred to M2.6.
 
-**M2.5 — Storage + network rearchitecture.** New on-disk format: region +
-detail-level organized, variable-length columns, versioned (supersedes
-`THLD`; bump version + regenerate). Stream per region/detail-level with
-distance priority (extends the batched sync). Handles the ~100–1000×
-larger data volume.
+**M2.5 — Storage + network.** Staged so the *format and protocol* (painful
+to change later) are right from the first cut, with performance layered on
+after without rework. Implements the architecture above.
+
+- **M2.5a — Real distant voxel LOD, end-to-end (simple).** The milestone
+  that makes the LOD actually useful (renders *past* the loaded chunks).
+  - Server: wire `LodColumnExtractor` into always-on capture (chunk
+    gen/load + the Phase-5 ring), **main-thread, Phase-5-style
+    rate-limited** (defer the worker thread to M2.5b).
+  - **Detail-0 region store** on disk — new versioned, region-organized,
+    variable-length-column format. M1's `summary.lod`/`THLD` left intact
+    for the M1 renderer.
+  - **Downsample-on-send (no cache yet):** server downsamples the source
+    region to the client's per-distance level and streams it, batched
+    (<1 MB) + distance-prioritized.
+  - Client: `VoxelLodRenderer` consumes streamed grids instead of
+    client-extracting; **near cutoff restored** so boxes render only past
+    real chunks.
+- **M2.5b — Serving + capture performance** (no format/protocol change).
+  - Coarse-level **memory LRU cache** so repeat/multi-player serves skip
+    the downsample.
+  - Move extraction **off the main thread** (snapshot on tick, process on
+    a worker); **incremental** re-extract on edits (changed columns only).
 
 **M2.6 — Seam stitching + lighting/color fidelity.** Stitch boundaries
 between adjacent regions at different detail levels (DH "transitions") to
 kill cracks. Apply block + sky light, day/night, texture-averaged /
-biome-tinted colors, and fog parity with vanilla chunks.
+biome-tinted colors, and fog parity with vanilla chunks. (Also where the
+nearest-neighbor downsample improves to averaging/majority.)
 
-**M2.7 — Distant-generation parity + polish.** Configurable distant-gen
+**M2.7 — Distant-gen parity, polish, retire M1.** Configurable distant-gen
 feature level (cf. DH generation modes); fold the offline pre-gen (old
-Phase 7) into the voxel model; perf tuning (greedy meshing, buffer
-pooling, per-frame budgets); optionally ride `IStandardShaderProgram` for
-free lighting/fog if the vertex layout permits.
+Phase 7) into the region store; perf tuning (greedy meshing, buffer
+pooling, per-frame budgets, detail-0 grid caching to cut re-extract on
+detail change); optionally ride `IStandardShaderProgram` for free
+lighting/fog. **Retire the M1 heightmap path** (`ChunkLodRenderer`,
+`LodSummary`, `LodSummaryStore`/`THLD`, the client-extract proof source)
+once the voxel LOD is feature-complete and validated, and unify the
+duplicated matrix/frustum helpers.
 
 > The old Phase 7 (offline pre-gen) and Phase 8 (polish) are **absorbed
 > into M2.5 / M2.7** — they now target the voxel model, not the heightmap.
