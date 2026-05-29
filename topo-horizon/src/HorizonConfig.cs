@@ -29,11 +29,13 @@ namespace TopoHorizon
         public string DataSource { get; set; } = "dem";
 
         /// <summary>
-        /// M2.3 only (DataSource="voxel"): radius in chunks around the player
-        /// for the voxel-LOD near-field proof. Hard-bounded — keep small; this
-        /// renders detail-0 boxes (no detail pyramid yet, that's M2.4).
+        /// DataSource="voxel": radius in chunks around the player for the
+        /// voxel LOD. As of M2.4 far chunks render at coarse detail levels
+        /// (quadtree), so a larger radius is affordable — bounded only by the
+        /// client's loaded chunks (≈ view distance). Beyond that needs M2.5
+        /// streaming. Detail ramp is in VoxelLodRenderer.
         /// </summary>
-        public int VoxelProofRadius { get; set; } = 4;
+        public int VoxelProofRadius { get; set; } = 12;
 
         /// <summary>
         /// Meters per LOD-mesh vertex. Sets the coarseness of the mesh.

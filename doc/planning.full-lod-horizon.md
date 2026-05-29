@@ -158,12 +158,22 @@ face culling + small radius + 2-meshes/frame budget, mesh-once (no churn).
 **Not the final pipeline** — M2.5 streams distant grids and renders past
 the real-chunk edge; M2.4 adds detail levels so the radius can grow.
 
-**M2.4 — Detail levels (quadtree) + distance selection.** Build coarser
-levels by downsampling 2×2 columns into representative segments (preserve
-silhouette + color). Select detail per tile by camera distance (fine
-near, coarse far). **Load-bearing for feasibility:** full detail-0 over a
-256-chunk radius is multi-GB — the pyramid is what makes the range
-affordable.
+**M2.4 — Detail levels (quadtree) + distance selection. [DONE]**
+`LodColumnDownsampler` builds coarser levels by quadtree downsampling —
+each step merges 2×2 fine columns into one coarse column at 2× block
+spacing (32→16→…→1 cols/chunk), keeping full Y resolution so silhouettes
+and overhangs survive. M2.4 uses nearest-neighbor (SW sub-column);
+averaging/majority is an M2.7 refinement. `VoxelLodRenderer` now picks a
+per-chunk detail level by Chebyshev distance (detail 0 within
+`DetailZeroRings`=2, +1 every `RingsPerLevel`=4, capped at `MaxDetail`=4),
+extracts detail 0 then `DownsampleTo(detail)`, and re-meshes a chunk when
+its level changes (budgeted). Far chunks become a handful of big boxes, so
+the radius default rose 4→12 (still bounded by the client's loaded chunks
+≈ view distance; beyond that is M2.5). **Load-bearing for feasibility** —
+the pyramid is what makes the range affordable. Known cost: re-meshing on
+detail change re-extracts the full chunk (~6 ms); caching detail-0 grids
+to avoid that is an M2.7 optimization. Seam cracks between detail levels
+are deferred to M2.6.
 
 **M2.5 — Storage + network rearchitecture.** New on-disk format: region +
 detail-level organized, variable-length columns, versioned (supersedes

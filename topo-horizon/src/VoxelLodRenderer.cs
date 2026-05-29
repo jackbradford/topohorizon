@@ -40,10 +40,19 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
+        // Detail selection by chunk-distance (Chebyshev): the inner
+        // DetailZeroRings render at detail 0 (full), then every RingsPerLevel
+        // chunks the level coarsens by one, capped at MaxDetail. This is what
+        // keeps geometry bounded as the radius grows.
+        private const int DetailZeroRings = 2;
+        private const int RingsPerLevel = 4;
+        private const int MaxDetail = 4;
+
         private sealed class ChunkMesh
         {
             public MeshRef Ref;
             public int MinY, MaxY;
+            public int Detail;
         }
         private readonly Dictionary<(int X, int Z), ChunkMesh> chunks = new();
 
@@ -98,15 +107,18 @@ namespace TopoHorizon
                 chunks.Remove(k);
             }
 
-            // Mesh up to a budget of not-yet-meshed loaded chunks in radius.
+            // (Re)mesh up to a budget of chunks in radius that are missing or
+            // whose distance-based detail level has changed.
             int built = 0;
             for (int dz = -radiusChunks; dz <= radiusChunks && built < MaxChunkMeshesPerFrame; dz++)
             {
                 for (int dx = -radiusChunks; dx <= radiusChunks && built < MaxChunkMeshesPerFrame; dx++)
                 {
+                    int d = Math.Max(Math.Abs(dx), Math.Abs(dz));
+                    int detail = DetailForDistance(d);
                     var key = (pcx + dx, pcz + dz);
-                    if (chunks.ContainsKey(key)) continue;
-                    if (TryBuildChunk(key.Item1, key.Item2)) built++;
+                    if (chunks.TryGetValue(key, out var existing) && existing.Detail == detail) continue;
+                    if (TryBuildChunk(key.Item1, key.Item2, detail)) built++;
                 }
             }
 
@@ -144,12 +156,20 @@ namespace TopoHorizon
 
         private readonly List<(int X, int Z)> _evict = new();
 
-        private bool TryBuildChunk(int cx, int cz)
+        private static int DetailForDistance(int d)
+        {
+            if (d <= DetailZeroRings) return 0;
+            int lvl = 1 + (d - DetailZeroRings - 1) / RingsPerLevel;
+            return Math.Min(lvl, MaxDetail);
+        }
+
+        private bool TryBuildChunk(int cx, int cz, int detail)
         {
             var column = GetClientColumn(cx, cz);
             if (column == null) return false;
 
             var grid = LodColumnExtractor.Extract(column, cx, cz);
+            if (detail > 0) grid = LodColumnDownsampler.DownsampleTo(grid, detail);
 
             int minY = int.MaxValue, maxY = int.MinValue;
             foreach (var s in grid.Segments)
@@ -160,7 +180,12 @@ namespace TopoHorizon
             if (minY > maxY) { minY = 0; maxY = 0; }
 
             var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOf);
-            var cm = new ChunkMesh { MinY = minY, MaxY = maxY };
+
+            // Replace any existing mesh (e.g. rebuilding at a new detail level).
+            if (chunks.TryGetValue((cx, cz), out var old) && old.Ref != null)
+                capi.Render.DeleteMesh(old.Ref);
+
+            var cm = new ChunkMesh { MinY = minY, MaxY = maxY, Detail = detail };
             if (mesh != null) cm.Ref = capi.Render.UploadMesh(mesh);
             chunks[(cx, cz)] = cm;  // store even if empty so we don't retry every frame
             return true;
