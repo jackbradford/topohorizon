@@ -125,11 +125,20 @@ table; no per-column allocs, serializes directly for M2.5), and
 levels (M2.4) double the step; segment *coalescing* of like blocks is the
 extractor's job (M2.2), the model just holds the result.
 
-**M2.2 — Full-column extraction.** Read entire block columns from
-`IServerChunk` (bottom→top), coalesce into segments, capture color +
-block/sky light per segment. Replaces the `RainHeightMap` 4×4 sampling;
-covers both the live (`ChunkColumnLoaded`/`ChunkDirty`) and ring
-(`PeekChunkColumn`) paths.
+**M2.2 — Full-column extraction. [core DONE]** `HorizonServerMod.ExtractColumnGrid`
+walks every (x,z) column of a chunk bottom→top across its sub-chunks
+(`chunk.Data[(ly*32+z)*32+x]` after `Unpack_ReadOnly`), coalescing runs of
+the same block id (air skipped) into `LodSegment`s, capturing block + sky
+light (`Lighting.GetBlocklight/GetSunlight`) at the top of each run; sky-
+exposed tops get full sky light. Returns a detail-0 `LodColumnGrid`.
+Path-agnostic — both the live (`ChunkColumnLoaded`) and ring
+(`PeekChunkColumn`) paths supply a chunk column. Validate with
+`/topohorizon m2extract` (extracts the caller's loaded chunk; reports
+cols/segs/non-empty/max-per-col/timing + the center column's segments, to
+chat and the server log). **Deferred:** wiring into always-on capture —
+lands with M2.5 (storage), so we don't do full-column reads with nowhere
+to put the result. Color is still derived from block id at render (M1
+palette); switching to stored/averaged color is M2.6.
 
 **M2.3 — Cuboid rendering + face culling (near-field proof).** Render
 segments as colored boxes; cull hidden faces (between stacked solid
