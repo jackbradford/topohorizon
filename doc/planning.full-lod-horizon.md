@@ -120,13 +120,29 @@ DH-faithful, adapted to VS:
    the M1 render tile size). A block edit invalidates only the affected
    column(s) / region.
 2. **Coarse detail levels are computed lazily and cached**, not
-   precomputed into a full on-disk pyramid: a memory LRU keyed by
-   `(region, detail)`. First request downsamples + caches; repeats and
-   other players hit the cache; an edit drops a region's cached coarse
-   levels. (Disk-persisting the cache is a later option if cold-start
-   recompute matters.) Chosen over an eager full pyramid because it gives
-   the same client perf and wire size without the ~1.33× disk or
-   precomputing levels no one views.
+   precomputed into a full on-disk pyramid. Detail 0 is the only
+   authoritative on-disk data; coarse levels are derived from it. Chosen
+   over an eager full pyramid because it gives the same client perf and
+   wire size without the ~1.33× disk or precomputing levels no one views.
+   - **Cache behind a seam.** The coarse cache is an internal server-side
+     layer (`ICoarseCache`-style `TryGet/Put`, keyed by `(region,
+     detail)`). First request downsamples + caches; repeats/other players
+     hit it; an edit drops the region's cached coarse levels. Swapping the
+     backend touches **neither the wire protocol nor the detail-0 store
+     format** (the painful-to-change things), and the cache's own contents
+     are **regenerable from detail-0**, so the backend is free to change.
+   - **Default backend: memory LRU** (lean — no disk bloat; the only cost
+     is a ms-scale async recompute on a cold miss / post-restart).
+   - **Future toggle → disk-persisted backend** (config, e.g.
+     `CoarseCachePersist`, default off): the DH-faithful end of the
+     spectrum — survives restart, zero recompute, at the cost of disk that
+     grows like DH's multi-GB `.sqlite`. **Deferred, not built now**:
+     drop-in behind the seam when/if post-restart recompute is measured to
+     be a problem. Implementing it early buys nothing measured and costs
+     real complexity (coarse-grid serialization, cache-file format +
+     versioning, disk-cache invalidation on edits, size/eviction).
+     DH itself sits at this end — which is *why* its files balloon; we
+     make it opt-in rather than mandatory.
 3. **Serve the per-distance level**, streamed batched (<1 MB packets) +
    distance-prioritized (reuses the Phase 6 push). The client receives
    ready-to-mesh grids and never downsamples or holds detail-0 for distant
@@ -226,8 +242,11 @@ after without rework. Implements the architecture above.
     client-extracting; **near cutoff restored** so boxes render only past
     real chunks.
 - **M2.5b — Serving + capture performance** (no format/protocol change).
-  - Coarse-level **memory LRU cache** so repeat/multi-player serves skip
-    the downsample.
+  - Coarse-level cache **behind a backend seam** (`ICoarseCache`), with a
+    **memory-LRU** implementation so repeat/multi-player serves skip the
+    downsample. The seam lets the future disk-persist toggle
+    (`CoarseCachePersist`, see architecture §2) drop in without rework; it
+    is **not** implemented now.
   - Move extraction **off the main thread** (snapshot on tick, process on
     a worker); **incremental** re-extract on edits (changed columns only).
 
