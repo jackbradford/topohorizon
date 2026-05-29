@@ -111,11 +111,19 @@ triangular.
 
 ## Milestone 2 — phased plan (DH-faithful voxel LOD)
 
-**M2.1 — Voxel-column data model.** A column at (x,z) is a stack of
-segments `{bottomY, topY, blockId/color, blockLight, skyLight}`,
-coalescing vertical runs of similar blocks. Replaces `LodSummary`;
-captures overhangs/caves/floating geometry. Decide detail-0 horizontal
-resolution.
+**M2.1 — Voxel-column data model. [DONE]** A column at (x,z) is a stack of
+segments `{bottomY, topY, blockId, blockLight, skyLight}`. Captures
+overhangs/caves/floating geometry; replaces `LodSummary` (added
+alongside — M1 still runs until M2.2/M2.3 switch capture+render over).
+Implemented in `src/LodColumns.cs`: `LodSegment` (Y range as a half-open
+`[BottomY, TopY)`, blockId + block/sky light; color derived at render via
+the M1 material palette), `LodColumnGrid` (a square grid at one detail
+level, **CSR flat-packed** — all segments in one array, per-column offset
+table; no per-column allocs, serializes directly for M2.5), and
+`LodColumnGridBuilder` (filled column-by-column, row-major). Decisions:
+**detail 0 = per-block** (BlockStep=1, 32 cols/axis per chunk); coarser
+levels (M2.4) double the step; segment *coalescing* of like blocks is the
+extractor's job (M2.2), the model just holds the result.
 
 **M2.2 — Full-column extraction.** Read entire block columns from
 `IServerChunk` (bottom→top), coalesce into segments, capture color +
