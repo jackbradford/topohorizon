@@ -34,10 +34,6 @@ namespace TopoHorizon
         // this are swept so the next rescan re-queues and re-issues them.
         private const long InFlightTimeoutMs = 60_000;
 
-        // M2.2 voxel-column extraction.
-        private const int CS = 32;        // GlobalConstants.ChunkSize
-        private const byte FullSky = 31;  // MaxLightLevel (32) - 1; sky-exposed faces
-
         private ICoreServerAPI sapi;
         private HorizonConfig config;
         private LodSummaryStore store;
@@ -577,98 +573,16 @@ namespace TopoHorizon
         /// filter (median-substitute for impossible RainHeightMap values) as
         /// the load-driven path.
         /// </summary>
-        // ---- M2.2: voxel-column extraction (DH-faithful data model) --------
-        // Walk every (x,z) column of a chunk bottom→top across its sub-chunks,
-        // coalescing runs of the same block id (air = 0 skipped) into
-        // LodSegments, capturing block + sky light at the top of each run.
-        // Returns a detail-0 LodColumnGrid. Path-agnostic: both the live
-        // (ChunkColumnLoaded) and ring (PeekChunkColumn) paths supply a chunk
-        // column. NOT yet wired into always-on capture — that lands with M2.5
-        // (storage) so we don't pay full-column reads with nowhere to put them.
-        private LodColumnGrid ExtractColumnGrid(IWorldChunk[] column, int chunkX, int chunkZ)
-        {
-            int subCount = column.Length;
-            for (int cy = 0; cy < subCount; cy++) column[cy]?.Unpack_ReadOnly();
-
-            var b = new LodColumnGridBuilder(CS, CS * CS * 4);
-
-            for (int z = 0; z < CS; z++)
-            {
-                for (int x = 0; x < CS; x++)
-                {
-                    bool inRun = false;
-                    int runBlockId = 0, runBottomY = 0;
-
-                    for (int cy = 0; cy < subCount; cy++)
-                    {
-                        var sub = column[cy];
-                        int baseY = cy * CS;
-
-                        if (sub == null || sub.Empty)
-                        {
-                            // 32 air blocks: close any open run; its top is sky-exposed.
-                            if (inRun) { b.Add(MakeSeg(runBottomY, baseY, runBlockId, 0, FullSky)); inRun = false; }
-                            continue;
-                        }
-
-                        var data = sub.Data;
-                        var light = sub.Lighting;
-                        for (int ly = 0; ly < CS; ly++)
-                        {
-                            int idx = (ly * CS + z) * CS + x;
-                            int blockId = data[idx];
-                            int worldY = baseY + ly;
-
-                            if (blockId == 0)
-                            {
-                                // Air: close the run, lighting it from this air cell.
-                                if (inRun)
-                                {
-                                    b.Add(MakeSeg(runBottomY, worldY, runBlockId,
-                                        (byte)light.GetBlocklight(idx), (byte)light.GetSunlight(idx)));
-                                    inRun = false;
-                                }
-                            }
-                            else if (inRun && blockId == runBlockId)
-                            {
-                                // Same block: extend the run.
-                            }
-                            else
-                            {
-                                // New solid (start of column, or block-type change).
-                                if (inRun)
-                                    b.Add(MakeSeg(runBottomY, worldY, runBlockId,
-                                        (byte)light.GetBlocklight(idx), (byte)light.GetSunlight(idx)));
-                                runBlockId = blockId;
-                                runBottomY = worldY;
-                                inRun = true;
-                            }
-                        }
-                    }
-
-                    // Run reaching the top of the column is sky-exposed.
-                    if (inRun) b.Add(MakeSeg(runBottomY, subCount * CS, runBlockId, 0, FullSky));
-                    b.EndColumn();
-                }
-            }
-
-            return b.Build(0, chunkX * CS, chunkZ * CS);
-        }
-
-        private static LodSegment MakeSeg(int bottomY, int topY, int blockId, byte blockLight, byte skyLight)
-            => new LodSegment
-            {
-                BottomY = (ushort)bottomY,
-                TopY = (ushort)topY,
-                BlockId = blockId,
-                BlockLight = blockLight,
-                SkyLight = skyLight,
-            };
+        // ---- M2.2: voxel-column extraction validation -----------------------
+        // The extractor itself lives in LodColumnExtractor (shared with the
+        // client M2.3 renderer). NOT yet wired into always-on capture — that
+        // lands with M2.5 (storage), so we don't pay full-column reads with
+        // nowhere to put the output.
 
         // Assemble a loaded chunk column (null if none of its sub-chunks are loaded).
         private IWorldChunk[] GetLoadedColumn(int cx, int cz)
         {
-            int subCount = sapi.WorldManager.MapSizeY / CS;
+            int subCount = sapi.WorldManager.MapSizeY / LodColumnExtractor.CS;
             var col = new IWorldChunk[subCount];
             bool any = false;
             for (int cy = 0; cy < subCount; cy++)
@@ -690,7 +604,7 @@ namespace TopoHorizon
             if (column == null) return TextCommandResult.Error($"Chunk ({cx},{cz}) is not loaded.");
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var grid = ExtractColumnGrid(column, cx, cz);
+            var grid = LodColumnExtractor.Extract(column, cx, cz);
             sw.Stop();
 
             int nonEmpty = 0, maxSeg = 0;
@@ -701,7 +615,7 @@ namespace TopoHorizon
                 if (n > maxSeg) maxSeg = n;
             }
 
-            var center = grid.Column(CS / 2, CS / 2);
+            var center = grid.Column(LodColumnExtractor.CS / 2, LodColumnExtractor.CS / 2);
             var sb = new StringBuilder();
             sb.AppendFormat(
                 "[M2.2] chunk ({0},{1}) detail0: {2} cols, {3} segs total, {4} non-empty, max {5}/col, {6} ms.\ncenter col ({7} segs):",

@@ -17,6 +17,7 @@ namespace TopoHorizon
         private ICoreClientAPI capi;
         private HorizonRenderer demRenderer;
         private ChunkLodRenderer summaryRenderer;
+        private VoxelLodRenderer voxelRenderer;
         private DebugCubeRenderer debugCube;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
@@ -38,6 +39,15 @@ namespace TopoHorizon
             if (ds == "summaries")
             {
                 StartSummariesRenderer(api, config);
+                return;
+            }
+            if (ds == "voxel")
+            {
+                voxelRenderer = new VoxelLodRenderer(api, config.VoxelProofRadius);
+                api.Event.RegisterRenderer(voxelRenderer, EnumRenderStage.Opaque);
+                api.Logger.Notification(
+                    "[TopoHorizon] VoxelLodRenderer (M2.3 proof) registered for Opaque stage, radius {0} chunks",
+                    config.VoxelProofRadius);
                 return;
             }
             if (ds != "dem")
@@ -118,6 +128,7 @@ namespace TopoHorizon
         {
             demRenderer?.Dispose();
             summaryRenderer?.Dispose();
+            voxelRenderer?.Dispose();
             debugCube?.Dispose();
             base.Dispose();
         }

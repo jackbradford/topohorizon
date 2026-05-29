@@ -21,9 +21,19 @@ namespace TopoHorizon
         ///   "summaries" — Phase 2: build mesh from per-chunk LOD summaries
         ///                 streamed by the server. World-agnostic; no
         ///                 heightmap files required.
+        ///   "voxel"     — M2.3 near-field proof: client-extract loaded chunks
+        ///                 within VoxelProofRadius and render DH-style cuboid
+        ///                 LOD over them. Overlaps real terrain (proof only).
         /// Anything else falls back to "dem" with a warning.
         /// </summary>
         public string DataSource { get; set; } = "dem";
+
+        /// <summary>
+        /// M2.3 only (DataSource="voxel"): radius in chunks around the player
+        /// for the voxel-LOD near-field proof. Hard-bounded — keep small; this
+        /// renders detail-0 boxes (no detail pyramid yet, that's M2.4).
+        /// </summary>
+        public int VoxelProofRadius { get; set; } = 4;
 
         /// <summary>
         /// Meters per LOD-mesh vertex. Sets the coarseness of the mesh.

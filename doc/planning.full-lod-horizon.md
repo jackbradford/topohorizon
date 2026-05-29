@@ -140,11 +140,23 @@ lands with M2.5 (storage), so we don't do full-column reads with nowhere
 to put the result. Color is still derived from block id at render (M1
 palette); switching to stored/averaged color is M2.6.
 
-**M2.3 — Cuboid rendering + face culling (near-field proof).** Render
-segments as colored boxes; cull hidden faces (between stacked solid
-segments and shared neighbor-column faces); greedy-mesh where cheap.
-Validate at a small radius / detail 0 only — the first visibly DH-like
-result (blocky, with overhangs). Reuse the per-tile framework.
+**M2.3 — Cuboid rendering + face culling (near-field proof). [DONE]**
+`LodColumnMesher` turns a grid into a box mesh: per segment, emit the 6
+faces minus hidden ones — top/bottom culled against the adjacent segment
+in the same column, sides culled where the neighbor column is solid across
+`[BottomY, TopY)`. Flat directional-shaded color (top brightest) from the
+M1 palette; vertices origin-relative. `VoxelLodRenderer` (config
+`DataSource="voxel"`) client-extracts loaded chunks within
+`VoxelProofRadius` (default 4) into grids (shared `LodColumnExtractor`),
+meshes one per chunk, and draws them with the proven matrix/frustum
+protocol (incl. the degenerate-far-plane skip). It's a **proof**: a small
+negative depth bias overlays the boxes on the real chunks and there's no
+near cutoff, so the blocky result (overhangs, cliffs, cave mouths) is
+directly visible. Self-contained — duplicates the matrix/frustum helpers
+so the stable M1 renderer is untouched (unify when M1 retires). GPU-safe:
+face culling + small radius + 2-meshes/frame budget, mesh-once (no churn).
+**Not the final pipeline** — M2.5 streams distant grids and renders past
+the real-chunk edge; M2.4 adds detail levels so the radius can grow.
 
 **M2.4 — Detail levels (quadtree) + distance selection.** Build coarser
 levels by downsampling 2×2 columns into representative segments (preserve
