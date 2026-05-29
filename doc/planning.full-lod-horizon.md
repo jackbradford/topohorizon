@@ -1,19 +1,19 @@
 # Full LOD Horizon Mod — Planning
 
-**Status:** Phases 0–5 complete and validated in-game (2026-05-28).
-Summary-driven LOD with on-demand ring generation renders a gap-free
-horizon out to `LodChunkRadius`. The 2026-05-27/28 incident-01 work (GPU
-lockup, then three layers of near-field gaps) is resolved — see
-`incident-01.full-lod-horizon.md`. **Phase 6 (streaming + culling)
-complete and validated in-game 2026-05-28** — per-tile frustum culling,
-working-set eviction, near-disc cull, config-driven LodChunkRadius
-(clamped vs MaxChunkRadius), batched initial sync, live view-distance
-reactivity. (Frustum culling needed one fix: VS's infinite-far
-projection makes the Gribb-Hartmann far plane degenerate — see Tribal
-knowledge.) **Next: Phase 7 (offline pre-gen).** Phase 1+ replanned
-2026-05-25 — see "Goals (codified)" and
-"Phased build plan (revised)" below; older sections are kept for
-historical context but superseded where they conflict.
+**Status:** **Milestone 1 — heightmap LOD prototype — COMPLETE & validated
+in-game 2026-05-28** (Phases 0–6). The full pipeline works end to end:
+capture LOD from worldgen → persist → stream → per-tile mesh →
+frustum-cull + evict, out to `LodChunkRadius`. The 2026-05-27/28
+incident-01 work (GPU lockup + three near-field-gap layers + the
+infinite-far frustum-plane fix) is resolved; see
+`incident-01.full-lod-horizon.md` and Tribal knowledge. **Known
+limitation:** M1 uses a single-height-per-column heightmap (`LodSummary`)
+— it renders as a faceted triangle sheet and can't show overhangs, caves,
+cliffs, or floating geometry. **The project now pivots to Milestone 2: a
+faithful Distant Horizons reproduction — voxel-column LOD.** See "Project
+North Star" and "Milestone 2" below. (Phase 1+ replanned 2026-05-25;
+older sections kept for historical context, superseded where they
+conflict.)
 
 ## Goals (codified 2026-05-25)
 
@@ -58,7 +58,105 @@ What this excludes:
 - No real-world-Portland-specific code in `topo-horizon`. It should drop
   unchanged into any VS world.
 
-## Architecture (revised 2026-05-25)
+## Project North Star — a faithful Distant Horizons reproduction
+
+The end goal of `topo-horizon` is to reproduce **Distant Horizons** (the
+Minecraft LOD mod) faithfully in Vintage Story: distant terrain rendered
+as true low-detail **voxel geometry**, out to hundreds of chunks,
+generated from live block content.
+
+**Milestone 1 (Phases 0–6, complete) built the *pipeline*** — capture
+from worldgen, persist, stream, per-tile mesh, frustum-cull/evict — but
+took a **heightmap shortcut** for the data model: one surface height +
+color per 8-block sample (`LodSummary`). That cannot represent overhangs,
+caves, cliffs, or floating geometry, and renders as a faceted triangle
+sheet. DH instead stores **vertical column segments** and renders
+**boxes** — which is exactly why DH looks blocky/voxel and M1 looks
+triangular.
+
+### What "faithful" means — the DH pillars
+
+| Pillar | Distant Horizons | Milestone 1 (now) | Milestone 2 (target) |
+|---|---|---|---|
+| Data model | multi-segment vertical columns (overhangs, caves, floating) | single height per column (heightmap) | multi-segment columns |
+| Detail levels | quadtree mipmap, detail 0..N, downsampled | single resolution (8-block) | quadtree, distance-selected |
+| Geometry | colored cuboids/quads, hidden-face culled | triangulated heightfield | cuboids + face culling |
+| Lighting | block + sky light per data point, day/night | per-vertex color only | block + sky light, day/night |
+| Storage | region files, per detail level | one fixed 96 B/chunk record | region + detail-level, variable-length |
+| Range scaling | coarse-far / fine-near, seam-stitched | uniform detail, hard far edge | distance-based detail + seam stitch |
+| Distant gen | configurable background worldgen | `PeekChunkColumn` ring (kept) | same, capturing full columns |
+
+### Carries over from Milestone 1 — do NOT rebuild
+
+- Server-side ring generation via `PeekChunkColumn(Terrain)` (Phase 5) —
+  still how distant LODs are generated; M2 just extracts full columns
+  instead of 16 heights.
+- Client/server split, network push, batched initial sync (Phase 6).
+- Per-tile `MeshRef` rendering framework + manual frustum culling
+  (incl. the degenerate-far-plane fix) + working-set eviction (Phase 6).
+- Per-world persistence model, deploy/test/debug workflow, the
+  `.frustumtest` diagnostic.
+
+### Gets replaced
+
+- `LodSummary` (16 heights + 16 block ids) → vertical column-segment
+  structure.
+- Heightfield triangulation in `ChunkLodRenderer` → cuboid mesh
+  generation with face culling.
+- Single resolution → quadtree detail levels (downsample + distance
+  select).
+- `THLD` fixed-record store → region + detail-level, variable-length
+  format.
+- Color-only vertices → color + block/sky light.
+
+## Milestone 2 — phased plan (DH-faithful voxel LOD)
+
+**M2.1 — Voxel-column data model.** A column at (x,z) is a stack of
+segments `{bottomY, topY, blockId/color, blockLight, skyLight}`,
+coalescing vertical runs of similar blocks. Replaces `LodSummary`;
+captures overhangs/caves/floating geometry. Decide detail-0 horizontal
+resolution.
+
+**M2.2 — Full-column extraction.** Read entire block columns from
+`IServerChunk` (bottom→top), coalesce into segments, capture color +
+block/sky light per segment. Replaces the `RainHeightMap` 4×4 sampling;
+covers both the live (`ChunkColumnLoaded`/`ChunkDirty`) and ring
+(`PeekChunkColumn`) paths.
+
+**M2.3 — Cuboid rendering + face culling (near-field proof).** Render
+segments as colored boxes; cull hidden faces (between stacked solid
+segments and shared neighbor-column faces); greedy-mesh where cheap.
+Validate at a small radius / detail 0 only — the first visibly DH-like
+result (blocky, with overhangs). Reuse the per-tile framework.
+
+**M2.4 — Detail levels (quadtree) + distance selection.** Build coarser
+levels by downsampling 2×2 columns into representative segments (preserve
+silhouette + color). Select detail per tile by camera distance (fine
+near, coarse far). **Load-bearing for feasibility:** full detail-0 over a
+256-chunk radius is multi-GB — the pyramid is what makes the range
+affordable.
+
+**M2.5 — Storage + network rearchitecture.** New on-disk format: region +
+detail-level organized, variable-length columns, versioned (supersedes
+`THLD`; bump version + regenerate). Stream per region/detail-level with
+distance priority (extends the batched sync). Handles the ~100–1000×
+larger data volume.
+
+**M2.6 — Seam stitching + lighting/color fidelity.** Stitch boundaries
+between adjacent regions at different detail levels (DH "transitions") to
+kill cracks. Apply block + sky light, day/night, texture-averaged /
+biome-tinted colors, and fog parity with vanilla chunks.
+
+**M2.7 — Distant-generation parity + polish.** Configurable distant-gen
+feature level (cf. DH generation modes); fold the offline pre-gen (old
+Phase 7) into the voxel model; perf tuning (greedy meshing, buffer
+pooling, per-frame budgets); optionally ride `IStandardShaderProgram` for
+free lighting/fog if the vertex layout permits.
+
+> The old Phase 7 (offline pre-gen) and Phase 8 (polish) are **absorbed
+> into M2.5 / M2.7** — they now target the voxel model, not the heightmap.
+
+## Architecture (revised 2026-05-25 — Milestone 1 / heightmap)
 
 ### Data layers
 
@@ -296,7 +394,12 @@ canonical source pointers live in `doc/notes.custom-mesh-rendering.md`.
 - **Pre-gen for Portland:** bbox-driven server admin command,
   idempotent, resumable.
 
-## Phased build plan (revised 2026-05-25)
+## Milestone 1 — phased build plan (heightmap prototype, Phases 0–6, COMPLETE)
+
+> This is the **completed Milestone 1** track. It validated the
+> capture→persist→stream→render→cull pipeline on a heightmap data model.
+> Milestone 2 (above) rearchitects the data model and rendering toward a
+> faithful Distant Horizons reproduction while reusing this pipeline.
 
 **Supersedes the old 6-phase DEM-driven plan that lived in this section.**
 The original phases 1–3 (load heightmap, build mesh, gradient color) are
