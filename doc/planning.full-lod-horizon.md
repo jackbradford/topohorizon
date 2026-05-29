@@ -5,11 +5,13 @@ Summary-driven LOD with on-demand ring generation renders a gap-free
 horizon out to `LodChunkRadius`. The 2026-05-27/28 incident-01 work (GPU
 lockup, then three layers of near-field gaps) is resolved — see
 `incident-01.full-lod-horizon.md`. **Phase 6 (streaming + culling)
-implemented 2026-05-28, pending in-game verification** — per-tile frustum
-culling, working-set eviction, near-disc cull, config-driven
-LodChunkRadius (clamped vs MaxChunkRadius), batched initial sync, live
-view-distance reactivity. Next: verify in-game, then Phase 7 (offline
-pre-gen). Phase 1+ replanned 2026-05-25 — see "Goals (codified)" and
+complete and validated in-game 2026-05-28** — per-tile frustum culling,
+working-set eviction, near-disc cull, config-driven LodChunkRadius
+(clamped vs MaxChunkRadius), batched initial sync, live view-distance
+reactivity. (Frustum culling needed one fix: VS's infinite-far
+projection makes the Gribb-Hartmann far plane degenerate — see Tribal
+knowledge.) **Next: Phase 7 (offline pre-gen).** Phase 1+ replanned
+2026-05-25 — see "Goals (codified)" and
 "Phased build plan (revised)" below; older sections are kept for
 historical context but superseded where they conflict.
 
@@ -558,8 +560,10 @@ was wrong; do NOT reintroduce a square test. Remaining polish here:
   give lighting/fog/time-of-day for free if the vertex layout permits.
   Phase 0 used a custom shader because we hadn't proven the std-shader
   path; worth retrying now that the basics work.
-- **Frustum culling.** Need to confirm whether VS culls IRenderer-bound
-  meshes automatically or if we have to AABB-vs-frustum manually.
+- ~~**Frustum culling.**~~ RESOLVED: IRenderer meshes are NOT auto-culled
+  (we call `RenderMesh` per tile), so we cull manually — extract planes
+  from our own `proj·modelView`, positive-vertex AABB test per tile. See
+  the far-plane gotcha in Tribal knowledge.
 - **Pre-gen performance.** Real chunks-per-second rate on the dev box
   determines whether the Portland bbox is an overnight job or a
   multi-day batch.
@@ -576,6 +580,19 @@ debugging to find:
   `requiredOnClient: true`, `requiredOnServer: false`. Without
   `requiredOnServer: false`, VS auto-disables the mod when connecting to
   a server that doesn't have it installed.
+- **VS uses an infinite-far projection → degenerate far plane.** The
+  client projection matrix is `m[10]=m[11]=-1, m[15]=0` (far plane at
+  infinity). Gribb-Hartmann frustum extraction then yields a far plane
+  with a *zero* normal `(0,0,0,d)`. fp rounding in the clip multiply
+  leaves a tiny (~1e-8) spurious normal; dotted against mesh-relative
+  vertex coords up to ±16k it overwhelms `d` and flips sign, wrongly
+  culling distant geometry — and since the spurious normal rotates with
+  the camera, *which* geometry flickers as you turn. Fix: when doing your
+  own frustum culling in VS, **skip any plane whose normal is ~0**
+  (`|n|² < 1e-6`); a degenerate plane is no constraint, correct for
+  infinite-far. Real planes have `|n|² ~ O(1)`. (Diagnosed 2026-05-28 via
+  the `.frustumtest` command: the far-plane distance varied with position
+  instead of being constant.)
 - **Data paths split:** `capi.GetOrCreateDataPath("Heightmaps")` honors
   `--dataPath`, but `ModPaths` in `clientsettings.json` is *not*
   controlled by `--dataPath` — sed the absolute paths after relocating a
