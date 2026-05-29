@@ -37,6 +37,7 @@ namespace TopoHorizon
         private ICoreServerAPI sapi;
         private HorizonConfig config;
         private LodSummaryStore store;
+        private readonly LodColumnStore columnStore = new();  // M2.5a voxel source of truth
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         private IServerNetworkChannel channel;
@@ -148,6 +149,10 @@ namespace TopoHorizon
                 .BeginSubCommand("m2extract")
                 .WithDescription("M2.2: extract a voxel-column grid for the caller's loaded chunk and report stats")
                 .HandleWith(OnM2ExtractCommand)
+                .EndSubCommand()
+                .BeginSubCommand("m2store")
+                .WithDescription("M2.5a: column-store stats + a serialize round-trip check on the caller's chunk")
+                .HandleWith(OnM2StoreCommand)
                 .EndSubCommand();
         }
 
@@ -156,6 +161,7 @@ namespace TopoHorizon
             string baseDir = sapi.GetOrCreateDataPath(
                 Path.Combine("topo-horizon", sapi.WorldManager.SaveGame.SavegameIdentifier));
             lodFilePath = Path.Combine(baseDir, "summary.lod");
+            columnStore.Init(Path.Combine(baseDir, "columns"));  // M2.5a region files
 
             try
             {
@@ -179,9 +185,10 @@ namespace TopoHorizon
             try
             {
                 store.Save(lodFilePath);
+                columnStore.SaveAll();  // M2.5a: flush dirty region files
                 sapi.Logger.Notification(
-                    "[TopoHorizon] Saved {0} chunk summaries to {1}",
-                    store.Count, lodFilePath);
+                    "[TopoHorizon] Saved {0} chunk summaries to {1}; column store flushed ({2} chunks / {3} regions resident)",
+                    store.Count, lodFilePath, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             }
             catch (Exception ex)
             {
@@ -466,7 +473,11 @@ namespace TopoHorizon
                         if ((long)dx * dx + (long)dz * dz <= maxRSq) continue;  // real chunks (circular) cover these
 
                         var key = (pcx + dx, pcz + dz);
-                        if (store.TryGet(key.Item1, key.Item2, out _)) continue;
+                        // M2.5a: gate on the column store (the voxel source of
+                        // truth) so the ring regenerates column grids, not just
+                        // M1 summaries. Existing summary-only chunks re-peek to
+                        // gain a column grid (a one-time refill).
+                        if (columnStore.Has(key.Item1, key.Item2)) continue;
                         if (lodInFlight.ContainsKey(key)) continue;
                         if (lodCandidates.Add(key)) added++;
                     }
@@ -563,6 +574,10 @@ namespace TopoHorizon
                 // broadcasts the batch to all connected clients.
                 dirtyForPush.Add((cx, cz));
             }
+
+            // M2.5a: also capture the detail-0 voxel column grid (source of
+            // truth for the voxel LOD). M1 summary above is kept until M2.7.
+            columnStore.Put(cx, cz, LodColumnExtractor.Extract(column, cx, cz));
         }
 
         /// <summary>
@@ -626,6 +641,51 @@ namespace TopoHorizon
                 if (shown++ >= 12) { sb.Append(" ..."); break; }
                 sb.AppendFormat(" [{0}-{1} id{2} bl{3} sk{4}]", s.BottomY, s.TopY, s.BlockId, s.BlockLight, s.SkyLight);
             }
+            string report = sb.ToString();
+            sapi.Logger.Notification("[TopoHorizon] {0}", report.Replace("\n", " "));
+            return TextCommandResult.Success(report);
+        }
+
+        private TextCommandResult OnM2StoreCommand(TextCommandCallingArgs args)
+        {
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int cx = (int)Math.Floor(pos.X / 32.0);
+            int cz = (int)Math.Floor(pos.Z / 32.0);
+
+            var sb = new StringBuilder();
+            sb.AppendFormat("[M2.5a] column store: {0} chunks total ({1} chunks / {2} regions resident).\n",
+                columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
+
+            if (!columnStore.TryGet(cx, cz, out var grid))
+            {
+                var column = GetLoadedColumn(cx, cz);
+                if (column == null)
+                    return TextCommandResult.Success(sb.AppendFormat("chunk ({0},{1}) not stored and not loaded.", cx, cz).ToString());
+                grid = LodColumnExtractor.Extract(column, cx, cz);
+                sb.AppendFormat("chunk ({0},{1}) not yet stored (extracted live for the check).\n", cx, cz);
+            }
+            else
+            {
+                sb.AppendFormat("chunk ({0},{1}) is stored.\n", cx, cz);
+            }
+
+            // Serialize round-trip: grid -> msg -> grid, verify it survives packing.
+            var rt = LodColumnGridMsg.From(cx, cz, grid).ToGrid();
+            bool ok = rt.Segments.Length == grid.Segments.Length
+                      && rt.ColumnStart.Length == grid.ColumnStart.Length
+                      && rt.DetailLevel == grid.DetailLevel
+                      && rt.ColumnsPerEdge == grid.ColumnsPerEdge;
+            if (ok && grid.Segments.Length > 0)
+            {
+                var a = grid.Segments[grid.Segments.Length / 2];
+                var b = rt.Segments[grid.Segments.Length / 2];
+                ok = a.BottomY == b.BottomY && a.TopY == b.TopY && a.BlockId == b.BlockId
+                     && a.BlockLight == b.BlockLight && a.SkyLight == b.SkyLight;
+            }
+            sb.AppendFormat("grid: detail {0}, {1} cols, {2} segs. serialize round-trip {3}.",
+                grid.DetailLevel, grid.ColumnCount, grid.Segments.Length, ok ? "OK" : "MISMATCH");
+
             string report = sb.ToString();
             sapi.Logger.Notification("[TopoHorizon] {0}", report.Replace("\n", " "));
             return TextCommandResult.Success(report);

@@ -229,18 +229,25 @@ after without rework. Implements the architecture above.
 
 - **M2.5a — Real distant voxel LOD, end-to-end (simple).** The milestone
   that makes the LOD actually useful (renders *past* the loaded chunks).
-  - Server: wire `LodColumnExtractor` into always-on capture (chunk
-    gen/load + the Phase-5 ring), **main-thread, Phase-5-style
-    rate-limited** (defer the worker thread to M2.5b).
-  - **Detail-0 region store** on disk — new versioned, region-organized,
-    variable-length-column format. M1's `summary.lod`/`THLD` left intact
-    for the M1 renderer.
-  - **Downsample-on-send (no cache yet):** server downsamples the source
-    region to the client's per-distance level and streams it, batched
-    (<1 MB) + distance-prioritized.
-  - Client: `VoxelLodRenderer` consumes streamed grids instead of
-    client-extracting; **near cutoff restored** so boxes render only past
-    real chunks.
+  Split into two testable sub-steps (data path, then transport+render).
+  - **M2.5a-i — server data path. [DONE]** `LodColumnGridMsg`/`LodRegionData`
+    protobuf serialization (reused for disk + the M2.5a-ii wire);
+    `LodColumnStore` — detail-0 grids keyed by chunk, grouped into
+    16×16-chunk **regions**, LRU-resident with disk paging (full detail-0
+    is GB-scale, can't be all-RAM like M1) + an in-memory presence index
+    so the ring's ~260k `Has()` checks/scan stay O(1). `OnChunkPeeked`
+    extracts the column grid into the store; the ring now **gates on the
+    column store** so it regenerates columns (existing summary-only chunks
+    re-peek — a one-time refill, hours for full radius, minutes for the
+    near ring). Load/save on SaveGameLoaded/GameWorldSave;
+    `/topohorizon m2store` validates (stats + serialize round-trip). M1
+    capture/store kept intact alongside.
+  - **M2.5a-ii — transport + render.** `LodColumnBatch` network message;
+    **downsample-on-send** (server downsamples the stored detail-0 to the
+    client's per-distance level, batched <1 MB + distance-prioritized);
+    client column store; `VoxelLodRenderer` consumes streamed grids
+    instead of client-extracting, **near cutoff restored** so boxes render
+    only past real chunks.
 - **M2.5b — Serving + capture performance** (no format/protocol change).
   - Coarse-level cache **behind a backend seam** (`ICoarseCache`), with a
     **memory-LRU** implementation so repeat/multi-player serves skip the
