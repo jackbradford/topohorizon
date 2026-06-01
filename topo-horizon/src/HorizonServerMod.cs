@@ -761,21 +761,35 @@ namespace TopoHorizon
         }
 
         // Server-side equivalent of the voxel renderer's near-cutoff disc:
-        // Euclidean sentRadius blocks, NO overlap. Used for the M2 streaming
-        // paths (rescan enqueue, peek-completion enqueue, push-time drop) so
-        // we don't send chunks the renderer would cull anyway — saves the
-        // ~1% bandwidth/memory leak observed via /lodstat where chunks at
-        // cheb 16-31 (corner positions with d² > 961 but ≤ 1024) were
-        // shipped to the client only to be immediately culled.
-        // The M1 peek disc-skip (in the rescan's outer continue) stays wider
+        // Euclidean radius, NO overlap. Used for the M2 streaming paths
+        // (rescan enqueue, peek-completion enqueue, push-time drop) so we
+        // don't send chunks the renderer would cull anyway.
+        //
+        // **Effective radius = max(sentRadius, desired-in-chunks)**. During
+        // the join window CurrentChunkSentRadius is briefly 1, 2, 3 before
+        // climbing to its target value. A disc check at that moment misses
+        // everything (sentRadius² = 1, 4, 9), and any chunk peek/enqueue that
+        // races the join leaks into Pending with NO further protection — the
+        // chunks reach the client store and persist (no LRU yet). Observed
+        // via /lodstat as exactly-full-perimeter counts at every cheb level.
+        // DesiredViewDistance is set client → server at connect and stays
+        // stable, so it's the reliable bound even while sentRadius spools up.
+        //
+        // When both are unknown, return true (= "inside disc, don't enqueue")
+        // — better to delay enqueue by a tick than to ship inner chunks.
+        //
+        // The M1 peek disc-skip (the rescan's outer continue) stays wider
         // — sentRadius-1 with overlap — because M1's fade band needs LOD
         // summaries inside the seam to interpolate.
         private static bool IsInsideVoxelDisc(IServerPlayer p, int dx, int dz)
         {
-            if (p == null) return false;
+            if (p == null) return true;
             int sentRadius = p.CurrentChunkSentRadius;
-            if (sentRadius <= 0) return false;
-            long radSq = (long)sentRadius * sentRadius;
+            int desiredBlocks = p.WorldData?.DesiredViewDistance ?? 0;
+            int desiredChunks = (desiredBlocks + 31) / 32;  // ceil to chunks
+            int effectiveRadius = Math.Max(sentRadius, desiredChunks);
+            if (effectiveRadius <= 0) return true;
+            long radSq = (long)effectiveRadius * effectiveRadius;
             return (long)dx * dx + (long)dz * dz <= radSq;
         }
 
