@@ -256,6 +256,27 @@ namespace TopoHorizon
             }
         }
 
+        /// <summary>
+        /// Remove a chunk from the store (used by /topohorizon repeek to
+        /// invalidate boundary chunks captured under an old peek policy so
+        /// the rescan re-enqueues them for fresh peeking). Returns true
+        /// if the chunk was present.
+        /// </summary>
+        public bool Remove(int cx, int cz)
+        {
+            lock (lockObj)
+            {
+                if (!present.Remove((cx, cz))) return false;
+                var rk = RegionOf(cx, cz);
+                var region = GetRegion(rk, create: false);
+                if (region != null && region.Grids.Remove((cx, cz)))
+                {
+                    region.Dirty = true;
+                }
+                return true;
+            }
+        }
+
         private Region GetRegion((int RX, int RZ) rk, bool create)
         {
             if (resident.TryGetValue(rk, out var r)) { Touch(rk, r); return r; }

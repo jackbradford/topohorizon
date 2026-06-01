@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -191,6 +192,11 @@ namespace TopoHorizon
                 .BeginSubCommand("m2store")
                 .WithDescription("M2.5a: column-store stats + a serialize round-trip check on the caller's chunk")
                 .HandleWith(OnM2StoreCommand)
+                .EndSubCommand()
+                .BeginSubCommand("repeek")
+                .WithDescription("Invalidate stored LOD chunks within <radius> chunks of caller so the rescan re-peeks them under the current UntilPass setting. Use when peek policy changed and existing chunks have stale data.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .HandleWith(OnRepeekCommand)
                 .EndSubCommand();
         }
 
@@ -1137,6 +1143,59 @@ namespace TopoHorizon
             string report = sb.ToString();
             sapi.Logger.Notification("[TopoHorizon] {0}", report.Replace("\n", " "));
             return TextCommandResult.Success(report);
+        }
+
+        /// <summary>
+        /// Invalidate stored LOD chunks within a chunk-Chebyshev radius of
+        /// the caller, so the next rescan re-enqueues them for peek under
+        /// the current UntilPass setting. Use after a peek-policy change
+        /// (e.g. Terrain -> Vegetation) when existing region files hold
+        /// stale data and the visible seam needs refreshing without nuking
+        /// the entire column store.
+        /// </summary>
+        private TextCommandResult OnRepeekCommand(TextCommandCallingArgs args)
+        {
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int pcx = (int)Math.Floor(pos.X / 32.0);
+            int pcz = (int)Math.Floor(pos.Z / 32.0);
+            int radius = (int)args[0];
+            if (radius < 1 || radius > lodChunkRadius)
+                return TextCommandResult.Error($"radius must be in [1, {lodChunkRadius}]");
+
+            int removed = 0;
+            for (int dz = -radius; dz <= radius; dz++)
+            {
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int cx = pcx + dx, cz = pcz + dz;
+                    if (columnStore.Remove(cx, cz))
+                    {
+                        coarseCache.Invalidate(cx, cz);
+                        removed++;
+                    }
+                }
+            }
+            // Clear per-player Pending entries that point at the invalidated
+            // region; the rescan will rebuild them after the chunks re-peek.
+            foreach (var st in playerColumnStates.Values)
+            {
+                st.Pending.RemoveWhere(k => {
+                    int dx = k.Item1 - pcx, dz = k.Item2 - pcz;
+                    return Math.Abs(dx) <= radius && Math.Abs(dz) <= radius;
+                });
+                st.SentDetail.Keys.ToList().ForEach(k => {
+                    int dx = k.Item1 - pcx, dz = k.Item2 - pcz;
+                    if (Math.Abs(dx) <= radius && Math.Abs(dz) <= radius) st.SentDetail.Remove(k);
+                });
+            }
+
+            string msg = string.Format(
+                "[topohorizon repeek] invalidated {0} chunks within radius {1} of ({2},{3}). " +
+                "Next rescan tick will enqueue them for peek; expect drain at LodGenChunksPerSec={4}.",
+                removed, radius, pcx, pcz, genBudgetPerTick);
+            sapi.Logger.Notification(msg);
+            return TextCommandResult.Success(msg);
         }
 
         private bool TryComputeSummaryFromChunks(int chunkX, int chunkZ, IServerChunk[] column, out LodSummary summary)
