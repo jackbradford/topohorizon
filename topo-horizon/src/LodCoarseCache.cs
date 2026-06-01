@@ -29,6 +29,10 @@ namespace TopoHorizon
     /// levels). Tracked O(1) for Get/Put via a per-key dictionary node into
     /// a linked-list. Invalidate is O(D) where D is the number of distinct
     /// detail levels cached for a chunk (5 in current ramp).
+    ///
+    /// **Thread-safe.** Single internal lock so PushColumns (main thread)
+    /// and OnChunkPeeked's off-thread extract callback (worker thread) can
+    /// share it. Contention is brief — operations are pure memory.
     /// </summary>
     public sealed class MemoryCoarseCache : ICoarseCache
     {
@@ -39,6 +43,7 @@ namespace TopoHorizon
         }
 
         private readonly int maxEntries;
+        private readonly object lockObj = new();
         private readonly Dictionary<(int X, int Z, int Detail), LinkedListNode<Entry>> map = new();
         private readonly LinkedList<Entry> lru = new();
         // Optional reverse-index by (cx, cz) → set of detail levels currently
@@ -51,67 +56,79 @@ namespace TopoHorizon
             this.maxEntries = maxEntries;
         }
 
-        public int Count => map.Count;
+        public int Count
+        {
+            get { lock (lockObj) return map.Count; }
+        }
 
         public bool TryGet(int chunkX, int chunkZ, int detail, out LodColumnGrid grid)
         {
-            if (map.TryGetValue((chunkX, chunkZ, detail), out var node))
+            lock (lockObj)
             {
-                lru.Remove(node);
-                lru.AddFirst(node);
-                grid = node.Value.Grid;
-                return true;
+                if (map.TryGetValue((chunkX, chunkZ, detail), out var node))
+                {
+                    lru.Remove(node);
+                    lru.AddFirst(node);
+                    grid = node.Value.Grid;
+                    return true;
+                }
+                grid = null;
+                return false;
             }
-            grid = null;
-            return false;
         }
 
         public void Put(int chunkX, int chunkZ, int detail, LodColumnGrid grid)
         {
             var key = (chunkX, chunkZ, detail);
-            if (map.TryGetValue(key, out var existing))
+            lock (lockObj)
             {
-                existing.Value.Grid = grid;
-                lru.Remove(existing);
-                lru.AddFirst(existing);
-                return;
-            }
-            var node = lru.AddFirst(new Entry { Key = key, Grid = grid });
-            map[key] = node;
-            if (!byChunk.TryGetValue((chunkX, chunkZ), out var details))
-            {
-                details = new List<int>(4);
-                byChunk[(chunkX, chunkZ)] = details;
-            }
-            details.Add(detail);
-
-            while (map.Count > maxEntries)
-            {
-                var victim = lru.Last;
-                if (victim == null) break;
-                lru.RemoveLast();
-                var vk = victim.Value.Key;
-                map.Remove(vk);
-                if (byChunk.TryGetValue((vk.X, vk.Z), out var ds))
+                if (map.TryGetValue(key, out var existing))
                 {
-                    ds.Remove(vk.Detail);
-                    if (ds.Count == 0) byChunk.Remove((vk.X, vk.Z));
+                    existing.Value.Grid = grid;
+                    lru.Remove(existing);
+                    lru.AddFirst(existing);
+                    return;
+                }
+                var node = lru.AddFirst(new Entry { Key = key, Grid = grid });
+                map[key] = node;
+                if (!byChunk.TryGetValue((chunkX, chunkZ), out var details))
+                {
+                    details = new List<int>(4);
+                    byChunk[(chunkX, chunkZ)] = details;
+                }
+                details.Add(detail);
+
+                while (map.Count > maxEntries)
+                {
+                    var victim = lru.Last;
+                    if (victim == null) break;
+                    lru.RemoveLast();
+                    var vk = victim.Value.Key;
+                    map.Remove(vk);
+                    if (byChunk.TryGetValue((vk.X, vk.Z), out var ds))
+                    {
+                        ds.Remove(vk.Detail);
+                        if (ds.Count == 0) byChunk.Remove((vk.X, vk.Z));
+                    }
                 }
             }
         }
 
         public void Invalidate(int chunkX, int chunkZ)
         {
-            if (!byChunk.TryGetValue((chunkX, chunkZ), out var details)) return;
-            foreach (var d in details)
+            lock (lockObj)
             {
-                if (map.TryGetValue((chunkX, chunkZ, d), out var node))
+                if (!byChunk.TryGetValue((chunkX, chunkZ), out var details)) return;
+                foreach (var d in details)
                 {
-                    lru.Remove(node);
-                    map.Remove((chunkX, chunkZ, d));
+                    if (map.TryGetValue((chunkX, chunkZ, d), out var node))
+                    {
+                        lru.Remove(node);
+                        map.Remove((chunkX, chunkZ, d));
+                    }
                 }
+                byChunk.Remove((chunkX, chunkZ));
             }
-            byChunk.Remove((chunkX, chunkZ));
         }
     }
 }

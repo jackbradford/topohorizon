@@ -874,24 +874,22 @@ namespace TopoHorizon
                 try
                 {
                     var grid = LodColumnExtractor.Extract(capturedColumn, capturedCx, capturedCz);
+                    // The expensive part (region merge + possible region
+                    // load on disk) runs on the LodColumnStore worker via
+                    // SchedulePut — safe to invoke from this worker
+                    // thread, and Has() reflects the put synchronously.
+                    columnStore.SchedulePut(capturedCx, capturedCz, grid);
+                    coarseCache.Invalidate(capturedCx, capturedCz);
+                    // EnqueueColumnForAllInRangePlayers touches
+                    // playerColumnStates + st.Pending which are owned by the
+                    // main thread (read by PushColumns each tick), so it has
+                    // to hop back. This is the only main-thread step now —
+                    // pure dictionary inserts, no disk.
                     sapi.Event.EnqueueMainThreadTask(() =>
                     {
-                        var sw = System.Diagnostics.Stopwatch.StartNew();
-                        long mPut = 0, mInv = 0, mEnq = 0;
-                        columnStore.Put(capturedCx, capturedCz, grid);
-                        mPut = sw.ElapsedMilliseconds;
-                        coarseCache.Invalidate(capturedCx, capturedCz);
-                        mInv = sw.ElapsedMilliseconds;
                         EnqueueColumnForAllInRangePlayers(capturedCx, capturedCz);
-                        mEnq = sw.ElapsedMilliseconds;
                         Interlocked.Decrement(ref pendingExtracts);
-                        if (sw.ElapsedMilliseconds > 50)
-                        {
-                            sapi.Logger.Notification(
-                                "[TopoHorizon] writeback ({0},{1}) {2}ms (put={3} inv={4} enq={5})",
-                                capturedCx, capturedCz, sw.ElapsedMilliseconds, mPut, mInv - mPut, mEnq - mInv);
-                        }
-                    }, "topohorizon-extract-writeback");
+                    }, "topohorizon-extract-enqueue");
                 }
                 catch (Exception ex)
                 {
@@ -1048,8 +1046,10 @@ namespace TopoHorizon
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             sb.AppendFormat("[M2.5b] coarse cache: {0} entries; pending extracts: {1}.\n",
                 coarseCache.Count, pendingExtracts);
-            sb.AppendFormat("[M2.5b] region loader: {0} pending; {1} loaded; {2} scheduled total.\n",
-                columnStore.PendingLoadCount, columnStore.LoadedCount, columnStore.ScheduledCount);
+            sb.AppendFormat("[M2.5b] region worker: {0} queued; loads {1}/{2}; puts {3}/{4}.\n",
+                columnStore.PendingWorkCount,
+                columnStore.LoadedCount, columnStore.ScheduledCount,
+                columnStore.PutCount, columnStore.ScheduledPutCount);
 
             if (!columnStore.TryGet(cx, cz, out var grid))
             {

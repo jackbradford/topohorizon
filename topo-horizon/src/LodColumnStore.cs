@@ -49,16 +49,27 @@ namespace TopoHorizon
         private readonly HashSet<(int X, int Z)> present = new();
         private string baseDir;
 
-        // Async load queue + worker. PushColumns calls ScheduleLoad on miss
-        // (returns immediately, region loads in the background). When the
-        // load completes, the region is inserted under lock from the worker
-        // thread, so a subsequent main-thread TryGetIfResident hits.
-        private readonly ConcurrentQueue<(int RX, int RZ)> loadQueue = new();
+        // Async work queue + worker. Shared between region loads (from
+        // PushColumns misses) and region puts (from off-thread extract
+        // writebacks). Both kinds carry a region key; puts also carry the
+        // chunk grid to merge. Worker thread does all disk I/O and lock-
+        // protected mutations off the main thread.
+        private enum WorkKind : byte { Load, Put }
+        private readonly struct WorkItem
+        {
+            public readonly WorkKind Kind;
+            public readonly int RX, RZ;
+            public readonly int CX, CZ;          // Put only
+            public readonly LodColumnGrid Grid;  // Put only
+            public WorkItem(WorkKind kind, int rx, int rz, int cx, int cz, LodColumnGrid grid)
+            { Kind = kind; RX = rx; RZ = rz; CX = cx; CZ = cz; Grid = grid; }
+        }
+        private readonly ConcurrentQueue<WorkItem> workQueue = new();
         private readonly HashSet<(int RX, int RZ)> loadingOrPending = new();
-        private Thread loaderThread;
-        private volatile bool loaderStop;
-        private readonly ManualResetEventSlim loaderSignal = new(false);
-        private long loadedCount, scheduledCount;
+        private Thread workerThread;
+        private volatile bool workerStop;
+        private readonly ManualResetEventSlim workerSignal = new(false);
+        private long loadedCount, scheduledCount, putCount, scheduledPutCount;
 
         public void Init(string dir)
         {
@@ -70,56 +81,75 @@ namespace TopoHorizon
 
         private void StartLoader()
         {
-            loaderStop = false;
-            loaderThread = new Thread(LoaderLoop) { IsBackground = true, Name = "TopoHorizon-RegionLoader" };
-            loaderThread.Start();
+            workerStop = false;
+            workerThread = new Thread(WorkerLoop) { IsBackground = true, Name = "TopoHorizon-LodWorker" };
+            workerThread.Start();
         }
 
         public void Shutdown()
         {
-            loaderStop = true;
-            loaderSignal.Set();
-            loaderThread?.Join(1000);
+            workerStop = true;
+            workerSignal.Set();
+            workerThread?.Join(1000);
         }
 
-        private void LoaderLoop()
+        private void WorkerLoop()
         {
-            while (!loaderStop)
+            while (!workerStop)
             {
-                loaderSignal.Wait();
-                loaderSignal.Reset();
-                while (loadQueue.TryDequeue(out var rk))
+                workerSignal.Wait();
+                workerSignal.Reset();
+                while (workQueue.TryDequeue(out var item))
                 {
-                    if (loaderStop) return;
-                    // Are we still wanting this region? It may have been
-                    // resident by the time we got here (a Put on the main
-                    // thread or another scheduled load).
-                    lock (lockObj)
-                    {
-                        if (resident.ContainsKey(rk))
-                        {
-                            loadingOrPending.Remove(rk);
-                            continue;
-                        }
-                    }
-                    Region r;
-                    try { r = LoadRegion(rk); }
-                    catch { r = null; }
-                    lock (lockObj)
-                    {
-                        loadingOrPending.Remove(rk);
-                        if (r == null)
-                        {
-                            // No file. Nothing to install.
-                            continue;
-                        }
-                        if (resident.ContainsKey(rk)) continue;  // raced; discard
-                        resident[rk] = r;
-                        r.LruNode = lru.AddFirst(rk);
-                        EvictIfNeeded();
-                        Interlocked.Increment(ref loadedCount);
-                    }
+                    if (workerStop) return;
+                    if (item.Kind == WorkKind.Load) HandleLoad((item.RX, item.RZ));
+                    else HandlePut(item);
                 }
+            }
+        }
+
+        private void HandleLoad((int RX, int RZ) rk)
+        {
+            // Are we still wanting this region? It may have been brought
+            // resident by a put or another scheduled load.
+            lock (lockObj)
+            {
+                if (resident.ContainsKey(rk))
+                {
+                    loadingOrPending.Remove(rk);
+                    return;
+                }
+            }
+            Region r;
+            try { r = LoadRegion(rk); }
+            catch { r = null; }
+            lock (lockObj)
+            {
+                loadingOrPending.Remove(rk);
+                if (r == null) return;  // no file; nothing to install
+                if (resident.ContainsKey(rk)) return;  // raced; discard
+                resident[rk] = r;
+                r.LruNode = lru.AddFirst(rk);
+                EvictIfNeeded();
+                Interlocked.Increment(ref loadedCount);
+            }
+        }
+
+        private void HandlePut(WorkItem item)
+        {
+            var rk = (item.RX, item.RZ);
+            // Ensure the region is resident; load if needed. All under lock
+            // to keep the resident + LRU + present sets consistent. Disk I/O
+            // happens inside the lock — acceptable because we're on the
+            // worker thread, not the main tick.
+            lock (lockObj)
+            {
+                var region = GetRegion(rk, create: true);
+                region.Grids[(item.CX, item.CZ)] = item.Grid;
+                region.Dirty = true;
+                // present is already populated synchronously by SchedulePut
+                // so Has() reflects the put before the worker drains it.
+                Interlocked.Increment(ref putCount);
             }
         }
 
@@ -168,23 +198,44 @@ namespace TopoHorizon
 
         /// <summary>
         /// Schedule a background load for the region containing this chunk.
-        /// No-op if already resident or already queued. The loader worker
-        /// runs disk I/O off the main thread; the region is installed into
-        /// the resident set when the load completes.
+        /// No-op if already resident or already queued. The worker runs disk
+        /// I/O off the main thread; the region is installed into the
+        /// resident set when the load completes.
         /// </summary>
         public void ScheduleLoad(int cx, int cz)
         {
             var rk = RegionOf(cx, cz);
-            bool kick;
+            bool kick = false;
             lock (lockObj)
             {
                 if (resident.ContainsKey(rk)) return;
                 if (!loadingOrPending.Add(rk)) return;
-                loadQueue.Enqueue(rk);
+                workQueue.Enqueue(new WorkItem(WorkKind.Load, rk.RX, rk.RZ, 0, 0, null));
                 Interlocked.Increment(ref scheduledCount);
                 kick = true;
             }
-            if (kick) loaderSignal.Set();
+            if (kick) workerSignal.Set();
+        }
+
+        /// <summary>
+        /// Schedule a background put for (cx, cz) -> grid. Main-thread-safe:
+        /// updates <c>present</c> synchronously so Has() reflects the put
+        /// immediately (the rescan depends on it), then queues the actual
+        /// region merge + dirty marking on the worker thread. Replaces the
+        /// synchronous <see cref="Put"/> + <c>EnqueueMainThreadTask</c>
+        /// pattern that put 60-200 ms of region load on the main thread per
+        /// peek writeback.
+        /// </summary>
+        public void SchedulePut(int cx, int cz, LodColumnGrid grid)
+        {
+            lock (lockObj)
+            {
+                present.Add((cx, cz));
+            }
+            var rk = RegionOf(cx, cz);
+            workQueue.Enqueue(new WorkItem(WorkKind.Put, rk.RX, rk.RZ, cx, cz, grid));
+            Interlocked.Increment(ref scheduledPutCount);
+            workerSignal.Set();
         }
 
         /// <summary>O(1) presence check (in-memory index, no disk paging).</summary>
@@ -318,7 +369,10 @@ namespace TopoHorizon
 
         public int ResidentRegionCount { get { lock (lockObj) return resident.Count; } }
         public int PendingLoadCount { get { lock (lockObj) return loadingOrPending.Count; } }
+        public int PendingWorkCount => workQueue.Count;
         public long LoadedCount => Interlocked.Read(ref loadedCount);
         public long ScheduledCount => Interlocked.Read(ref scheduledCount);
+        public long PutCount => Interlocked.Read(ref putCount);
+        public long ScheduledPutCount => Interlocked.Read(ref scheduledPutCount);
     }
 }
