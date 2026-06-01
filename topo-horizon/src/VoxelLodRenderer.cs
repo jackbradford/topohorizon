@@ -7,22 +7,21 @@ using Vintagestory.API.MathTools;
 namespace TopoHorizon
 {
     /// <summary>
-    /// M2.3 near-field proof of the DH-faithful voxel renderer. Client-extracts
-    /// loaded chunks within a small radius into <see cref="LodColumnGrid"/>s
-    /// (M2.2 extractor), meshes them as cuboids with hidden-face culling (M2.3
-    /// mesher), and draws them with the proven M1 render protocol (origin-
-    /// relative verts, frustum cull incl. the degenerate-far-plane skip).
+    /// M2.5a-ii client-side voxel LOD renderer. Reads <see cref="LodColumnGrid"/>s
+    /// streamed by the server (downsampled per-distance) from
+    /// <see cref="HorizonClientStoreMod"/>, meshes them as cuboid columns with
+    /// hidden-face culling (M2.3 mesher), and draws them with the proven
+    /// world-space render protocol (origin-relative verts, per-tile MeshRefs,
+    /// frustum cull incl. the degenerate-far-plane skip from Phase 6).
     ///
-    /// This deliberately renders ON TOP of the real chunks (small negative
-    /// depth bias) and ignores the near cutoff, so the blocky voxel result —
-    /// overhangs, cliffs, cave mouths — is directly visible for validation. It
-    /// is NOT the final pipeline: M2.5 streams distant column grids from the
-    /// server and renders them past the real-chunk edge. Self-contained
-    /// (duplicates the matrix/frustum helpers from ChunkLodRenderer) so the
-    /// stable M1 renderer is untouched; unify when M1 is retired.
+    /// Boxes render only past the real-chunk edge — the server's LOD ring
+    /// skips chunks already covered by real geometry (see
+    /// <c>HorizonServerMod.RescanRingForAllPlayers</c>), so the renderer trusts
+    /// the streamed set as its near cutoff. No depth bias.
     ///
-    /// Enabled via config DataSource="voxel". Radius is hard-bounded for GPU
-    /// safety (face culling + small radius + per-frame mesh budget).
+    /// Replaces the M2.3/M2.4 client-extract-and-downsample proof path; the
+    /// loaded-chunks-only radius is gone, so the renderer can cover the full
+    /// LOD ring (config.LodChunkRadius).
     /// </summary>
     public class VoxelLodRenderer : IRenderer
     {
@@ -30,6 +29,7 @@ namespace TopoHorizon
         private const int MaxChunkMeshesPerFrame = 2;
 
         private readonly ICoreClientAPI capi;
+        private readonly HorizonClientStoreMod store;
         private readonly int radiusChunks;
 
         private double originX, originZ;
@@ -40,14 +40,6 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
-        // Detail selection by chunk-distance (Chebyshev): the inner
-        // DetailZeroRings render at detail 0 (full), then every RingsPerLevel
-        // chunks the level coarsens by one, capped at MaxDetail. This is what
-        // keeps geometry bounded as the radius grows.
-        private const int DetailZeroRings = 2;
-        private const int RingsPerLevel = 4;
-        private const int MaxDetail = 4;
-
         private sealed class ChunkMesh
         {
             public MeshRef Ref;
@@ -55,16 +47,28 @@ namespace TopoHorizon
             public int Detail;
         }
         private readonly Dictionary<(int X, int Z), ChunkMesh> chunks = new();
+        // Server-pushed updates land here; OnRenderFrame builds nearest-first
+        // up to a per-frame budget so a heavy initial-sync batch doesn't stall
+        // the GL thread.
+        private readonly HashSet<(int X, int Z)> dirty = new();
+        private readonly List<(int X, int Z)> _evict = new();
 
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
 
-        public VoxelLodRenderer(ICoreClientAPI capi, int radiusChunks)
+        public VoxelLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store, int radiusChunks)
         {
             this.capi = capi;
+            this.store = store;
             this.radiusChunks = Math.Max(1, radiusChunks);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
+            store.ColumnsUpdated += OnColumnsUpdated;
+        }
+
+        private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
+        {
+            foreach (var k in keys) dirty.Add(k);
         }
 
         private bool LoadShader()
@@ -96,7 +100,8 @@ namespace TopoHorizon
                 originSet = true;
             }
 
-            // Evict chunk meshes outside the radius (Chebyshev).
+            // Evict meshes outside the render radius (Chebyshev). The store may
+            // hold them; only the GPU-resident mesh is dropped.
             _evict.Clear();
             foreach (var kv in chunks)
                 if (Math.Max(Math.Abs(kv.Key.X - pcx), Math.Abs(kv.Key.Z - pcz)) > radiusChunks)
@@ -107,19 +112,19 @@ namespace TopoHorizon
                 chunks.Remove(k);
             }
 
-            // (Re)mesh up to a budget of chunks in radius that are missing or
-            // whose distance-based detail level has changed.
+            // Build up to N nearest-dirty chunks per frame. O(|dirty| * N) per
+            // frame; |dirty| can be ~ ring size during initial sync. Refine
+            // with a pri-queue if it becomes a hot spot (M2.5b material).
             int built = 0;
-            for (int dz = -radiusChunks; dz <= radiusChunks && built < MaxChunkMeshesPerFrame; dz++)
+            while (built < MaxChunkMeshesPerFrame && dirty.Count > 0)
             {
-                for (int dx = -radiusChunks; dx <= radiusChunks && built < MaxChunkMeshesPerFrame; dx++)
-                {
-                    int d = Math.Max(Math.Abs(dx), Math.Abs(dz));
-                    int detail = DetailForDistance(d);
-                    var key = (pcx + dx, pcz + dz);
-                    if (chunks.TryGetValue(key, out var existing) && existing.Detail == detail) continue;
-                    if (TryBuildChunk(key.Item1, key.Item2, detail)) built++;
-                }
+                if (!TryPickNearestDirty(pcx, pcz, out var key)) break;
+                dirty.Remove(key);
+                int dist = Math.Max(Math.Abs(key.X - pcx), Math.Abs(key.Z - pcz));
+                if (dist > radiusChunks) continue;   // out-of-range; skip mesh, leave evicted
+                if (!store.TryGetColumn(key.X, key.Z, out var grid)) continue;
+                BuildChunkMesh(key, grid);
+                built++;
             }
 
             // Render.
@@ -154,23 +159,21 @@ namespace TopoHorizon
             shaderProg.Stop();
         }
 
-        private readonly List<(int X, int Z)> _evict = new();
-
-        private static int DetailForDistance(int d)
+        private bool TryPickNearestDirty(int pcx, int pcz, out (int X, int Z) best)
         {
-            if (d <= DetailZeroRings) return 0;
-            int lvl = 1 + (d - DetailZeroRings - 1) / RingsPerLevel;
-            return Math.Min(lvl, MaxDetail);
+            best = default;
+            int bestDist = int.MaxValue;
+            bool found = false;
+            foreach (var k in dirty)
+            {
+                int d = Math.Max(Math.Abs(k.X - pcx), Math.Abs(k.Z - pcz));
+                if (d < bestDist) { bestDist = d; best = k; found = true; }
+            }
+            return found;
         }
 
-        private bool TryBuildChunk(int cx, int cz, int detail)
+        private void BuildChunkMesh((int X, int Z) key, LodColumnGrid grid)
         {
-            var column = GetClientColumn(cx, cz);
-            if (column == null) return false;
-
-            var grid = LodColumnExtractor.Extract(column, cx, cz);
-            if (detail > 0) grid = LodColumnDownsampler.DownsampleTo(grid, detail);
-
             int minY = int.MaxValue, maxY = int.MinValue;
             foreach (var s in grid.Segments)
             {
@@ -181,28 +184,12 @@ namespace TopoHorizon
 
             var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOf);
 
-            // Replace any existing mesh (e.g. rebuilding at a new detail level).
-            if (chunks.TryGetValue((cx, cz), out var old) && old.Ref != null)
+            if (chunks.TryGetValue(key, out var old) && old.Ref != null)
                 capi.Render.DeleteMesh(old.Ref);
 
-            var cm = new ChunkMesh { MinY = minY, MaxY = maxY, Detail = detail };
+            var cm = new ChunkMesh { MinY = minY, MaxY = maxY, Detail = grid.DetailLevel };
             if (mesh != null) cm.Ref = capi.Render.UploadMesh(mesh);
-            chunks[(cx, cz)] = cm;  // store even if empty so we don't retry every frame
-            return true;
-        }
-
-        private IWorldChunk[] GetClientColumn(int cx, int cz)
-        {
-            var ba = capi.World.BlockAccessor;
-            int subCount = ba.MapSizeY / CS;
-            var col = new IWorldChunk[subCount];
-            bool any = false;
-            for (int cy = 0; cy < subCount; cy++)
-            {
-                col[cy] = ba.GetChunk(cx, cy, cz);
-                if (col[cy] != null) any = true;
-            }
-            return any ? col : null;
+            chunks[key] = cm;  // store even if empty so we don't retry every frame
         }
 
         // blockId -> packed 0xRRGGBB via the M1 material palette.
@@ -279,6 +266,7 @@ namespace TopoHorizon
 
         public void Dispose()
         {
+            if (store != null) store.ColumnsUpdated -= OnColumnsUpdated;
             foreach (var kv in chunks)
                 if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             chunks.Clear();
@@ -286,9 +274,6 @@ namespace TopoHorizon
             shaderProg = null;
         }
 
-        // Negative depth bias makes the proof boxes win the depth tie against
-        // the coplanar real chunks, so the voxel result overlays (and is
-        // clearly visible). No near cutoff — we want to see the near boxes.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
@@ -297,10 +282,7 @@ uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 out vec4 vColor;
 void main() {
-    vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
-    vec4 clipPos = projectionMatrix * viewPos;
-    clipPos.z -= clipPos.w * 0.0001;
-    gl_Position = clipPos;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(vertex, 1.0);
     vColor = color;
 }
 ";

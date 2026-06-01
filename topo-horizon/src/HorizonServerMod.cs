@@ -63,6 +63,25 @@ namespace TopoHorizon
         }
         private readonly List<SyncJob> syncJobs = new();
 
+        // --- M2.5a-ii column streaming ---------------------------------------
+        // Per-player state: which detail level (if any) the player has received
+        // for each chunk, and a pending set populated by rescan + OnChunkPeeked.
+        // Downsample-on-send: a single detail-0 grid in the store can be served
+        // to different players at different coarseness based on each player's
+        // distance, so we serialize the per-distance downsample on the push
+        // path rather than storing per-level copies (architecture §2 lazy coarse).
+        private sealed class PlayerColumnState
+        {
+            public IServerPlayer Player;
+            public readonly Dictionary<(int X, int Z), byte> SentDetail = new();
+            public readonly HashSet<(int X, int Z)> Pending = new();
+        }
+        private readonly Dictionary<string, PlayerColumnState> playerColumnStates = new();
+
+        // VS non-creative packet cap is 1 MB. 700 KB matches the M1 batch cap;
+        // we estimate bytes per grid (header + arrays) before adding to a batch.
+        private const int MaxColumnBatchBytes = 700_000;
+
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
 
         public override void Start(ICoreAPI api)
@@ -72,7 +91,8 @@ namespace TopoHorizon
             // HorizonClientStoreMod mirrors this on the client side.
             api.Network
                 .RegisterChannel(ChannelName)
-                .RegisterMessageType<LodSummaryBatch>();
+                .RegisterMessageType<LodSummaryBatch>()
+                .RegisterMessageType<LodColumnBatch>();
         }
 
         public override void StartServerSide(ICoreServerAPI api)
@@ -112,6 +132,7 @@ namespace TopoHorizon
             api.Event.ChunkDirty += OnChunkDirty;
             api.Event.ChunkColumnLoaded += OnChunkColumnLoaded;
             api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
+            api.Event.PlayerDisconnect += OnPlayerDisconnect;
             api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
             api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
 
@@ -220,6 +241,7 @@ namespace TopoHorizon
             if (dirtyColumns.Count > 0) DrainDirty();
             if (dirtyForPush.Count > 0) PushDirty();
             if (syncJobs.Count > 0) DrainSyncJobs();
+            if (playerColumnStates.Count > 0) PushColumns();
         }
 
         private void DrainDirty()
@@ -261,6 +283,14 @@ namespace TopoHorizon
 
         private void OnPlayerNowPlaying(IServerPlayer player)
         {
+            // M2.5a-ii: create per-player column state. Pending population
+            // happens on the next rescan (forced immediate by lastRescanMs=-1
+            // below), so the player picks up everything currently in the
+            // column store at their target detail in a few ticks.
+            if (!playerColumnStates.ContainsKey(player.PlayerName))
+                playerColumnStates[player.PlayerName] = new PlayerColumnState { Player = player };
+            lastRescanMs = -1;
+
             if (channel == null || store.Count == 0) return;
 
             // Snapshot the store and queue it for batched delivery (see
@@ -273,6 +303,87 @@ namespace TopoHorizon
             sapi.Logger.Notification(
                 "[TopoHorizon] Queued initial sync for {0}: {1} summaries in batches of {2}",
                 player.PlayerName, entries.Count, InitialSyncBatchChunks);
+        }
+
+        private void OnPlayerDisconnect(IServerPlayer player)
+        {
+            playerColumnStates.Remove(player.PlayerName);
+        }
+
+        // M2.5a-ii: one batch per player per drain tick (10/sec). For each
+        // player with Pending entries, scan to find the nearest in Chebyshev
+        // distance, downsample its stored detail-0 grid to the per-distance
+        // target level, and accumulate into a LodColumnBatch until either the
+        // size budget or pending set is exhausted.
+        private readonly List<((int X, int Z) Key, int Dist)> _columnScratch = new();
+        private void PushColumns()
+        {
+            foreach (var st in playerColumnStates.Values)
+            {
+                if (st.Player.ConnectionState == EnumClientState.Offline) continue;
+                if (st.Pending.Count == 0) continue;
+                if (st.Player.Entity == null) continue;
+
+                int pcx = (int)Math.Floor(st.Player.Entity.Pos.X / 32.0);
+                int pcz = (int)Math.Floor(st.Player.Entity.Pos.Z / 32.0);
+
+                // Snapshot pending with their current distance, then sort
+                // ascending so we drain the visually-closest chunks first.
+                _columnScratch.Clear();
+                foreach (var c in st.Pending)
+                {
+                    int d = Math.Max(Math.Abs(c.X - pcx), Math.Abs(c.Z - pcz));
+                    _columnScratch.Add((c, d));
+                }
+                _columnScratch.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+
+                var batch = new LodColumnBatch();
+                int estBytes = 64;  // batch envelope
+                int dropped = 0;
+
+                for (int i = 0; i < _columnScratch.Count; i++)
+                {
+                    var entry = _columnScratch[i];
+                    var key = entry.Key;
+                    if (!columnStore.TryGet(key.X, key.Z, out var grid))
+                    {
+                        // Was Has() at enqueue but evicted since? Unusual — let it requeue.
+                        st.Pending.Remove(key);
+                        dropped++;
+                        continue;
+                    }
+                    int detail = LodDetailLevels.DetailForDistance(entry.Dist);
+                    var coarse = detail > grid.DetailLevel
+                        ? LodColumnDownsampler.DownsampleTo(grid, detail)
+                        : grid;
+                    var msg = LodColumnGridMsg.From(key.X, key.Z, coarse);
+                    int sz = EstimateMsgBytes(msg);
+                    if (batch.Grids.Count > 0 && estBytes + sz > MaxColumnBatchBytes) break;
+                    batch.Grids.Add(msg);
+                    estBytes += sz;
+                    st.SentDetail[key] = (byte)coarse.DetailLevel;
+                    st.Pending.Remove(key);
+                }
+                _columnScratch.Clear();
+
+                if (batch.Grids.Count > 0)
+                    channel.SendPacket(batch, st.Player);
+                if (dropped > 0)
+                    sapi.Logger.Warning(
+                        "[TopoHorizon] PushColumns: dropped {0} stale pending entries for {1}",
+                        dropped, st.Player.PlayerName);
+            }
+        }
+
+        // Rough upper bound on protobuf-serialized size of a column-grid
+        // message. Fixed header + 4 B per ColumnStart int + 12 B per segment
+        // (BlockId + PackedY + PackedLight as varint-ish 4 B each). Overestimates
+        // a touch, which is what we want for a packet cap.
+        private static int EstimateMsgBytes(LodColumnGridMsg m)
+        {
+            int columnStart = (m.ColumnStart?.Length ?? 0) * 4;
+            int segments = (m.SegBlockId?.Length ?? 0) * 12;
+            return 32 + columnStart + segments;
         }
 
         // Send one bounded batch per active sync job per tick until drained.
@@ -466,6 +577,10 @@ namespace TopoHorizon
                 int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
 
+                PlayerColumnState st = null;
+                if (p is IServerPlayer sp)
+                    playerColumnStates.TryGetValue(sp.PlayerName, out st);
+
                 for (int dz = -lodChunkRadius; dz <= lodChunkRadius; dz++)
                 {
                     for (int dx = -lodChunkRadius; dx <= lodChunkRadius; dx++)
@@ -477,7 +592,22 @@ namespace TopoHorizon
                         // truth) so the ring regenerates column grids, not just
                         // M1 summaries. Existing summary-only chunks re-peek to
                         // gain a column grid (a one-time refill).
-                        if (columnStore.Has(key.Item1, key.Item2)) continue;
+                        if (columnStore.Has(key.Item1, key.Item2))
+                        {
+                            // M2.5a-ii: stored — enqueue for this player if the
+                            // target detail (by current distance) doesn't match
+                            // what we've already sent. Catches initial sync,
+                            // mid-session detail refinement on approach, and
+                            // coarsening on retreat.
+                            if (st != null)
+                            {
+                                int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
+                                int target = LodDetailLevels.DetailForDistance(cheb);
+                                if (!st.SentDetail.TryGetValue(key, out var cur) || cur != (byte)target)
+                                    st.Pending.Add(key);
+                            }
+                            continue;
+                        }
                         if (lodInFlight.ContainsKey(key)) continue;
                         if (lodCandidates.Add(key)) added++;
                     }
@@ -578,6 +708,26 @@ namespace TopoHorizon
             // M2.5a: also capture the detail-0 voxel column grid (source of
             // truth for the voxel LOD). M1 summary above is kept until M2.7.
             columnStore.Put(cx, cz, LodColumnExtractor.Extract(column, cx, cz));
+
+            // M2.5a-ii: enqueue for any connected player whose LOD ring includes
+            // this chunk. Detail level is computed at push time from the
+            // player's current position (player may have moved since enqueue).
+            EnqueueColumnForAllInRangePlayers(cx, cz);
+        }
+
+        private void EnqueueColumnForAllInRangePlayers(int cx, int cz)
+        {
+            if (playerColumnStates.Count == 0) return;
+            foreach (var p in sapi.World.AllOnlinePlayers)
+            {
+                if (p.Entity == null) continue;
+                int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
+                int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
+                int cheb = Math.Max(Math.Abs(cx - pcx), Math.Abs(cz - pcz));
+                if (cheb > lodChunkRadius) continue;
+                if (playerColumnStates.TryGetValue(p.PlayerName, out var st))
+                    st.Pending.Add((cx, cz));
+            }
         }
 
         /// <summary>

@@ -90,4 +90,15 @@ namespace TopoHorizon
         [ProtoMember(1)] public int Version = 1;
         [ProtoMember(2)] public List<LodColumnGridMsg> Grids = new();
     }
+
+    /// <summary>
+    /// M2.5a-ii wire packet: a batch of (per-distance-downsampled) column grids
+    /// sent from server to client. Sized to stay under VS's 1 MB packet cap
+    /// (see <c>HorizonServerMod.MaxColumnBatchBytes</c>).
+    /// </summary>
+    [ProtoContract]
+    public class LodColumnBatch
+    {
+        [ProtoMember(1)] public List<LodColumnGridMsg> Grids = new();
+    }
 }

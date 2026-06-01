@@ -18,24 +18,15 @@ namespace TopoHorizon
         /// Which renderer drives the LOD mesh.
         ///   "dem"       — Phase 0 prototype: build mesh from the heightmap PNG.
         ///                 Requires a *.bin/*.meta.json pair in Heightmaps/.
-        ///   "summaries" — Phase 2: build mesh from per-chunk LOD summaries
-        ///                 streamed by the server. World-agnostic; no
-        ///                 heightmap files required.
-        ///   "voxel"     — M2.3 near-field proof: client-extract loaded chunks
-        ///                 within VoxelProofRadius and render DH-style cuboid
-        ///                 LOD over them. Overlaps real terrain (proof only).
+        ///   "summaries" — M1: per-chunk heightmap-style LOD summaries streamed
+        ///                 by the server. World-agnostic.
+        ///   "voxel"     — M2.5a-ii: server-streamed voxel column grids
+        ///                 (downsampled per-distance), rendered as cuboid
+        ///                 columns past the real-chunk edge. Render radius =
+        ///                 LodChunkRadius. Detail ramp in LodDetailLevels.
         /// Anything else falls back to "dem" with a warning.
         /// </summary>
         public string DataSource { get; set; } = "dem";
-
-        /// <summary>
-        /// DataSource="voxel": radius in chunks around the player for the
-        /// voxel LOD. As of M2.4 far chunks render at coarse detail levels
-        /// (quadtree), so a larger radius is affordable — bounded only by the
-        /// client's loaded chunks (≈ view distance). Beyond that needs M2.5
-        /// streaming. Detail ramp is in VoxelLodRenderer.
-        /// </summary>
-        public int VoxelProofRadius { get; set; } = 12;
 
         /// <summary>
         /// Meters per LOD-mesh vertex. Sets the coarseness of the mesh.

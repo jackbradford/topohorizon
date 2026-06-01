@@ -43,11 +43,19 @@ namespace TopoHorizon
             }
             if (ds == "voxel")
             {
-                voxelRenderer = new VoxelLodRenderer(api, config.VoxelProofRadius);
+                var store = api.ModLoader.GetModSystem<HorizonClientStoreMod>();
+                if (store == null)
+                {
+                    api.Logger.Error(
+                        "[TopoHorizon] DataSource=voxel but HorizonClientStoreMod is missing. " +
+                        "Voxel LOD rendering disabled.");
+                    return;
+                }
+                voxelRenderer = new VoxelLodRenderer(api, store, config.LodChunkRadius);
                 api.Event.RegisterRenderer(voxelRenderer, EnumRenderStage.Opaque);
                 api.Logger.Notification(
-                    "[TopoHorizon] VoxelLodRenderer (M2.3 proof) registered for Opaque stage, radius {0} chunks",
-                    config.VoxelProofRadius);
+                    "[TopoHorizon] VoxelLodRenderer (M2.5a-ii streamed) registered for Opaque stage, radius {0} chunks",
+                    config.LodChunkRadius);
                 return;
             }
             if (ds != "dem")
