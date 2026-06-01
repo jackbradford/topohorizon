@@ -11,6 +11,14 @@ Each bug: **observation → theory → measurement → real cause → fix.**
 
 ---
 
+**Cross-reference:** initial M2.5b shipped as `653cf15`. The four rounds
+below correspond to `1a28568` (round 1), `1767a25` (round 2 instrumentation),
+`0efd8bb` + `87ad75e` (round 3), `0658a74` (round 4 — the actual fix).
+Polish on top: `90dcf82` + `898e009` (see `doc/m2.5b-polish.md`).
+`git show <hash>` for any.
+
+---
+
 ## Round 1 — "the heap sort must be the cost"
 
 **Observation.** Drain ticks 500-1100 ms after a fresh-world rescan adds

@@ -10,6 +10,13 @@ lesson it teaches.
 
 ---
 
+**Cross-reference:** the initial M2.5a-ii commit was `53dfbce`; the six
+fix commits in order are `b91c319`, `0aeddfc`, `bc77bed`, `4a87a46`,
+`44cee21` → `0119d02` → `4d34725`. Diagnostic infrastructure: `0d857f3`,
+`b3b9d60`, `5299b14`, `ba1c63c`, `895f9e7`. `git show <hash>` for any.
+
+---
+
 ## 1. Server overload + GPU lockup risk (`b91c319`)
 
 **Observation.** First post-deploy `server-main.log`: `Server overloaded. A

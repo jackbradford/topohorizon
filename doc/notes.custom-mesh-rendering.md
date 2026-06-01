@@ -255,4 +255,6 @@ What this achieves:
 | `/tmp/vs-decomp/VSAPI/Vintagestory.API.Client/MeshData.cs:662-689` | constructor signatures and what each flag allocates       |
 | `/tmp/vs-decomp/VSSurvival/Vintagestory.GameContent/ModSystemMeasuringRope.cs:64-67` | proof that direct xyz/VerticesCount field assignment is supported |
 | `topo-horizon/src/DebugCubeRenderer.cs`                       | the bisect probe; enable with `EnableDebugCube: true`        |
-| `topo-horizon/src/HorizonRenderer.cs`                         | the renderer in its current state                            |
+| `topo-horizon/src/HorizonRenderer.cs`                         | DEM-input renderer (`DataSource=dem`); the Phase 0 prototype |
+| `topo-horizon/src/ChunkLodRenderer.cs`                        | M1 heightmap renderer (`DataSource=summaries`); still in use until M1 retires (M2.7) |
+| `topo-horizon/src/VoxelLodRenderer.cs`                        | M2.5a-ii voxel renderer (`DataSource=voxel`); the current end-state |

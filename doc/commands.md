@@ -59,18 +59,37 @@ column-extractor produces sane data for actual world chunks.
 
 ### `/topohorizon m2store`
 
-M2.5a diagnostic: column-store stats + a serialize round-trip check on the
-caller's chunk. Reports:
+M2.5a–b column-store + worker diagnostics, plus a serialize round-trip
+check on the caller's chunk. Reports four lines:
 
-- `column store: N chunks total (R chunks / M regions resident)` — `N` is
-  the in-memory presence index; `R/M` is the currently-resident set bounded
-  by `MaxResidentRegions` (see `LodColumnStore.cs`).
-- Whether the caller's chunk is stored or extracted live for the check.
-- The grid's `(detail, ColumnCount, Segments.Length)` and
-  `serialize round-trip OK|MISMATCH`.
+```
+[M2.5a] column store: N chunks total (R chunks / M regions resident).
+[M2.5b] coarse cache: C entries; pending extracts: E.
+[M2.5b] region worker: Q queued; loads Xl/Yl; puts Xp/Yp.
+chunk (cx,cz) is stored. grid: detail 0, K cols, S segs. serialize round-trip OK.
+```
 
-Used during M2.5a-i in-game validation; still useful for "is the column
-store healthy?" smoke tests.
+- **column store** — `N` is the in-memory presence index of every stored
+  chunk key (cheap, no disk). `R/M` is the currently-resident set, bounded
+  by `MaxResidentRegions = 256` (see `LodColumnStore.cs`).
+- **coarse cache** — `C` is the count of downsampled (detail-N) grids
+  cached for repeat sends. Bounded at 4096 entries; LRU evicts cold.
+  `E` is the number of off-thread extracts in flight (worker queue depth
+  on the extract path); should sit at 0-1 in steady state.
+- **region worker** — single thread that handles both region loads (from
+  PushColumns misses) and region puts (from off-thread extract writebacks).
+  `Q` is the current work-queue depth (sum of pending loads + pending
+  puts). `Xl/Yl` = completed loads / total scheduled loads.
+  `Xp/Yp` = completed puts / total scheduled puts. Catching-up state
+  shows `Xl < Yl` or `Xp < Yp` briefly; healthy state shows them in
+  step (gap ≤ ~10).
+- **chunk** — whether the caller's chunk is in the resident store. If
+  not, it's extracted live for the round-trip check.
+- **serialize round-trip** — `OK` confirms the chunk's grid can be
+  serialized to wire/disk format and back without data loss.
+
+Used during M2.5a-i in-game validation; still the canonical "is the
+column store healthy?" smoke test.
 
 ---
 

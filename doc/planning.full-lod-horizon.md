@@ -159,6 +159,19 @@ grids**, rendered *past* the real-chunk edge with the near cutoff restored
 (no more overlay). The M2.3/M2.4 mesher + downsampler + detail-selection
 are reused unchanged; only the data source swaps.
 
+**Implementation note (2026-05-31):** the M2.5a/M2.5b paragraphs below
+record where the actual ship matches or departs from the conceptual
+architecture above. Two clarifications worth surfacing here:
+
+- Pillar 2 (lazy coarse cache) — in a **single-player static** session
+  every chunk is sent exactly once per detail, so the cache rarely hits;
+  its real payoff is multi-player and detail transitions. The seam is in
+  place either way.
+- Pillar 4 (extraction *incremental on edits*) — **not yet implemented.**
+  No edit path touches the column store today; will land naturally when
+  block edits get wired up (no architectural change needed). Off-thread
+  + rate-limited are implemented.
+
 **M2.1 — Voxel-column data model. [DONE]** A column at (x,z) is a stack of
 segments `{bottomY, topY, blockId, blockLight, skyLight}`. Captures
 overhangs/caves/floating geometry; replaces `LodSummary` (added
@@ -261,22 +274,48 @@ after without rework. Implements the architecture above.
       via `IsInsideVoxelDisc` — matches the renderer's cull boundary so
       we don't ship chunks the client would immediately discard.
 - **M2.5b — Serving + capture performance. [DONE, validated + loose-end-fix + polish 2026-05-31]**
-  (no format/protocol change).
-  - Coarse-level cache **behind a backend seam** (`ICoarseCache` in
-    `LodCoarseCache.cs`), with a **memory-LRU** implementation
-    (`MemoryCoarseCache`, default 1024 entries) so repeat/multi-player
-    serves skip the downsample. The seam lets the future disk-persist toggle
-    (`CoarseCachePersist`, see architecture §2) drop in without rework; it
-    is **not** implemented now.
-  - Extraction runs **off the main thread**: `OnChunkPeeked` queues a
-    `Task.Run`, the worker runs `LodColumnExtractor.Extract`, then
-    `Event.EnqueueMainThreadTask` hops the result back to the main thread
-    for `columnStore.Put` + cache invalidate + enqueue. Peeked chunks are
-    not touched by VS after `OnGenerated`, so concurrent read access is
-    safe. Saves ~6 ms/peek of main-thread time (~140 ms/sec at saturated
-    refill rate). Incremental re-extract on edits is **not** implemented
-    (no edit path touches the column store yet); will land naturally when
+  (no format/protocol change.) Landed in three layered commits; full debug
+  iteration captured in `doc/lessons-m2.5b.md`, polish plan in
+  `doc/m2.5b-polish.md`.
+  - **Coarse cache behind a backend seam** (`ICoarseCache` in
+    `LodCoarseCache.cs`), memory-LRU implementation
+    (`MemoryCoarseCache`, 4096 entries, thread-safe). Skips the
+    downsample for repeat/multi-player sends and the future disk-persist
+    toggle (`CoarseCachePersist`, see architecture §2) drops in here
+    without rework. **Note** the cache provides limited benefit for
+    single-player static sessions because every `(cx, cz, detail)` is
+    sent exactly once — its real payoff is multi-player / detail
+    transitions / future block-edit invalidations.
+  - **Extraction off the main thread.** `OnChunkPeeked` queues a
+    `Task.Run`; the worker runs `LodColumnExtractor.Extract` (~6 ms),
+    then the result goes through `columnStore.SchedulePut` (also off
+    main thread — see next bullet). Peeked chunks are not touched by VS
+    after `OnGenerated`, so concurrent read access is safe. Saves
+    ~6 ms/peek of main-thread time (~140 ms/sec at saturated refill
+    rate). Incremental re-extract on edits is **not** implemented (no
+    edit path touches the column store yet); will land naturally when
     block edits get wired up.
+  - **Async region loader + Put** (the M2.5b loose-end fix). Per-step
+    profiling showed `columnStore.TryGet` was paging 22 MB region files
+    synchronously on the main thread (`lookup=99% of PushColumns cost`).
+    Fix: `LodColumnStore` is now thread-safe (single internal lock); a
+    single worker thread drains a `ConcurrentQueue<WorkItem>` of region
+    *loads* (from PushColumns misses) and region *puts* (from extract
+    writebacks). PushColumns uses `TryGetIfResident` (no disk) +
+    `ScheduleLoad` on miss — entries that hit non-resident regions stay
+    in `Pending` for a future tick. `OnChunkPeeked`'s writeback calls
+    `SchedulePut` directly from the worker. **`MaxResidentRegions`
+    bumped 64 → 256** (~5.6 GB ceiling). Result: server-overload
+    warnings eliminated, drain ticks consistently <100 ms.
+  - **Client-side LRU** (M2.5b polish). `HorizonClientStoreMod.columns`
+    bounded at 8192 entries; eviction picks Chebyshev-furthest from
+    camera. New `ColumnsEvicted` event so `VoxelLodRenderer` disposes
+    the corresponding `MeshRef`s. Stops the 65 MB+ session-long growth
+    for a far-wandering player.
+  - **`pendingExtracts` high-water alarm** (M2.5b polish). Warns once
+    when the off-thread extract queue depth crosses 100, with a 60 s
+    cooldown. Silent in normal operation; surfaces a regression if the
+    worker pool falls behind the peek rate.
 
 **M2.6 — Seam stitching + lighting/color fidelity.** Stitch boundaries
 between adjacent regions at different detail levels (DH "transitions") to
@@ -788,11 +827,19 @@ was wrong; do NOT reintroduce a square test. Remaining polish here:
 - ~~**Summary cache format.**~~ RESOLVED: sibling binary file
   `<world>/topo-horizon/<saveUUID>/summary.lod` (`THLD` header + 104 B
   records; see `LodSummaryStore`). Saved on `GameWorldSave`.
-- ~~**Server → client streaming protocol.**~~ RESOLVED: push. Full store
-  on `PlayerNowPlaying`, then incremental `dirtyForPush` batches as
-  chunks are captured/generated. (Note: the full-store join push is a
-  single packet — fine in creative, but exceeds VS's 1 MB non-creative
-  packet cap at scale; batching it is now a **Phase 6** task.)
+- ~~**Server → client streaming protocol (M1).**~~ RESOLVED: push. Full
+  store on `PlayerNowPlaying`, batched in 8 k-summary slices
+  (`InitialSyncBatchChunks`) across drain ticks to stay under VS's 1 MB
+  non-creative packet cap; incremental `dirtyForPush` batches as chunks
+  are captured/generated.
+- ~~**M2 column-grid streaming protocol.**~~ RESOLVED: `LodColumnBatch`
+  protobuf wire format. Per-player `Pending` queue + per-drain-tick
+  100-grid cap; downsample-on-send to per-distance target detail;
+  distance-prioritized via top-K heap. See `HorizonServerMod.PushColumns`.
+- ~~**M2 region paging strategy.**~~ RESOLVED: 256 LRU-resident regions
+  bounded by `MaxResidentRegions`; async load/put worker via
+  `LodColumnStore.ScheduleLoad`/`SchedulePut` so disk I/O never blocks
+  the main tick. See M2.5b paragraph.
 - **Block → LOD color mapping.** Current: `EnumBlockMaterial` → palette
   in `ChunkLodRenderer.ColorFor`. Good enough; refine to texture-averaged
   colors later if it matters. Texture averaging is closest to truth but
