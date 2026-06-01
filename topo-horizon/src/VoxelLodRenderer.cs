@@ -53,6 +53,11 @@ namespace TopoHorizon
         // the GL thread.
         private readonly HashSet<(int X, int Z)> dirty = new();
         private readonly List<(int X, int Z)> _evict = new();
+        // Per-frame counters surfaced via vstat so we can see what the actual
+        // render path is doing (tile-culled vs frustum-culled vs drawn) and
+        // distinguish 'gap because the chunk isn't in store' from 'gap
+        // because the cull culled it'.
+        private int lastFrameTileCulled, lastFrameFrustumCulled, lastFrameDrawn;
 
         public double RenderOrder => 0.35;
         public int RenderRange => 9999;
@@ -229,6 +234,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", fogDensity);
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
+            int tileCulled = 0, frustumCulled = 0, drawn = 0;
             foreach (var kv in chunks)
             {
                 var cm = kv.Value;
@@ -237,10 +243,14 @@ namespace TopoHorizon
                 float maxx = minx + CS;
                 float minz = (float)(kv.Key.Z * CS - originZ);
                 float maxz = minz + CS;
-                if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) continue;
-                if (!AabbInFrustum(minx, cm.MinY - 1f, minz, maxx, cm.MaxY + 1f, maxz)) continue;
+                if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) { tileCulled++; continue; }
+                if (!AabbInFrustum(minx, cm.MinY - 1f, minz, maxx, cm.MaxY + 1f, maxz)) { frustumCulled++; continue; }
                 capi.Render.RenderMesh(cm.Ref);
+                drawn++;
             }
+            lastFrameTileCulled = tileCulled;
+            lastFrameFrustumCulled = frustumCulled;
+            lastFrameDrawn = drawn;
             shaderProg.Stop();
         }
 
@@ -457,6 +467,8 @@ namespace TopoHorizon
                 viewDist, approvedVD, desiredViewDist, nearCutoff);
             sb.AppendFormat("[vstat] store: {0} chunks  meshed: {1}  dirty: {2}\n",
                 store.ColumnCount, chunks.Count, dirty.Count);
+            sb.AppendFormat("[vstat] last frame: drawn={0}  tileCulled={1}  frustumCulled={2}\n",
+                lastFrameDrawn, lastFrameTileCulled, lastFrameFrustumCulled);
 
             // Distance-band histogram (chunk-Chebyshev to player).
             int[] bands = new int[8];
@@ -475,33 +487,43 @@ namespace TopoHorizon
             for (int b = 0; b < bands.Length; b++) sb.AppendFormat(" {0}={1}", bandLabels[b], bands[b]);
             sb.Append("\n");
 
-            // Nearest 8 stored chunks, with culled-by-disc flag.
-            var nearest = new List<((int X, int Z) K, int Cheb)>(store.ColumnCount);
+            // Nearest stored chunks by NEAREST-corner distance (block units),
+            // with both the all-corners-inside cull (what the render path
+            // actually uses post-M2.6e) and the nearest-distance for
+            // context. Increased to 24 entries so the cardinal-cheb-32+
+            // chunks past the disc are visible alongside the diagonal
+            // cheb-22-25 chunks that hug the disc edge.
+            var nearest = new List<((int X, int Z) K, float NearDist, float FarDist, int Cheb)>(store.ColumnCount);
             foreach (var kv in store.Columns)
             {
+                float minx = (float)(kv.Key.X * CS);
+                float maxx = minx + CS;
+                float minz = (float)(kv.Key.Z * CS);
+                float maxz = minz + CS;
+                float ndx = Math.Max(0f, Math.Max(camWorldX - maxx, minx - camWorldX));
+                float ndz = Math.Max(0f, Math.Max(camWorldZ - maxz, minz - camWorldZ));
+                float fdx = Math.Max(Math.Abs(camWorldX - minx), Math.Abs(maxx - camWorldX));
+                float fdz = Math.Max(Math.Abs(camWorldZ - minz), Math.Abs(maxz - camWorldZ));
                 int cheb = Math.Max(Math.Abs(kv.Key.X - pcx), Math.Abs(kv.Key.Z - pcz));
-                nearest.Add((kv.Key, cheb));
+                nearest.Add((kv.Key, (float)Math.Sqrt(ndx * ndx + ndz * ndz), (float)Math.Sqrt(fdx * fdx + fdz * fdz), cheb));
             }
-            nearest.Sort((a, b) => a.Cheb.CompareTo(b.Cheb));
-            int show = Math.Min(8, nearest.Count);
-            sb.AppendFormat("[vstat] nearest {0} stored chunks:\n", show);
+            nearest.Sort((a, b) => a.NearDist.CompareTo(b.NearDist));
+            int show = Math.Min(24, nearest.Count);
+            sb.AppendFormat("[vstat] nearest {0} stored chunks (sorted by near-block-distance):\n", show);
             for (int i = 0; i < show; i++)
             {
-                var (key, cheb) = nearest[i];
-                float minx = (float)(key.X * CS);
-                float maxx = minx + CS;
-                float minz = (float)(key.Z * CS);
-                float maxz = minz + CS;
-                float dx = Math.Max(0f, Math.Max(camWorldX - maxx, minx - camWorldX));
-                float dz = Math.Max(0f, Math.Max(camWorldZ - maxz, minz - camWorldZ));
-                float distSq = dx * dx + dz * dz;
-                bool culled = distSq < ncSq;
+                var (key, near, far, cheb) = nearest[i];
                 bool meshed = chunks.ContainsKey(key);
                 int detail = chunks.TryGetValue(key, out var cm) ? cm.Detail : -1;
-                sb.AppendFormat("  ({0,5},{1,5}) cheb={2,3} nearDist={3,5:F0}  meshed={4}{5}  cull={6}\n",
-                    key.X, key.Z, cheb, Math.Sqrt(distSq),
+                // tileCulled = farthest corner inside disc; matches the
+                // actual render path (was previously using nearest-corner,
+                // which gave misleading cull=Y on chunks the renderer was
+                // happily drawing).
+                bool tileCulled = far * far < ncSq;
+                sb.AppendFormat("  ({0,5},{1,5}) cheb={2,3} near={3,5:F0} far={4,5:F0}  meshed={5}{6}  tileCull={7}\n",
+                    key.X, key.Z, cheb, near, far,
                     meshed ? "Y" : "n", meshed ? $" d{detail}" : "  ",
-                    culled ? "Y" : "n");
+                    tileCulled ? "Y" : "n");
             }
             return sb.ToString();
         }
