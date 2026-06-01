@@ -57,21 +57,18 @@ namespace TopoHorizon
                     "[TopoHorizon] VoxelLodRenderer (M2.5a-ii streamed) registered for Opaque stage, radius {0} chunks",
                     config.LodChunkRadius);
 
-                // M2.5a-ii diagnostic: client-side stats on view distance,
-                // store contents, distance bands, and nearest-stored chunks
-                // with their would-be-culled flag.
+                // M2.5a-ii diagnostic: top-level client command (separate
+                // namespace from the server's /topohorizon, which intercepts
+                // any matching subcommand). Mirrors the M1 /frustumtest pattern.
                 api.ChatCommands
-                    .Create("topohorizon")
-                    .WithDescription("Topo Horizon client diagnostics")
-                    .BeginSubCommand("vstat")
-                    .WithDescription("Voxel LOD renderer stats (M2.5a-ii)")
+                    .Create("vstat")
+                    .WithDescription("Voxel LOD client stats (M2.5a-ii)")
                     .HandleWith(_ =>
                     {
                         string s = voxelRenderer.DumpStats();
                         api.Logger.Notification("[TopoHorizon]\n{0}", s);
                         return TextCommandResult.Success(s);
-                    })
-                    .EndSubCommand();
+                    });
                 return;
             }
             if (ds != "dem")
