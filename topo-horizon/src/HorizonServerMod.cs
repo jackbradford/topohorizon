@@ -833,7 +833,16 @@ namespace TopoHorizon
             lodInFlight[(cx, cz)] = sapi.World.ElapsedMilliseconds;
             var options = new ChunkPeekOptions
             {
-                UntilPass = EnumWorldGenPass.Terrain,
+                // Vegetation (was Terrain): adds trees, shrubs, rivulets,
+                // block patches, AND in-chunk sky-light flooding. Without
+                // these, peek-only LOD chunks (past the player's sentRadius)
+                // are ~50 blocks shorter than real-loaded boundary chunks
+                // that have trees, producing the visible 'sky band' at the
+                // disc edge — the silhouette drops sharply between real
+                // forest tops (~Y200) and bare LOD terrain (~Y150). Cost
+                // per peek ~2-3x Terrain (TerrainFeatures + Vegetation run
+                // sequentially), so LodGenChunksPerSec may need tuning.
+                UntilPass = EnumWorldGenPass.Vegetation,
                 OnGenerated = chunks => OnChunkPeeked(cx, cz, chunks)
             };
             sapi.WorldManager.PeekChunkColumn(cx, cz, options);
