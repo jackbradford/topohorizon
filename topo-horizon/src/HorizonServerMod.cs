@@ -81,6 +81,14 @@ namespace TopoHorizon
         // VS non-creative packet cap is 1 MB. 700 KB matches the M1 batch cap;
         // we estimate bytes per grid (header + arrays) before adding to a batch.
         private const int MaxColumnBatchBytes = 700_000;
+        // Hard cap on grids per batch. The byte cap alone is too lax: at detail
+        // 4 a grid is ~230 B, so 700 KB ≈ 3 k grids/tick × 10 ticks/sec = 30 k
+        // chunks/sec, each requiring a downsample-from-detail-0 (~3 k segment
+        // copies) AND a columnStore.TryGet that often pages a region from disk.
+        // That combo produced 2 s ticks (LRU thrashing + GC churn). 100/tick
+        // = 1 k grids/sec ≈ 230 KB/s drain — still ~60 s for a 60 k backlog,
+        // CPU-cheap.
+        private const int MaxColumnBatchGrids = 100;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
 
@@ -363,6 +371,7 @@ namespace TopoHorizon
                     estBytes += sz;
                     st.SentDetail[key] = (byte)coarse.DetailLevel;
                     st.Pending.Remove(key);
+                    if (batch.Grids.Count >= MaxColumnBatchGrids) break;
                 }
                 _columnScratch.Clear();
 

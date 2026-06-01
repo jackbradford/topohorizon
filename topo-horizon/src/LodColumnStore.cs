@@ -15,7 +15,12 @@ namespace TopoHorizon
     public class LodColumnStore
     {
         private const int RegionShift = 4;            // 16 chunks per region edge
-        private const int MaxResidentRegions = 24;    // ~ bounded RAM; tunable
+        // Bumped 24 → 64 for M2.5a-ii. The streaming push iterates pending
+        // chunks in distance order, which spans many regions per tick (a
+        // 60 k-chunk ring covers ~230 regions); with 24 resident the LRU
+        // thrashed and pushed 2 s ticks. 64 keeps the working set comfortably
+        // larger than what one drain tick can touch.
+        private const int MaxResidentRegions = 64;
 
         private sealed class Region
         {
