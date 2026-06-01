@@ -112,43 +112,36 @@ namespace TopoHorizon
 
             _evictScratch.Clear();
             int toDrop = columns.Count - MaxColumns;
-            // One-pass scan: collect candidate keys whose Chebyshev distance
-            // ranks in the top `toDrop`. Maintain a running watermark for
-            // the smallest dropped distance so we can cheaply reject keys
-            // that aren't far enough.
-            int watermark = -1;
+            // One-pass scan: build the top-`toDrop` furthest chunks. Track
+            // the *closest* (smallest-d) chunk in the evict list — any new
+            // chunk further than that should replace it, regardless of how
+            // it compares to the *max* of the evict list. (The prior
+            // version gated replacement on d > max-of-evict, which
+            // skipped legitimate replacement candidates in the
+            // (min, max] range and left the eviction order
+            // scan-order-dependent — observed: cardinal-cheb-32 chunks
+            // staying evicted while cheb-100+ chunks remained resident.)
+            int closestDist = int.MaxValue;
+            int closestIdx = -1;
             foreach (var k in columns.Keys)
             {
                 int d = Math.Max(Math.Abs(k.X - pcx), Math.Abs(k.Z - pcz));
                 if (_evictScratch.Count < toDrop)
                 {
                     _evictScratch.Add(k);
-                    if (d > watermark) watermark = d;
+                    if (d < closestDist) { closestDist = d; closestIdx = _evictScratch.Count - 1; }
                 }
-                else if (d > watermark)
+                else if (d > closestDist)
                 {
-                    // Replace the closest-so-far in the eviction list with k,
-                    // then recompute the watermark. O(toDrop) per replace,
-                    // but toDrop is bounded (batches add up to ~100 entries).
-                    int closestIdx = 0;
-                    int closestDist = int.MaxValue;
+                    _evictScratch[closestIdx] = k;
+                    // Recompute the new closest in the evict list.
+                    closestDist = int.MaxValue;
+                    closestIdx = -1;
                     for (int i = 0; i < _evictScratch.Count; i++)
                     {
                         var ek = _evictScratch[i];
                         int ed = Math.Max(Math.Abs(ek.X - pcx), Math.Abs(ek.Z - pcz));
                         if (ed < closestDist) { closestDist = ed; closestIdx = i; }
-                    }
-                    if (d > closestDist)
-                    {
-                        _evictScratch[closestIdx] = k;
-                        // Recompute watermark.
-                        watermark = 0;
-                        for (int i = 0; i < _evictScratch.Count; i++)
-                        {
-                            var ek = _evictScratch[i];
-                            int ed = Math.Max(Math.Abs(ek.X - pcx), Math.Abs(ek.Z - pcz));
-                            if (ed > watermark) watermark = ed;
-                        }
                     }
                 }
             }

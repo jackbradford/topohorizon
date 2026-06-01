@@ -182,11 +182,16 @@ namespace TopoHorizon
             // real-chunk edge instead of leaving a viewDist+16 gap. A small
             // +1 margin avoids z-fight at the exact-edge fragment.
             int viewDist = ResolveViewDist();
-            // Exact disc edge — paired with the vertex-stage depth bias so
-            // any LOD voxel that overlaps a real chunk loses the depth test
-            // (the real-chunk corners can extend up to a chunk past the
-            // disc at chunk granularity; the bias makes that overlap safe).
-            float nearCutoff = Math.Max((float)viewDist, 64f);
+            // VS culls real chunks by chunk-CENTER vs viewDist² + 400, so
+            // the last rendered real chunk's FAR edge can extend up to a
+            // full chunk past viewDist (depending on the camera's
+            // intra-chunk position). Pull nearCutoff back by one chunk so
+            // the LOD always renders strictly before the last real chunk
+            // ends — the vertex-stage depth bias hides the inevitable
+            // 0-to-32-block overlap with real chunks. Without this, the
+            // cardinal direction has a ~16-block gap where real has
+            // already ended but LOD hasn't started yet.
+            float nearCutoff = Math.Max(viewDist - 32f, 64f);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -434,11 +439,11 @@ namespace TopoHorizon
             int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
             int viewDist = ResolveViewDist();
-            // Match the actual render-side cull (M2.6e exact-disc): nearCutoff
-            // is viewDist with no +16 margin, because the fragment-stage
-            // discard trims the disc edge precisely and the vertex depth bias
-            // handles any chunk-granularity overlap with real chunks.
-            float nearCutoff = Math.Max((float)viewDist, 64f);
+            // Match the actual render-side cull: nearCutoff = viewDist - 32
+            // so the LOD covers real chunks' far edge (which can extend up
+            // to a chunk past viewDist due to chunk-center cull granularity).
+            // Overlap is hidden by the vertex-stage depth bias.
+            float nearCutoff = Math.Max(viewDist - 32f, 64f);
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);
