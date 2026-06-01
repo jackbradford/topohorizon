@@ -174,22 +174,22 @@ namespace TopoHorizon
             MultiplyMat4(clipMat, proj, mvMat.Values);
             ExtractFrustumPlanes(clipMat);
 
-            // Disc cull against the loaded-chunk coverage so voxel boxes don't
-            // overlap (or z-fight) the real chunks that already occupy the
-            // player's neighborhood. Boxes are full-height columns, so a chunk
-            // 1024 blocks horizontally away with Y from 0 to terrain top will
-            // still draw a tall silhouette right next to the player without
-            // this. Same scheme as the M1 ChunkLodRenderer near-cutoff (and the
-            // server's circular ring-skip), so the boundary matches.
+            // M2.6e: disc cull against the loaded-chunk coverage. The CPU
+            // tile cull skips tiles that are FULLY inside the disc (every
+            // fragment would discard). Partial tiles render and the
+            // fragment stage trims them right at the disc boundary via the
+            // nearCutoff uniform — so the LOD ring starts exactly at the
+            // real-chunk edge instead of leaving a viewDist+16 gap. A small
+            // +1 margin avoids z-fight at the exact-edge fragment.
             int viewDist = ResolveViewDist();
-            // viewDist + small margin so a chunk whose closest face is exactly
-            // at viewDist still gets culled (avoids 1-block z-fight at the
-            // seam). M1 went the other way (viewDist - fade) because it uses
-            // alpha blend; voxel boxes are opaque, so we need NO overlap.
-            float nearCutoff = Math.Max(viewDist + 16f, 64f);
+            float nearCutoff = Math.Max(viewDist + 1f, 64f);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
+            // XZ camera offset for the fragment-stage disc cull. Y is unused
+            // (the disc is in XZ) so set to 0.
+            float camOffX = (float)(originX - entity.CameraPos.X);
+            float camOffZ = (float)(originZ - entity.CameraPos.Z);
 
             // M2.6b: live day-night brightness. DayLightStrength is ~1 at
             // noon, ~0 at midnight; MoonLightStrength fills in modestly so
@@ -218,6 +218,8 @@ namespace TopoHorizon
             shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
             shaderProg.Uniform("fogMin", fogMin);
             shaderProg.Uniform("fogDensity", fogDensity);
+            shaderProg.Uniform("nearCutoff", nearCutoff);
+            shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             foreach (var kv in chunks)
             {
                 var cm = kv.Value;
@@ -233,16 +235,17 @@ namespace TopoHorizon
             shaderProg.Stop();
         }
 
-        // True if the chunk AABB's nearest point (xz) is inside the camera's
-        // near disc — i.e. any part of the chunk overlaps the loaded-chunk
-        // coverage area. M1 culls "ALL corners inside" because its fade band
-        // hides the boundary; voxel boxes are opaque, so even partial overlap
-        // means visible z-fight with real terrain.
+        // M2.6e: true iff every corner of the tile's XZ footprint is inside
+        // the near disc — every fragment would be discarded, so the tile can
+        // be skipped entirely. Partial tiles (some inside, some outside) fall
+        // through to RenderMesh and the fragment stage trims them at the
+        // exact disc edge. Old behavior was "any corner inside" → entire tile
+        // skipped, which left a viewDist+16 invisible gap at the seam.
         private static bool TileInsideNearDisc(float minx, float minz, float maxx, float maxz,
                                                 float camX, float camZ, float ncSq)
         {
-            float dx = Math.Max(0f, Math.Max(camX - maxx, minx - camX));
-            float dz = Math.Max(0f, Math.Max(camZ - maxz, minz - camZ));
+            float dx = Math.Max(Math.Abs(camX - minx), Math.Abs(maxx - camX));
+            float dz = Math.Max(Math.Abs(camZ - minz), Math.Abs(maxz - camZ));
             return dx * dx + dz * dz < ncSq;
         }
 
@@ -523,10 +526,16 @@ layout(location = 1) in vec4 color;
 layout(location = 2) in uint flags;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
+// XZ translation from the renderer's mesh origin to the camera position
+// (origin - cameraPos). Lets the fragment stage recover the camera-relative
+// XZ world distance for the M2.6e seam-disc discard; rotation-invariant, so
+// pitch/yaw don't shift the cull boundary.
+uniform vec2 cameraOffsetXZ;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
 out float vDepth;
+out float vXZDist;
 void main() {
     vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
     gl_Position = projectionMatrix * viewPos;
@@ -534,6 +543,8 @@ void main() {
     vSky    = float(flags & 0x1Fu) / 31.0;
     vBlock  = float((flags >> 5) & 0x1Fu) / 31.0;
     vDepth  = length(viewPos.xyz);
+    vec2 worldRelXZ = vertex.xz + cameraOffsetXZ;
+    vXZDist = length(worldRelXZ);
 }
 ";
 
@@ -543,12 +554,19 @@ in vec4 vColor;
 in float vSky;
 in float vBlock;
 in float vDepth;
+in float vXZDist;
 uniform float dayBrightness;
 uniform vec3 fogColor;
 uniform float fogMin;
 uniform float fogDensity;
+uniform float nearCutoff;
 out vec4 outColor;
 void main() {
+    // M2.6e: trim the LOD ring exactly at the real-chunk disc edge. The
+    // CPU tile cull only skips tiles wholly inside the disc; partial tiles
+    // reach the fragment stage and get cut here, so the seam has no gap
+    // and no overlap.
+    if (vXZDist < nearCutoff) discard;
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
     // skips NeighbourSunLightFlood, so every captured (sky, block) light
     // pair comes through as (0, 0). Treat all-zero data as unflooded,
