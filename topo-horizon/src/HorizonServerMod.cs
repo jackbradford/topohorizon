@@ -1081,6 +1081,14 @@ namespace TopoHorizon
                 columnStore.PendingWorkCount,
                 columnStore.LoadedCount, columnStore.ScheduledCount,
                 columnStore.PutCount, columnStore.ScheduledPutCount);
+            // M2.6e diagnostic: peek queue depth — if the LOD-ring fill is
+            // still working through the new boundary chunks (post the
+            // chunk-vs-block disc-skip fix), candidates > 0 and in-flight > 0
+            // mean the gap-fillers are mid-flight. At LodGenChunksPerSec=10
+            // the ~200 cardinal+diagonal boundary chunks should drain in
+            // ~20-30s after a rescan tick.
+            sb.AppendFormat("[M2.6e] peek queue: {0} candidates pending; {1} chunks in flight.\n",
+                lodCandidates.Count, lodInFlight.Count);
 
             if (!columnStore.TryGet(cx, cz, out var grid))
             {

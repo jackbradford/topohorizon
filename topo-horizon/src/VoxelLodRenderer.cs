@@ -434,7 +434,11 @@ namespace TopoHorizon
             int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
             int viewDist = ResolveViewDist();
-            float nearCutoff = Math.Max(viewDist + 16f, 64f);
+            // Match the actual render-side cull (M2.6e exact-disc): nearCutoff
+            // is viewDist with no +16 margin, because the fragment-stage
+            // discard trims the disc edge precisely and the vertex depth bias
+            // handles any chunk-granularity overlap with real chunks.
+            float nearCutoff = Math.Max((float)viewDist, 64f);
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);
