@@ -59,7 +59,13 @@ namespace TopoHorizon
         // because the cull culled it'.
         private int lastFrameTileCulled, lastFrameFrustumCulled, lastFrameDrawn;
 
-        public double RenderOrder => 0.35;
+        // M2 renders BEFORE M1 (which is also at 0.35) so that at equal
+        // post-bias depth, M2's color wins via OpenGL's GL_LESS test.
+        // Without this, M1's alpha-faded heightmap could occlude M2 in
+        // the M1 fade band (vd-48 .. vd) — visible as the empty/foggy
+        // ring between the real-chunk edge and the first opaque M2
+        // voxels. Real chunks (no bias) still win over both.
+        public double RenderOrder => 0.34;
         public int RenderRange => 9999;
 
         public VoxelLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store, int radiusChunks)
