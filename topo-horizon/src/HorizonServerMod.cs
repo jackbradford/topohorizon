@@ -255,10 +255,24 @@ namespace TopoHorizon
 
         private void OnDrainTick(float dt)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long t0 = sw.ElapsedMilliseconds;
             if (dirtyColumns.Count > 0) DrainDirty();
+            long t1 = sw.ElapsedMilliseconds;
             if (dirtyForPush.Count > 0) PushDirty();
+            long t2 = sw.ElapsedMilliseconds;
             if (syncJobs.Count > 0) DrainSyncJobs();
+            long t3 = sw.ElapsedMilliseconds;
             if (playerColumnStates.Count > 0) PushColumns();
+            long t4 = sw.ElapsedMilliseconds;
+            // Diagnostic for tick-overload investigation. Only fires when the
+            // drain tick exceeds the engine's 100ms budget.
+            if (t4 > 100)
+            {
+                sapi.Logger.Notification(
+                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) pendingExtracts={5}",
+                    t4, t1 - t0, t2 - t1, t3 - t2, t4 - t3, pendingExtracts);
+            }
         }
 
         private void DrainDirty()
@@ -807,10 +821,21 @@ namespace TopoHorizon
                     var grid = LodColumnExtractor.Extract(capturedColumn, capturedCx, capturedCz);
                     sapi.Event.EnqueueMainThreadTask(() =>
                     {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        long mPut = 0, mInv = 0, mEnq = 0;
                         columnStore.Put(capturedCx, capturedCz, grid);
+                        mPut = sw.ElapsedMilliseconds;
                         coarseCache.Invalidate(capturedCx, capturedCz);
+                        mInv = sw.ElapsedMilliseconds;
                         EnqueueColumnForAllInRangePlayers(capturedCx, capturedCz);
+                        mEnq = sw.ElapsedMilliseconds;
                         Interlocked.Decrement(ref pendingExtracts);
+                        if (sw.ElapsedMilliseconds > 50)
+                        {
+                            sapi.Logger.Notification(
+                                "[TopoHorizon] writeback ({0},{1}) {2}ms (put={3} inv={4} enq={5})",
+                                capturedCx, capturedCz, sw.ElapsedMilliseconds, mPut, mInv - mPut, mEnq - mInv);
+                        }
                     }, "topohorizon-extract-writeback");
                 }
                 catch (Exception ex)
