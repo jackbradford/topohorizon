@@ -868,7 +868,18 @@ namespace TopoHorizon
             // saturated 23 peeks/sec rate during refill).
             var capturedColumn = column;
             int capturedCx = cx, capturedCz = cz;
-            Interlocked.Increment(ref pendingExtracts);
+            int inFlight = Interlocked.Increment(ref pendingExtracts);
+            if (inFlight >= ExtractAlarmThreshold)
+            {
+                long now = sapi.World.ElapsedMilliseconds;
+                if (now - extractAlarmLastFiredMs >= ExtractAlarmCooldownMs)
+                {
+                    extractAlarmLastFiredMs = now;
+                    sapi.Logger.Warning(
+                        "[TopoHorizon] pendingExtracts={0} crossed threshold ({1}). Off-thread worker is behind the peek rate — investigate extract cost or peek budget.",
+                        inFlight, ExtractAlarmThreshold);
+                }
+            }
             System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -902,6 +913,13 @@ namespace TopoHorizon
         }
         private int pendingExtracts;
         public int PendingExtractCount => pendingExtracts;
+        // High-water alarm: warn once when pendingExtracts crosses the
+        // threshold for the first time after a cooldown. Steady-state in
+        // healthy operation is 0-1; ≥ 100 means the off-thread worker pool
+        // is well behind the peek rate and something's wrong.
+        private const int ExtractAlarmThreshold = 100;
+        private const long ExtractAlarmCooldownMs = 60_000;
+        private long extractAlarmLastFiredMs = long.MinValue;
 
         private void EnqueueColumnForAllInRangePlayers(int cx, int cz)
         {

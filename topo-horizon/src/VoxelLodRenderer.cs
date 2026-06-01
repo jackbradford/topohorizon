@@ -65,11 +65,29 @@ namespace TopoHorizon
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
             store.ColumnsUpdated += OnColumnsUpdated;
+            store.ColumnsEvicted += OnColumnsEvicted;
         }
 
         private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
             foreach (var k in keys) dirty.Add(k);
+        }
+
+        // M2.5b polish: when the client store evicts cold chunks (Chebyshev-
+        // furthest from camera) to stay under its cap, the renderer needs to
+        // drop their meshes too — otherwise the GPU mesh outlives its source
+        // grid and either renders stale data or leaks the MeshRef.
+        private void OnColumnsEvicted(IReadOnlyList<(int X, int Z)> keys)
+        {
+            foreach (var k in keys)
+            {
+                if (chunks.TryGetValue(k, out var cm))
+                {
+                    if (cm.Ref != null) capi.Render.DeleteMesh(cm.Ref);
+                    chunks.Remove(k);
+                }
+                dirty.Remove(k);
+            }
         }
 
         private bool LoadShader()
@@ -391,7 +409,11 @@ namespace TopoHorizon
 
         public void Dispose()
         {
-            if (store != null) store.ColumnsUpdated -= OnColumnsUpdated;
+            if (store != null)
+            {
+                store.ColumnsUpdated -= OnColumnsUpdated;
+                store.ColumnsEvicted -= OnColumnsEvicted;
+            }
             foreach (var kv in chunks)
                 if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             chunks.Clear();
