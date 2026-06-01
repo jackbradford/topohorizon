@@ -230,7 +230,7 @@ after without rework. Implements the architecture above.
 - **M2.5a — Real distant voxel LOD, end-to-end (simple).** The milestone
   that makes the LOD actually useful (renders *past* the loaded chunks).
   Split into two testable sub-steps (data path, then transport+render).
-  - **M2.5a-i — server data path. [DONE]** `LodColumnGridMsg`/`LodRegionData`
+  - **M2.5a-i — server data path. [DONE, validated 2026-05-31]** `LodColumnGridMsg`/`LodRegionData`
     protobuf serialization (reused for disk + the M2.5a-ii wire);
     `LodColumnStore` — detail-0 grids keyed by chunk, grouped into
     16×16-chunk **regions**, LRU-resident with disk paging (full detail-0
