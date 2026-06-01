@@ -61,7 +61,7 @@ namespace TopoHorizon
                 // namespace from the server's /topohorizon, which intercepts
                 // any matching subcommand). Mirrors the M1 /frustumtest pattern.
                 api.ChatCommands
-                    .Create("vstat")
+                    .Create("lodstat")
                     .WithDescription("Voxel LOD client stats (M2.5a-ii)")
                     .HandleWith(_ =>
                     {
