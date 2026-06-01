@@ -242,12 +242,24 @@ after without rework. Implements the architecture above.
     near ring). Load/save on SaveGameLoaded/GameWorldSave;
     `/topohorizon m2store` validates (stats + serialize round-trip). M1
     capture/store kept intact alongside.
-  - **M2.5a-ii — transport + render.** `LodColumnBatch` network message;
-    **downsample-on-send** (server downsamples the stored detail-0 to the
-    client's per-distance level, batched <1 MB + distance-prioritized);
-    client column store; `VoxelLodRenderer` consumes streamed grids
-    instead of client-extracting, **near cutoff restored** so boxes render
-    only past real chunks.
+  - **M2.5a-ii — transport + render. [DONE, validated 2026-05-31]**
+    `LodColumnBatch` network message; **downsample-on-send** (server
+    downsamples the stored detail-0 to the client's per-distance level,
+    batched <1 MB + distance-prioritized + 100-grid cap per drain tick);
+    client column store; `VoxelLodRenderer` consumes streamed grids instead
+    of client-extracting, **near cutoff restored** so boxes render only past
+    real chunks. Two gotchas worth remembering:
+    - **`LastApprovedViewDistance` is 0** in the common case where the
+      server's approved view distance equals `ClientSettings.ViewDistance`
+      (VS short-circuits `ClientWorldPlayerData.UpdateFromPacket` — verified
+      in the decompile). The renderer uses
+      `Math.Max(approved, desired, 256)` so the disc cull works either way.
+    - **M2 streaming disc-skip ≠ M1 disc-skip.** The rescan's outer
+      Euclidean skip stays at `sentRadius − 1` for the M1 fade-band
+      overlap; the M2 streaming paths (rescan enqueue, peek-completion
+      enqueue, push-time drop) use the tighter `sentRadius` (no overlap)
+      via `IsInsideVoxelDisc` — matches the renderer's cull boundary so
+      we don't ship chunks the client would immediately discard.
 - **M2.5b — Serving + capture performance** (no format/protocol change).
   - Coarse-level cache **behind a backend seam** (`ICoarseCache`), with a
     **memory-LRU** implementation so repeat/multi-player serves skip the

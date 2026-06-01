@@ -302,11 +302,14 @@ namespace TopoHorizon
         /// by /topohorizon vstat to verify whether near-player LOD artifacts
         /// are a cull bug, a sending bug, or visual misreading.
         /// </summary>
-        // LastApprovedViewDistance is often 0 on the client (server hasn't
-        // sent the approval yet, or a race after sentRadius changes), even
-        // when DesiredViewDistance has the right value. A zero cutoff caused
-        // every chunk past 64 blocks to render, totally defeating the disc
-        // cull. Take the max of approved/desired, with a sane floor.
+        // LastApprovedViewDistance is 0 in the common case where the server's
+        // approved value matches ClientSettings.ViewDistance, because VS's
+        // ClientWorldPlayerData.UpdateFromPacket short-circuits the update
+        // when (mode.ViewDistance == ClientSettings.ViewDistance) — verified
+        // in the VintagestoryLib decompile. The field never gets written, so
+        // it stays at its 0 default. DesiredViewDistance carries the real
+        // value. Take the max with a sane floor so the disc cull works
+        // regardless of which signal is live.
         private int ResolveViewDist()
         {
             int approved = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 0;

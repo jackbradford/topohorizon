@@ -347,7 +347,7 @@ namespace TopoHorizon
                 foreach (var c in st.Pending)
                 {
                     int dx = c.X - pcx, dz = c.Z - pcz;
-                    if (IsInsidePlayerDisc(isp, dx, dz))
+                    if (IsInsideVoxelDisc(isp, dx, dz))
                     {
                         _staleInDisc.Add(c);
                         continue;
@@ -622,7 +622,13 @@ namespace TopoHorizon
                             // what we've already sent. Catches initial sync,
                             // mid-session detail refinement on approach, and
                             // coarsening on retreat.
-                            if (st != null)
+                            // The outer continue uses the WIDER M1 disc skip
+                            // (sentRadius-1, with overlap for the fade band);
+                            // for M2 streaming we use the tighter cull-matching
+                            // boundary (sentRadius, no overlap) so we don't
+                            // loop chunks rescan-adds → PushColumns-drops.
+                            if (st != null
+                                && !IsInsideVoxelDisc(p as IServerPlayer, dx, dz))
                             {
                                 int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
                                 int target = LodDetailLevels.DetailForDistance(cheb);
@@ -748,25 +754,29 @@ namespace TopoHorizon
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
                 int cheb = Math.Max(Math.Abs(cx - pcx), Math.Abs(cz - pcz));
                 if (cheb > lodChunkRadius) continue;
-                if (IsInsidePlayerDisc(p as IServerPlayer, cx - pcx, cz - pcz)) continue;
+                if (IsInsideVoxelDisc(p as IServerPlayer, cx - pcx, cz - pcz)) continue;
                 if (playerColumnStates.TryGetValue(p.PlayerName, out var st))
                     st.Pending.Add((cx, cz));
             }
         }
 
-        // True if chunk-offset (dx, dz) from a player sits inside their
-        // real-chunk disc (same boundary the rescan uses). Captures the case
-        // where a peek issued for an outer-ring chunk completes after the
-        // player has moved into range of it — without this, the chunk would
-        // be enqueued and stream into the player's loaded-chunk area.
-        private static bool IsInsidePlayerDisc(IServerPlayer p, int dx, int dz)
+        // Server-side equivalent of the voxel renderer's near-cutoff disc:
+        // Euclidean sentRadius blocks, NO overlap. Used for the M2 streaming
+        // paths (rescan enqueue, peek-completion enqueue, push-time drop) so
+        // we don't send chunks the renderer would cull anyway — saves the
+        // ~1% bandwidth/memory leak observed via /lodstat where chunks at
+        // cheb 16-31 (corner positions with d² > 961 but ≤ 1024) were
+        // shipped to the client only to be immediately culled.
+        // The M1 peek disc-skip (in the rescan's outer continue) stays wider
+        // — sentRadius-1 with overlap — because M1's fade band needs LOD
+        // summaries inside the seam to interpolate.
+        private static bool IsInsideVoxelDisc(IServerPlayer p, int dx, int dz)
         {
             if (p == null) return false;
             int sentRadius = p.CurrentChunkSentRadius;
             if (sentRadius <= 0) return false;
-            int maxR = Math.Max(sentRadius - 1, 1);
-            long maxRSq = (long)maxR * maxR;
-            return (long)dx * dx + (long)dz * dz <= maxRSq;
+            long radSq = (long)sentRadius * sentRadius;
+            return (long)dx * dx + (long)dz * dz <= radSq;
         }
 
         /// <summary>
