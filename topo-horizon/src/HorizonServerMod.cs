@@ -787,8 +787,13 @@ namespace TopoHorizon
             int sentRadius = p.CurrentChunkSentRadius;
             int desiredBlocks = p.WorldData?.DesiredViewDistance ?? 0;
             int desiredChunks = (desiredBlocks + 31) / 32;  // ceil to chunks
+            // BOTH signals must be populated. The bug case that surfaced via
+            // /lodstat was sentRadius=1, desired=0 (mode-change packet not
+            // processed yet): max(1,0)=1, radSq=1, anything past cheb=1
+            // sails through. Until both are set, treat as inside disc (=
+            // delay enqueue, don't ship inner chunks).
+            if (sentRadius <= 0 || desiredChunks <= 0) return true;
             int effectiveRadius = Math.Max(sentRadius, desiredChunks);
-            if (effectiveRadius <= 0) return true;
             long radSq = (long)effectiveRadius * effectiveRadius;
             return (long)dx * dx + (long)dz * dz <= radSq;
         }
