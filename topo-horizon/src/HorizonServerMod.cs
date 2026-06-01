@@ -270,8 +270,14 @@ namespace TopoHorizon
             if (t4 > 100)
             {
                 sapi.Logger.Notification(
-                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) pendingExtracts={5}",
-                    t4, t1 - t0, t2 - t1, t3 - t2, t4 - t3, pendingExtracts);
+                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) ext={5} | pc: pending={6} entries={7} heap={8} drain={9} proc={10} send={11} cacheHits={12} downsamples={13} storeMiss={14}",
+                    t4, t1 - t0, t2 - t1, t3 - t2, t4 - t3, pendingExtracts,
+                    pcPending, pcEntries,
+                    pcPhaseHeap,
+                    pcPhaseDrain - pcPhaseHeap,
+                    pcPhaseProc - pcPhaseDrain,
+                    pcPhaseSend - pcPhaseProc,
+                    pcCacheHits, pcDownsamples, pcStoreMiss);
             }
         }
 
@@ -348,6 +354,12 @@ namespace TopoHorizon
         // size budget or pending set is exhausted.
         private readonly List<((int X, int Z) Key, int Dist)> _columnScratch = new();
         private readonly List<(int X, int Z)> _staleInDisc = new();
+        // M2.5b diagnostics: per-phase wall-clock and per-step counters across
+        // each PushColumns call, surfaced when the outer drain tick exceeds
+        // its budget. Lets us tell heap iteration apart from columnStore
+        // paging apart from downsample apart from serialize.
+        private long pcPhaseHeap, pcPhaseDrain, pcPhaseProc, pcPhaseSend;
+        private int pcPending, pcEntries, pcCacheHits, pcStoreMiss, pcDownsamples;
         // Bounded max-heap keyed by negative distance — see PushColumns.
         // Reused across drain ticks to avoid per-tick allocation of a 100-slot
         // heap. .NET PriorityQueue<TElement, TPriority>.
@@ -378,6 +390,11 @@ namespace TopoHorizon
                 IServerPlayer isp = st.Player;
                 _topK.Clear();
                 int K = MaxColumnBatchGrids;
+                var swPc = System.Diagnostics.Stopwatch.StartNew();
+                pcPending = st.Pending.Count;
+                pcCacheHits = 0;
+                pcStoreMiss = 0;
+                pcDownsamples = 0;
                 foreach (var c in st.Pending)
                 {
                     int dx = c.X - pcx, dz = c.Z - pcz;
@@ -399,6 +416,7 @@ namespace TopoHorizon
                 }
                 foreach (var c in _staleInDisc) st.Pending.Remove(c);
                 _staleInDisc.Clear();
+                pcPhaseHeap = swPc.ElapsedMilliseconds;
 
                 // Drain the heap into a list ordered by distance ascending.
                 // Heap dequeues lowest priority first (= most-negative = largest
@@ -407,6 +425,7 @@ namespace TopoHorizon
                 while (_topK.TryDequeue(out var heapKey, out var negDist))
                     _columnScratch.Add((heapKey, -negDist));
                 _columnScratch.Reverse();
+                pcPhaseDrain = swPc.ElapsedMilliseconds;
 
                 var batch = new LodColumnBatch();
                 int estBytes = 64;  // batch envelope
@@ -426,6 +445,7 @@ namespace TopoHorizon
                     if (detail > 0 && coarseCache.TryGet(key.X, key.Z, detail, out var cached))
                     {
                         coarse = cached;
+                        pcCacheHits++;
                     }
                     else if (columnStore.TryGet(key.X, key.Z, out var grid))
                     {
@@ -437,11 +457,13 @@ namespace TopoHorizon
                         {
                             coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
                             coarseCache.Put(key.X, key.Z, detail, coarse);
+                            pcDownsamples++;
                         }
                     }
                     else
                     {
                         // Was Has() at enqueue but evicted since? Unusual.
+                        pcStoreMiss++;
                         st.Pending.Remove(key);
                         dropped++;
                         continue;
@@ -457,9 +479,12 @@ namespace TopoHorizon
                     if (batch.Grids.Count >= MaxColumnBatchGrids) break;
                 }
                 _columnScratch.Clear();
+                pcPhaseProc = swPc.ElapsedMilliseconds;
 
                 if (batch.Grids.Count > 0)
                     channel.SendPacket(batch, st.Player);
+                pcPhaseSend = swPc.ElapsedMilliseconds;
+                pcEntries = batch.Grids.Count;
                 if (dropped > 0)
                     sapi.Logger.Warning(
                         "[TopoHorizon] PushColumns: dropped {0} stale pending entries for {1}",
