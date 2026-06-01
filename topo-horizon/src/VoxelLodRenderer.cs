@@ -198,6 +198,15 @@ namespace TopoHorizon
             float dayBrightness = Math.Max(
                 capi.World?.Calendar?.DayLightStrength ?? 1f,
                 (capi.World?.Calendar?.MoonLightStrength ?? 0f) * 0.3f);
+            // M2.6d: VS ambient fog — same uniforms the engine feeds to
+            // standard.fsh / chunkopaque.vsh. Read live so weather changes
+            // (rain, dawn, dusk, biome haze) take effect immediately.
+            var fogColor = capi.Render.FogColor;
+            float fogR = fogColor?.R ?? 0.7f;
+            float fogG = fogColor?.G ?? 0.7f;
+            float fogB = fogColor?.B ?? 0.8f;
+            float fogMin = capi.Render.FogMin;
+            float fogDensity = capi.Render.FogDensity;
 
             shaderProg.Use();
             capi.Render.GLEnableDepthTest();
@@ -206,6 +215,9 @@ namespace TopoHorizon
             shaderProg.UniformMatrix("projectionMatrix", proj);
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
             shaderProg.Uniform("dayBrightness", dayBrightness);
+            shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
+            shaderProg.Uniform("fogMin", fogMin);
+            shaderProg.Uniform("fogDensity", fogDensity);
             foreach (var kv in chunks)
             {
                 var cm = kv.Value;
@@ -266,7 +278,23 @@ namespace TopoHorizon
             store.TryGetColumn(key.X, key.Z - 1, out neighbors.North);
             store.TryGetColumn(key.X, key.Z + 1, out neighbors.South);
 
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOf, neighbors);
+            // M2.6d: per-chunk Block.GetColor cache. GetColor reads pixels from
+            // the texture atlas + applies the chunk's climate/season colormap,
+            // so it has to run at least once per chunk per unique block id.
+            // Sample at the chunk's center column at sea level so climate
+            // varies as the player wanders across biomes.
+            var localColor = new Dictionary<int, int>(8);
+            int seaLevel = capi.World?.SeaLevel ?? 110;
+            var centerPos = new BlockPos(key.X * CS + CS / 2, seaLevel, key.Z * CS + CS / 2);
+            int ColorOfLocal(int blockId)
+            {
+                if (localColor.TryGetValue(blockId, out int cached)) return cached;
+                cached = ColorFor(blockId, centerPos);
+                localColor[blockId] = cached;
+                return cached;
+            }
+
+            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, neighbors);
 
             if (chunks.TryGetValue(key, out var old) && old.Ref != null)
                 capi.Render.DeleteMesh(old.Ref);
@@ -276,11 +304,32 @@ namespace TopoHorizon
             chunks[key] = cm;  // store even if empty so we don't retry every frame
         }
 
-        // blockId -> packed 0xRRGGBB via the M1 material palette.
-        private int ColorOf(int blockId)
+        // M2.6d: blockId -> packed 0xRRGGBB using VS's own world-map color
+        // (Block.GetColor) — the texture-averaged + climate-tinted pixel value
+        // the engine uses for the in-game map. Falls back to the M1 material
+        // palette for blocks GetColor doesn't resolve. The result is then
+        // shaded per-face by the mesher and lit per-fragment by the shader.
+        private int ColorFor(int blockId, BlockPos pos)
         {
-            var block = capi.World.GetBlock(blockId);
-            EnumBlockMaterial mat = block?.BlockMaterial ?? EnumBlockMaterial.Air;
+            var block = capi.World?.GetBlock(blockId);
+            if (block != null)
+            {
+                int rgba = block.GetColor(capi, pos);  // RGBA-as-int: R in low byte
+                // Reject the GetColor zero-fallback for textureless blocks
+                // (returns 0 = transparent black). Use palette in that case.
+                if ((rgba & 0xFFFFFF) != 0)
+                {
+                    int r = rgba & 0xFF;
+                    int g = (rgba >> 8) & 0xFF;
+                    int b = (rgba >> 16) & 0xFF;
+                    return (r << 16) | (g << 8) | b;
+                }
+            }
+            return PaletteFor(block?.BlockMaterial ?? EnumBlockMaterial.Air);
+        }
+
+        private static int PaletteFor(EnumBlockMaterial mat)
+        {
             switch (mat)
             {
                 case EnumBlockMaterial.Soil:    return 0x825F3C;
@@ -461,6 +510,12 @@ namespace TopoHorizon
         // stage picks the brighter of sky*day vs block, with a small
         // ambient floor so distant terrain never crushes to pure black at
         // night.
+        //
+        // M2.6d fog: matches VS's standard distance-fog (cloudmap.fsh
+        // getFogLevel) modulo the height-based flatFog term — close enough
+        // that the LOD blends into vanilla chunks at the seam in typical
+        // conditions. View-space depth is the same as camera-relative world
+        // distance (rotation invariant), so length(viewPos.xyz) is fine.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
@@ -471,11 +526,14 @@ uniform mat4 modelViewMatrix;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
+out float vDepth;
 void main() {
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(vertex, 1.0);
-    vColor = color;
-    vSky   = float(flags & 0x1Fu) / 31.0;
-    vBlock = float((flags >> 5) & 0x1Fu) / 31.0;
+    vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
+    gl_Position = projectionMatrix * viewPos;
+    vColor  = color;
+    vSky    = float(flags & 0x1Fu) / 31.0;
+    vBlock  = float((flags >> 5) & 0x1Fu) / 31.0;
+    vDepth  = length(viewPos.xyz);
 }
 ";
 
@@ -484,12 +542,22 @@ void main() {
 in vec4 vColor;
 in float vSky;
 in float vBlock;
+in float vDepth;
 uniform float dayBrightness;
+uniform vec3 fogColor;
+uniform float fogMin;
+uniform float fogDensity;
 out vec4 outColor;
 void main() {
     float lit = max(vSky * dayBrightness, vBlock);
     lit = max(lit, 0.05);  // ambient floor so night terrain stays readable
-    outColor = vec4(vColor.rgb * lit, 1.0);
+    vec3 litRgb = vColor.rgb * lit;
+    // VS's getFogLevel: distance-fog clamped at 250 blocks (asymptote past
+    // that), plus a flat fogMin offset.
+    float clampedDepth = min(250.0, vDepth);
+    float distanceFog = 1.0 - 1.0 / exp(clampedDepth * fogDensity);
+    float fog = clamp(distanceFog + fogMin, 0.0, 1.0);
+    outColor = vec4(mix(litRgb, fogColor, fog), 1.0);
 }
 ";
     }
