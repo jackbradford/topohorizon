@@ -41,9 +41,12 @@ namespace TopoHorizon
         private readonly LodColumnStore columnStore = new();  // M2.5a voxel source of truth
         // M2.5b: memory-LRU cache of downsampled (coarse) grids keyed by
         // (cx, cz, detail). Skips re-running the downsampler on repeat sends
-        // (multi-player, detail-level transitions). Sized to cover ~200 chunks
-        // × 5 detail levels of working set; LRU evicts cold entries.
-        private readonly ICoarseCache coarseCache = new MemoryCoarseCache(maxEntries: 1024);
+        // (multi-player, detail-level transitions). 4096 entries ≈ ~800 chunks
+        // × 5 detail levels of working set; initial 1024 cap was already
+        // saturated during steady-state pushes. PushColumns now consults
+        // this BEFORE columnStore.TryGet, so cache hits skip the disk-paging
+        // path entirely.
+        private readonly ICoarseCache coarseCache = new MemoryCoarseCache(maxEntries: 4096);
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         private IServerNetworkChannel channel;
@@ -331,6 +334,10 @@ namespace TopoHorizon
         // size budget or pending set is exhausted.
         private readonly List<((int X, int Z) Key, int Dist)> _columnScratch = new();
         private readonly List<(int X, int Z)> _staleInDisc = new();
+        // Bounded max-heap keyed by negative distance — see PushColumns.
+        // Reused across drain ticks to avoid per-tick allocation of a 100-slot
+        // heap. .NET PriorityQueue<TElement, TPriority>.
+        private readonly System.Collections.Generic.PriorityQueue<(int X, int Z), int> _topK = new();
         private void PushColumns()
         {
             foreach (var st in playerColumnStates.Values)
@@ -342,14 +349,21 @@ namespace TopoHorizon
                 int pcx = (int)Math.Floor(st.Player.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(st.Player.Entity.Pos.Z / 32.0);
 
-                // Snapshot pending with their current distance, then sort
-                // ascending so we drain the visually-closest chunks first.
-                // Drop entries that have drifted inside the player's real-chunk
-                // disc since being enqueued (player moved, peek raced, etc.) —
-                // sending those would overlay real terrain.
-                _columnScratch.Clear();
+                // Find the K nearest pending entries via a max-heap of size K
+                // rather than sorting the whole set. With ~130k Pending entries
+                // after a fresh-world rescan, the full sort was the main cost
+                // of the server-overload spikes (22 ms/tick alone). Heap is
+                // O(n log K) = ~5 ms for K=100, n=130k. Stale-in-disc entries
+                // are pulled out in the same pass.
+                //
+                // PriorityQueue is a min-heap; we want to keep the K smallest
+                // distances. Trick: priority = -distance. Then the heap's top
+                // (smallest priority value = most-negative = largest distance)
+                // is the one we evict when a closer chunk comes along.
                 _staleInDisc.Clear();
                 IServerPlayer isp = st.Player;
+                _topK.Clear();
+                int K = MaxColumnBatchGrids;
                 foreach (var c in st.Pending)
                 {
                     int dx = c.X - pcx, dz = c.Z - pcz;
@@ -359,11 +373,26 @@ namespace TopoHorizon
                         continue;
                     }
                     int d = Math.Max(Math.Abs(dx), Math.Abs(dz));
-                    _columnScratch.Add((c, d));
+                    if (_topK.Count < K)
+                    {
+                        _topK.Enqueue(c, -d);
+                    }
+                    else
+                    {
+                        _topK.TryPeek(out _, out int negMaxDist);
+                        if (d < -negMaxDist) _topK.DequeueEnqueue(c, -d);
+                    }
                 }
                 foreach (var c in _staleInDisc) st.Pending.Remove(c);
                 _staleInDisc.Clear();
-                _columnScratch.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+
+                // Drain the heap into a list ordered by distance ascending.
+                // Heap dequeues lowest priority first (= most-negative = largest
+                // distance), so we reverse after collecting.
+                _columnScratch.Clear();
+                while (_topK.TryDequeue(out var heapKey, out var negDist))
+                    _columnScratch.Add((heapKey, -negDist));
+                _columnScratch.Reverse();
 
                 var batch = new LodColumnBatch();
                 int estBytes = 64;  // batch envelope
@@ -373,28 +402,37 @@ namespace TopoHorizon
                 {
                     var entry = _columnScratch[i];
                     var key = entry.Key;
-                    if (!columnStore.TryGet(key.X, key.Z, out var grid))
+                    int detail = LodDetailLevels.DetailForDistance(entry.Dist);
+
+                    // Cache-first: if the target detail is already cached, we
+                    // never need to touch columnStore (which can page from
+                    // disk under LRU). Major win during steady-state pushes
+                    // when the same chunks recur across detail transitions.
+                    LodColumnGrid coarse = null;
+                    if (detail > 0 && coarseCache.TryGet(key.X, key.Z, detail, out var cached))
                     {
-                        // Was Has() at enqueue but evicted since? Unusual — let it requeue.
+                        coarse = cached;
+                    }
+                    else if (columnStore.TryGet(key.X, key.Z, out var grid))
+                    {
+                        if (detail <= grid.DetailLevel)
+                        {
+                            coarse = grid;
+                        }
+                        else
+                        {
+                            coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
+                            coarseCache.Put(key.X, key.Z, detail, coarse);
+                        }
+                    }
+                    else
+                    {
+                        // Was Has() at enqueue but evicted since? Unusual.
                         st.Pending.Remove(key);
                         dropped++;
                         continue;
                     }
-                    int detail = LodDetailLevels.DetailForDistance(entry.Dist);
-                    LodColumnGrid coarse;
-                    if (detail <= grid.DetailLevel)
-                    {
-                        coarse = grid;
-                    }
-                    else if (coarseCache.TryGet(key.X, key.Z, detail, out var cached))
-                    {
-                        coarse = cached;
-                    }
-                    else
-                    {
-                        coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
-                        coarseCache.Put(key.X, key.Z, detail, coarse);
-                    }
+
                     var msg = LodColumnGridMsg.From(key.X, key.Z, coarse);
                     int sz = EstimateMsgBytes(msg);
                     if (batch.Grids.Count > 0 && estBytes + sz > MaxColumnBatchBytes) break;
