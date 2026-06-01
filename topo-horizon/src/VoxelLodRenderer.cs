@@ -147,7 +147,11 @@ namespace TopoHorizon
             // this. Same scheme as the M1 ChunkLodRenderer near-cutoff (and the
             // server's circular ring-skip), so the boundary matches.
             int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
-            float nearCutoff = Math.Max(viewDist - 16f, 64f);
+            // viewDist + small margin so a chunk whose closest face is exactly
+            // at viewDist still gets culled (avoids 1-block z-fight at the
+            // seam). M1 went the other way (viewDist - fade) because it uses
+            // alpha blend; voxel boxes are opaque, so we need NO overlap.
+            float nearCutoff = Math.Max(viewDist + 16f, 64f);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -173,17 +177,17 @@ namespace TopoHorizon
             shaderProg.Stop();
         }
 
-        // True iff the entire chunk footprint (xz) is inside the camera's near
-        // disc — every corner closer than nearCutoff in xz-distance. M1's
-        // shader-discard equivalent done CPU-side (we don't have a fade band).
+        // True if the chunk AABB's nearest point (xz) is inside the camera's
+        // near disc — i.e. any part of the chunk overlaps the loaded-chunk
+        // coverage area. M1 culls "ALL corners inside" because its fade band
+        // hides the boundary; voxel boxes are opaque, so even partial overlap
+        // means visible z-fight with real terrain.
         private static bool TileInsideNearDisc(float minx, float minz, float maxx, float maxz,
                                                 float camX, float camZ, float ncSq)
         {
-            float dx1 = minx - camX, dx2 = maxx - camX;
-            float dz1 = minz - camZ, dz2 = maxz - camZ;
-            float farX = Math.Max(dx1 * dx1, dx2 * dx2);
-            float farZ = Math.Max(dz1 * dz1, dz2 * dz2);
-            return farX + farZ < ncSq;
+            float dx = Math.Max(0f, Math.Max(camX - maxx, minx - camX));
+            float dz = Math.Max(0f, Math.Max(camZ - maxz, minz - camZ));
+            return dx * dx + dz * dz < ncSq;
         }
 
         private bool TryPickNearestDirty(int pcx, int pcz, out (int X, int Z) best)
