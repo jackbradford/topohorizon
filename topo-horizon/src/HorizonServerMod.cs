@@ -269,15 +269,17 @@ namespace TopoHorizon
             // drain tick exceeds the engine's 100ms budget.
             if (t4 > 100)
             {
+                double tickFreq = System.Diagnostics.Stopwatch.Frequency / 1000.0;
                 sapi.Logger.Notification(
-                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) ext={5} | pc: pending={6} entries={7} heap={8} drain={9} proc={10} send={11} cacheHits={12} downsamples={13} storeMiss={14}",
+                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) ext={5} | pc: pending={6} entries={7} heap={8} drain={9} proc={10} send={11} cacheHits={12} downsamples={13} storeMiss={14} | step: lookup={15:F1}ms downsample={16:F1}ms msg={17:F1}ms",
                     t4, t1 - t0, t2 - t1, t3 - t2, t4 - t3, pendingExtracts,
                     pcPending, pcEntries,
                     pcPhaseHeap,
                     pcPhaseDrain - pcPhaseHeap,
                     pcPhaseProc - pcPhaseDrain,
                     pcPhaseSend - pcPhaseProc,
-                    pcCacheHits, pcDownsamples, pcStoreMiss);
+                    pcCacheHits, pcDownsamples, pcStoreMiss,
+                    pcTickLookup / tickFreq, pcTickDownsample / tickFreq, pcTickMsg / tickFreq);
             }
         }
 
@@ -360,6 +362,8 @@ namespace TopoHorizon
         // paging apart from downsample apart from serialize.
         private long pcPhaseHeap, pcPhaseDrain, pcPhaseProc, pcPhaseSend;
         private int pcPending, pcEntries, pcCacheHits, pcStoreMiss, pcDownsamples;
+        // Per-entry-step accumulated cost (Stopwatch ticks; divide by Stopwatch.Frequency / 1000 for ms).
+        private long pcTickLookup, pcTickDownsample, pcTickMsg;
         // Bounded max-heap keyed by negative distance — see PushColumns.
         // Reused across drain ticks to avoid per-tick allocation of a 100-slot
         // heap. .NET PriorityQueue<TElement, TPriority>.
@@ -431,6 +435,10 @@ namespace TopoHorizon
                 int estBytes = 64;  // batch envelope
                 int dropped = 0;
 
+                pcTickLookup = 0;
+                pcTickDownsample = 0;
+                pcTickMsg = 0;
+
                 for (int i = 0; i < _columnScratch.Count; i++)
                 {
                     var entry = _columnScratch[i];
@@ -442,26 +450,32 @@ namespace TopoHorizon
                     // disk under LRU). Major win during steady-state pushes
                     // when the same chunks recur across detail transitions.
                     LodColumnGrid coarse = null;
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (detail > 0 && coarseCache.TryGet(key.X, key.Z, detail, out var cached))
                     {
                         coarse = cached;
                         pcCacheHits++;
+                        pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                     }
                     else if (columnStore.TryGet(key.X, key.Z, out var grid))
                     {
+                        pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                         if (detail <= grid.DetailLevel)
                         {
                             coarse = grid;
                         }
                         else
                         {
+                            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                             coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
                             coarseCache.Put(key.X, key.Z, detail, coarse);
+                            pcTickDownsample += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
                             pcDownsamples++;
                         }
                     }
                     else
                     {
+                        pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                         // Was Has() at enqueue but evicted since? Unusual.
                         pcStoreMiss++;
                         st.Pending.Remove(key);
@@ -469,8 +483,11 @@ namespace TopoHorizon
                         continue;
                     }
 
+                    long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
                     var msg = LodColumnGridMsg.From(key.X, key.Z, coarse);
                     int sz = EstimateMsgBytes(msg);
+                    pcTickMsg += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
+
                     if (batch.Grids.Count > 0 && estBytes + sz > MaxColumnBatchBytes) break;
                     batch.Grids.Add(msg);
                     estBytes += sz;
