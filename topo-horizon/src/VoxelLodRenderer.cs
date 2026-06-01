@@ -549,7 +549,14 @@ uniform float fogMin;
 uniform float fogDensity;
 out vec4 outColor;
 void main() {
-    float lit = max(vSky * dayBrightness, vBlock);
+    // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
+    // skips NeighbourSunLightFlood — so every captured (sky, block) light
+    // pair comes through as (0, 0). Treat all-zero data as 'unflooded,
+    // assume sky-exposed' rather than 'pitch black'; otherwise the entire
+    // LOD ring dims to ambient floor and fog washes it to fogColor. Real
+    // captured light (the in-loaded-chunks case) still applies normally.
+    float skyEff = (vSky < 0.02 && vBlock < 0.02) ? 1.0 : vSky;
+    float lit = max(skyEff * dayBrightness, vBlock);
     lit = max(lit, 0.05);  // ambient floor so night terrain stays readable
     vec3 litRgb = vColor.rgb * lit;
     // VS's getFogLevel: distance-fog clamped at 250 blocks (asymptote past
