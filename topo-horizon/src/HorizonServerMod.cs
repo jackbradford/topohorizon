@@ -271,15 +271,16 @@ namespace TopoHorizon
             {
                 double tickFreq = System.Diagnostics.Stopwatch.Frequency / 1000.0;
                 sapi.Logger.Notification(
-                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) ext={5} | pc: pending={6} entries={7} heap={8} drain={9} proc={10} send={11} cacheHits={12} downsamples={13} storeMiss={14} | step: lookup={15:F1}ms downsample={16:F1}ms msg={17:F1}ms",
+                    "[TopoHorizon] drain {0}ms (dirty={1} push={2} sync={3} pushcol={4}) ext={5} | pc: pending={6} entries={7} heap={8} drain={9} proc={10} send={11} cacheHits={12} downsamples={13} storeMiss={14} loadSched={15} | step: lookup={16:F1}ms downsample={17:F1}ms msg={18:F1}ms | loader: pending={19} loaded={20}",
                     t4, t1 - t0, t2 - t1, t3 - t2, t4 - t3, pendingExtracts,
                     pcPending, pcEntries,
                     pcPhaseHeap,
                     pcPhaseDrain - pcPhaseHeap,
                     pcPhaseProc - pcPhaseDrain,
                     pcPhaseSend - pcPhaseProc,
-                    pcCacheHits, pcDownsamples, pcStoreMiss,
-                    pcTickLookup / tickFreq, pcTickDownsample / tickFreq, pcTickMsg / tickFreq);
+                    pcCacheHits, pcDownsamples, pcStoreMiss, pcLoadScheduled,
+                    pcTickLookup / tickFreq, pcTickDownsample / tickFreq, pcTickMsg / tickFreq,
+                    columnStore.PendingLoadCount, columnStore.LoadedCount);
             }
         }
 
@@ -361,7 +362,7 @@ namespace TopoHorizon
         // its budget. Lets us tell heap iteration apart from columnStore
         // paging apart from downsample apart from serialize.
         private long pcPhaseHeap, pcPhaseDrain, pcPhaseProc, pcPhaseSend;
-        private int pcPending, pcEntries, pcCacheHits, pcStoreMiss, pcDownsamples;
+        private int pcPending, pcEntries, pcCacheHits, pcStoreMiss, pcDownsamples, pcLoadScheduled;
         // Per-entry-step accumulated cost (Stopwatch ticks; divide by Stopwatch.Frequency / 1000 for ms).
         private long pcTickLookup, pcTickDownsample, pcTickMsg;
         // Bounded max-heap keyed by negative distance — see PushColumns.
@@ -438,6 +439,7 @@ namespace TopoHorizon
                 pcTickLookup = 0;
                 pcTickDownsample = 0;
                 pcTickMsg = 0;
+                pcLoadScheduled = 0;
 
                 for (int i = 0; i < _columnScratch.Count; i++)
                 {
@@ -457,7 +459,7 @@ namespace TopoHorizon
                         pcCacheHits++;
                         pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                     }
-                    else if (columnStore.TryGet(key.X, key.Z, out var grid))
+                    else if (columnStore.TryGetIfResident(key.X, key.Z, out var grid))
                     {
                         pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                         if (detail <= grid.DetailLevel)
@@ -476,7 +478,18 @@ namespace TopoHorizon
                     else
                     {
                         pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
-                        // Was Has() at enqueue but evicted since? Unusual.
+                        // Region not resident. If the chunk was actually
+                        // stored (Has() == true), schedule a background load
+                        // and leave the entry in Pending for a future tick.
+                        // If !Has, the chunk just isn't here at all — drop.
+                        if (columnStore.Has(key.X, key.Z))
+                        {
+                            columnStore.ScheduleLoad(key.X, key.Z);
+                            pcLoadScheduled++;
+                            // Leave key in Pending so it gets retried after the
+                            // region loads. No batch addition this tick.
+                            continue;
+                        }
                         pcStoreMiss++;
                         st.Pending.Remove(key);
                         dropped++;
@@ -1035,6 +1048,8 @@ namespace TopoHorizon
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             sb.AppendFormat("[M2.5b] coarse cache: {0} entries; pending extracts: {1}.\n",
                 coarseCache.Count, pendingExtracts);
+            sb.AppendFormat("[M2.5b] region loader: {0} pending; {1} loaded; {2} scheduled total.\n",
+                columnStore.PendingLoadCount, columnStore.LoadedCount, columnStore.ScheduledCount);
 
             if (!columnStore.TryGet(cx, cz, out var grid))
             {

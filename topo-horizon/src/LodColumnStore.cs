@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Threading;
 using ProtoBuf;
 
 namespace TopoHorizon
@@ -11,16 +14,22 @@ namespace TopoHorizon
     /// grouped into 16×16-chunk regions, only an LRU set of regions is resident
     /// in RAM, and regions load/save from per-region files on demand. Coarse
     /// levels are never stored here (derived on send — see architecture §2).
+    ///
+    /// **Thread-safety:** all public methods take an internal lock, so they're
+    /// safe to call from either the main tick thread or a background worker.
+    /// Region disk I/O can happen inside the lock; callers that need to stay
+    /// off the hot path should use <see cref="TryGetIfResident"/> +
+    /// <see cref="ScheduleLoad"/> instead of the blocking <see cref="TryGet"/>.
     /// </summary>
     public class LodColumnStore
     {
         private const int RegionShift = 4;            // 16 chunks per region edge
-        // Bumped 24 → 64 for M2.5a-ii. The streaming push iterates pending
-        // chunks in distance order, which spans many regions per tick (a
-        // 60 k-chunk ring covers ~230 regions); with 24 resident the LRU
-        // thrashed and pushed 2 s ticks. 64 keeps the working set comfortably
-        // larger than what one drain tick can touch.
-        private const int MaxResidentRegions = 64;
+        // Bumped 64 → 256 for M2.5b loose-end fix. The LOD ring spans ~547
+        // regions for the 130k+ chunks in the test world; PushColumns drains
+        // outward sweeping new regions every tick. 256 keeps the active
+        // working set (player's near-front of the LOD ring) comfortably
+        // resident; 22 MB/region × 256 ≈ 5.6 GB RAM ceiling.
+        private const int MaxResidentRegions = 256;
 
         private sealed class Region
         {
@@ -29,6 +38,7 @@ namespace TopoHorizon
             public LinkedListNode<(int RX, int RZ)> LruNode;
         }
 
+        private readonly object lockObj = new();
         private readonly Dictionary<(int RX, int RZ), Region> resident = new();
         private readonly LinkedList<(int RX, int RZ)> lru = new();  // front = most recent
         // In-memory presence index of every stored chunk key, independent of
@@ -39,11 +49,78 @@ namespace TopoHorizon
         private readonly HashSet<(int X, int Z)> present = new();
         private string baseDir;
 
+        // Async load queue + worker. PushColumns calls ScheduleLoad on miss
+        // (returns immediately, region loads in the background). When the
+        // load completes, the region is inserted under lock from the worker
+        // thread, so a subsequent main-thread TryGetIfResident hits.
+        private readonly ConcurrentQueue<(int RX, int RZ)> loadQueue = new();
+        private readonly HashSet<(int RX, int RZ)> loadingOrPending = new();
+        private Thread loaderThread;
+        private volatile bool loaderStop;
+        private readonly ManualResetEventSlim loaderSignal = new(false);
+        private long loadedCount, scheduledCount;
+
         public void Init(string dir)
         {
             baseDir = dir;
             Directory.CreateDirectory(baseDir);
             LoadPresence();
+            StartLoader();
+        }
+
+        private void StartLoader()
+        {
+            loaderStop = false;
+            loaderThread = new Thread(LoaderLoop) { IsBackground = true, Name = "TopoHorizon-RegionLoader" };
+            loaderThread.Start();
+        }
+
+        public void Shutdown()
+        {
+            loaderStop = true;
+            loaderSignal.Set();
+            loaderThread?.Join(1000);
+        }
+
+        private void LoaderLoop()
+        {
+            while (!loaderStop)
+            {
+                loaderSignal.Wait();
+                loaderSignal.Reset();
+                while (loadQueue.TryDequeue(out var rk))
+                {
+                    if (loaderStop) return;
+                    // Are we still wanting this region? It may have been
+                    // resident by the time we got here (a Put on the main
+                    // thread or another scheduled load).
+                    lock (lockObj)
+                    {
+                        if (resident.ContainsKey(rk))
+                        {
+                            loadingOrPending.Remove(rk);
+                            continue;
+                        }
+                    }
+                    Region r;
+                    try { r = LoadRegion(rk); }
+                    catch { r = null; }
+                    lock (lockObj)
+                    {
+                        loadingOrPending.Remove(rk);
+                        if (r == null)
+                        {
+                            // No file. Nothing to install.
+                            continue;
+                        }
+                        if (resident.ContainsKey(rk)) continue;  // raced; discard
+                        resident[rk] = r;
+                        r.LruNode = lru.AddFirst(rk);
+                        EvictIfNeeded();
+                        Interlocked.Increment(ref loadedCount);
+                    }
+                }
+            }
         }
 
         private static (int RX, int RZ) RegionOf(int cx, int cz)
@@ -52,25 +129,80 @@ namespace TopoHorizon
         private string RegionPath(int rx, int rz)
             => Path.Combine(baseDir, $"r.{rx}.{rz}.lodcol");
 
+        /// <summary>
+        /// Blocking lookup: if the chunk's region is not resident, loads it
+        /// from disk synchronously. Safe but can take 20-80 ms per call due
+        /// to the 22 MB region file size — use <see cref="TryGetIfResident"/>
+        /// + <see cref="ScheduleLoad"/> from the main tick path.
+        /// </summary>
         public bool TryGet(int cx, int cz, out LodColumnGrid grid)
         {
+            lock (lockObj)
+            {
+                var rk = RegionOf(cx, cz);
+                var region = GetRegion(rk, create: false);
+                if (region != null && region.Grids.TryGetValue((cx, cz), out grid)) return true;
+                grid = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Non-blocking lookup: returns true only if the chunk's region is
+        /// already resident in memory. Never touches disk.
+        /// </summary>
+        public bool TryGetIfResident(int cx, int cz, out LodColumnGrid grid)
+        {
+            lock (lockObj)
+            {
+                var rk = RegionOf(cx, cz);
+                if (resident.TryGetValue(rk, out var region))
+                {
+                    Touch(rk, region);
+                    if (region.Grids.TryGetValue((cx, cz), out grid)) return true;
+                }
+                grid = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Schedule a background load for the region containing this chunk.
+        /// No-op if already resident or already queued. The loader worker
+        /// runs disk I/O off the main thread; the region is installed into
+        /// the resident set when the load completes.
+        /// </summary>
+        public void ScheduleLoad(int cx, int cz)
+        {
             var rk = RegionOf(cx, cz);
-            var region = GetRegion(rk, create: false);
-            if (region != null && region.Grids.TryGetValue((cx, cz), out grid)) return true;
-            grid = null;
-            return false;
+            bool kick;
+            lock (lockObj)
+            {
+                if (resident.ContainsKey(rk)) return;
+                if (!loadingOrPending.Add(rk)) return;
+                loadQueue.Enqueue(rk);
+                Interlocked.Increment(ref scheduledCount);
+                kick = true;
+            }
+            if (kick) loaderSignal.Set();
         }
 
         /// <summary>O(1) presence check (in-memory index, no disk paging).</summary>
-        public bool Has(int cx, int cz) => present.Contains((cx, cz));
+        public bool Has(int cx, int cz)
+        {
+            lock (lockObj) return present.Contains((cx, cz));
+        }
 
         public void Put(int cx, int cz, LodColumnGrid grid)
         {
-            var rk = RegionOf(cx, cz);
-            var region = GetRegion(rk, create: true);
-            region.Grids[(cx, cz)] = grid;
-            region.Dirty = true;
-            present.Add((cx, cz));
+            lock (lockObj)
+            {
+                var rk = RegionOf(cx, cz);
+                var region = GetRegion(rk, create: true);
+                region.Grids[(cx, cz)] = grid;
+                region.Dirty = true;
+                present.Add((cx, cz));
+            }
         }
 
         private Region GetRegion((int RX, int RZ) rk, bool create)
@@ -133,9 +265,12 @@ namespace TopoHorizon
         /// <summary>Persist all dirty resident regions + the presence index.</summary>
         public void SaveAll()
         {
-            foreach (var kv in resident)
-                if (kv.Value.Dirty) SaveRegion(kv.Key, kv.Value);
-            SavePresence();
+            lock (lockObj)
+            {
+                foreach (var kv in resident)
+                    if (kv.Value.Dirty) SaveRegion(kv.Key, kv.Value);
+                SavePresence();
+            }
         }
 
         private string PresencePath() => Path.Combine(baseDir, "present.idx");
@@ -165,19 +300,25 @@ namespace TopoHorizon
         }
 
         /// <summary>Total stored chunks (across all regions, resident or not).</summary>
-        public int PresentCount => present.Count;
+        public int PresentCount { get { lock (lockObj) return present.Count; } }
 
         /// <summary>Count of chunk grids currently resident (not the on-disk total).</summary>
         public int ResidentChunkCount
         {
             get
             {
-                int n = 0;
-                foreach (var kv in resident) n += kv.Value.Grids.Count;
-                return n;
+                lock (lockObj)
+                {
+                    int n = 0;
+                    foreach (var kv in resident) n += kv.Value.Grids.Count;
+                    return n;
+                }
             }
         }
 
-        public int ResidentRegionCount => resident.Count;
+        public int ResidentRegionCount { get { lock (lockObj) return resident.Count; } }
+        public int PendingLoadCount { get { lock (lockObj) return loadingOrPending.Count; } }
+        public long LoadedCount => Interlocked.Read(ref loadedCount);
+        public long ScheduledCount => Interlocked.Read(ref scheduledCount);
     }
 }
