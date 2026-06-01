@@ -191,12 +191,21 @@ namespace TopoHorizon
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
 
+            // M2.6b: live day-night brightness. DayLightStrength is ~1 at
+            // noon, ~0 at midnight; MoonLightStrength fills in modestly so
+            // moonlit terrain stays readable. Read each frame so the LOD
+            // tracks the sky in sync with vanilla chunks.
+            float dayBrightness = Math.Max(
+                capi.World?.Calendar?.DayLightStrength ?? 1f,
+                (capi.World?.Calendar?.MoonLightStrength ?? 0f) * 0.3f);
+
             shaderProg.Use();
             capi.Render.GLEnableDepthTest();
             capi.Render.GLDepthMask(true);
             capi.Render.GlToggleBlend(false);
             shaderProg.UniformMatrix("projectionMatrix", proj);
             shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
+            shaderProg.Uniform("dayBrightness", dayBrightness);
             foreach (var kv in chunks)
             {
                 var cm = kv.Value;
@@ -446,24 +455,42 @@ namespace TopoHorizon
             shaderProg = null;
         }
 
+        // M2.6b lighting: location=2 carries the per-vertex packed light
+        // (5 bits sky, 5 bits block, matching VS's MaxLightLevel=32). The
+        // vertex stage normalizes both into the 0..1 range; the fragment
+        // stage picks the brighter of sky*day vs block, with a small
+        // ambient floor so distant terrain never crushes to pure black at
+        // night.
         private const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
 layout(location = 1) in vec4 color;
+layout(location = 2) in uint flags;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 out vec4 vColor;
+out float vSky;
+out float vBlock;
 void main() {
     gl_Position = projectionMatrix * modelViewMatrix * vec4(vertex, 1.0);
     vColor = color;
+    vSky   = float(flags & 0x1Fu) / 31.0;
+    vBlock = float((flags >> 5) & 0x1Fu) / 31.0;
 }
 ";
 
         private const string FragmentShaderCode = @"
 #version 330 core
 in vec4 vColor;
+in float vSky;
+in float vBlock;
+uniform float dayBrightness;
 out vec4 outColor;
-void main() { outColor = vec4(vColor.rgb, 1.0); }
+void main() {
+    float lit = max(vSky * dayBrightness, vBlock);
+    lit = max(lit, 0.05);  // ambient floor so night terrain stays readable
+    outColor = vec4(vColor.rgb * lit, 1.0);
+}
 ";
     }
 }

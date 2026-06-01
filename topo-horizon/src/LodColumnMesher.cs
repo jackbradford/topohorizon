@@ -44,6 +44,7 @@ namespace TopoHorizon
         {
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
+            var flags = new List<int>(4096);  // M2.6b: per-vertex packed sky+block light
             var idx = new List<int>(6144);
 
             int N = grid.ColumnsPerEdge;
@@ -71,39 +72,46 @@ namespace TopoHorizon
                         int t = s.TopY;
                         float bf = b, tf = t;
                         int rgb = colorOf(s.BlockId);
+                        // Pack the segment's captured light into the vertex
+                        // flags attribute (5 bits sky, 5 bits block — matches
+                        // VS's MaxLightLevel of 32). The fragment shader
+                        // mixes these with the day-brightness uniform so
+                        // distant terrain dims at night like real chunks.
+                        int lightPacked = (s.SkyLight & 0x1F) | ((s.BlockLight & 0x1F) << 5);
 
                         // bottom — occluded by an adjacent segment directly below
                         if (!(i > 0 && segs[i - 1].TopY == b))
-                            AddQuad(verts, cols, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom));
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom), lightPacked);
                         // top — occluded by an adjacent segment directly above
                         if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
-                            AddQuad(verts, cols, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop));
+                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop), lightPacked);
 
                         // sides — in-grid for interior columns, the corresponding
                         // cardinal-neighbor grid for edge columns. SolidInRect
                         // handles cross-detail lookups uniformly.
                         var westG = cx > 0 ? grid : neighbors.West;
                         if (!SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t))
-                            AddQuad(verts, cols, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW)); // west
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightPacked); // west
                         var eastG = cx < N - 1 ? grid : neighbors.East;
                         if (!SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t))
-                            AddQuad(verts, cols, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW)); // east
+                            AddQuad(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightPacked); // east
                         var northG = cz > 0 ? grid : neighbors.North;
                         if (!SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t))
-                            AddQuad(verts, cols, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS)); // north
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightPacked); // north
                         var southG = cz < N - 1 ? grid : neighbors.South;
                         if (!SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t))
-                            AddQuad(verts, cols, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS)); // south
+                            AddQuad(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightPacked); // south
                     }
                 }
             }
 
             int vc = verts.Count / 3;
             if (vc == 0) return null;
-            return new MeshData(vc, idx.Count, withNormals: false, withUv: false, withRgba: true, withFlags: false)
+            return new MeshData(vc, idx.Count, withNormals: false, withUv: false, withRgba: true, withFlags: true)
             {
                 xyz = verts.ToArray(),
                 Rgba = cols.ToArray(),
+                Flags = flags.ToArray(),
                 Indices = idx.ToArray(),
                 VerticesCount = vc,
                 IndicesCount = idx.Count,
@@ -153,9 +161,9 @@ namespace TopoHorizon
         }
 
         private static void AddQuad(
-            List<float> v, List<byte> c, List<int> idx,
+            List<float> v, List<byte> c, List<int> f, List<int> idx,
             float ax, float ay, float az, float bx, float by, float bz,
-            float cx, float cy, float cz, float dx, float dy, float dz, int rgb)
+            float cx, float cy, float cz, float dx, float dy, float dz, int rgb, int light)
         {
             int baseIdx = v.Count / 3;
             byte r = (byte)((rgb >> 16) & 0xFF), g = (byte)((rgb >> 8) & 0xFF), bl = (byte)(rgb & 0xFF);
@@ -163,6 +171,7 @@ namespace TopoHorizon
             {
                 v.Add(x); v.Add(y); v.Add(z);
                 c.Add(r); c.Add(g); c.Add(bl); c.Add(255);
+                f.Add(light);
             }
             P(ax, ay, az); P(bx, by, bz); P(cx, cy, cz); P(dx, dy, dz);
             idx.Add(baseIdx); idx.Add(baseIdx + 1); idx.Add(baseIdx + 2);
