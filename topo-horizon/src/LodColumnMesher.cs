@@ -4,6 +4,12 @@ using Vintagestory.API.Client;
 
 namespace TopoHorizon
 {
+    /// <summary>Cardinal-direction neighbor grids for cross-chunk seam stitching (M2.6a).</summary>
+    public struct LodNeighbors
+    {
+        public LodColumnGrid West, East, North, South;
+    }
+
     /// <summary>
     /// M2.3: turns a <see cref="LodColumnGrid"/> into a cuboid mesh — the
     /// first DH-faithful (blocky, overhang-capable) geometry. Each segment is a
@@ -15,12 +21,26 @@ namespace TopoHorizon
     /// blocky form reads without normals. Vertices are origin-relative (fp32).
     /// Color comes from a caller-supplied blockId→packed-RGB function (the M1
     /// material palette, resolved client-side).
+    ///
+    /// **M2.6a — cross-chunk seam stitching.** The 4 cardinal neighbor grids
+    /// (in <see cref="LodNeighbors"/>) are consulted when culling edge-column
+    /// side faces. Without this, every chunk emits the full ring of side faces
+    /// at its boundary, producing both z-fight against the neighbor's faces and
+    /// visible seams where detail levels meet. The cross-grid coverage check
+    /// is cross-detail-aware: a fine column culls its face only if **every**
+    /// neighbor column whose footprint covers the face is solid across
+    /// [BottomY, TopY); a coarse column culls its face only if **every** finer
+    /// neighbor column whose footprint covers the face is solid. Conservative
+    /// either way — if data is missing we emit (no false hide).
     /// </summary>
     public static class LodColumnMesher
     {
         private const float ShTop = 1.00f, ShBottom = 0.45f, ShNS = 0.80f, ShEW = 0.65f;
 
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf)
+            => BuildMesh(grid, originX, originZ, colorOf, default);
+
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors)
         {
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
@@ -28,6 +48,7 @@ namespace TopoHorizon
 
             int N = grid.ColumnsPerEdge;
             int step = grid.BlockStep;
+            int gox = grid.OriginBlockX, goz = grid.OriginBlockZ;
 
             for (int cz = 0; cz < N; cz++)
             {
@@ -36,34 +57,43 @@ namespace TopoHorizon
                     var segs = grid.Column(cx, cz);
                     if (segs.Length == 0) continue;
 
-                    float x0 = (float)(grid.ColumnWorldX(cx) - originX);
+                    int colWX = gox + cx * step;
+                    int colWZ = goz + cz * step;
+                    float x0 = (float)(colWX - originX);
                     float x1 = x0 + step;
-                    float z0 = (float)(grid.ColumnWorldZ(cz) - originZ);
+                    float z0 = (float)(colWZ - originZ);
                     float z1 = z0 + step;
 
                     for (int i = 0; i < segs.Length; i++)
                     {
                         var s = segs[i];
-                        float b = s.BottomY;
-                        float t = s.TopY;
+                        int b = s.BottomY;
+                        int t = s.TopY;
+                        float bf = b, tf = t;
                         int rgb = colorOf(s.BlockId);
 
                         // bottom — occluded by an adjacent segment directly below
-                        if (!(i > 0 && segs[i - 1].TopY == s.BottomY))
-                            AddQuad(verts, cols, idx, x0, b, z0, x1, b, z0, x1, b, z1, x0, b, z1, Shade(rgb, ShBottom));
+                        if (!(i > 0 && segs[i - 1].TopY == b))
+                            AddQuad(verts, cols, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom));
                         // top — occluded by an adjacent segment directly above
-                        if (!(i < segs.Length - 1 && segs[i + 1].BottomY == s.TopY))
-                            AddQuad(verts, cols, idx, x0, t, z0, x1, t, z0, x1, t, z1, x0, t, z1, Shade(rgb, ShTop));
+                        if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
+                            AddQuad(verts, cols, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop));
 
-                        // sides — emitted unless the neighbor column is solid over [b, t)
-                        if (!NeighborCovers(grid, cx - 1, cz, s.BottomY, s.TopY))
-                            AddQuad(verts, cols, idx, x0, b, z0, x0, b, z1, x0, t, z1, x0, t, z0, Shade(rgb, ShEW)); // west
-                        if (!NeighborCovers(grid, cx + 1, cz, s.BottomY, s.TopY))
-                            AddQuad(verts, cols, idx, x1, b, z0, x1, b, z1, x1, t, z1, x1, t, z0, Shade(rgb, ShEW)); // east
-                        if (!NeighborCovers(grid, cx, cz - 1, s.BottomY, s.TopY))
-                            AddQuad(verts, cols, idx, x0, b, z0, x1, b, z0, x1, t, z0, x0, t, z0, Shade(rgb, ShNS)); // north
-                        if (!NeighborCovers(grid, cx, cz + 1, s.BottomY, s.TopY))
-                            AddQuad(verts, cols, idx, x0, b, z1, x1, b, z1, x1, t, z1, x0, t, z1, Shade(rgb, ShNS)); // south
+                        // sides — in-grid for interior columns, the corresponding
+                        // cardinal-neighbor grid for edge columns. SolidInRect
+                        // handles cross-detail lookups uniformly.
+                        var westG = cx > 0 ? grid : neighbors.West;
+                        if (!SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t))
+                            AddQuad(verts, cols, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW)); // west
+                        var eastG = cx < N - 1 ? grid : neighbors.East;
+                        if (!SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t))
+                            AddQuad(verts, cols, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW)); // east
+                        var northG = cz > 0 ? grid : neighbors.North;
+                        if (!SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t))
+                            AddQuad(verts, cols, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS)); // north
+                        var southG = cz < N - 1 ? grid : neighbors.South;
+                        if (!SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t))
+                            AddQuad(verts, cols, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS)); // south
                     }
                 }
             }
@@ -80,13 +110,36 @@ namespace TopoHorizon
             };
         }
 
-        // True if the neighbor column is solid across the entire [b, t) range
-        // (so the shared face is hidden). Out-of-grid neighbors return false so
-        // we conservatively emit the edge face (the adjacent grid covers it).
-        private static bool NeighborCovers(LodColumnGrid grid, int ncx, int ncz, int b, int t)
+        // True if every column of `g` whose horizontal footprint intersects
+        // [x_lo, x_hi) × [z_lo, z_hi) is solid across world Y [b, t). Null
+        // grid, rect outside grid, or any uncovered column → false (emit
+        // face). Used for both in-grid (g == grid) and cross-grid (cardinal
+        // neighbor) coverage; handles cross-detail levels by querying every
+        // overlapping column.
+        private static bool SolidInRect(LodColumnGrid g, int x_lo, int x_hi, int z_lo, int z_hi, int b, int t)
         {
-            if (ncx < 0 || ncz < 0 || ncx >= grid.ColumnsPerEdge || ncz >= grid.ColumnsPerEdge) return false;
-            var segs = grid.Column(ncx, ncz);
+            if (g == null) return false;
+            int s = g.BlockStep, ox = g.OriginBlockX, oz = g.OriginBlockZ, N = g.ColumnsPerEdge;
+            int xLoIn = x_lo - ox, xHiIn = x_hi - 1 - ox;
+            int zLoIn = z_lo - oz, zHiIn = z_hi - 1 - oz;
+            if (xHiIn < 0 || zHiIn < 0) return false;
+            int gridSpan = N * s;
+            if (xLoIn >= gridSpan || zLoIn >= gridSpan) return false;
+            int ncx0 = Math.Max(0, xLoIn / s);
+            int ncx1 = Math.Min(N - 1, xHiIn / s);
+            int ncz0 = Math.Max(0, zLoIn / s);
+            int ncz1 = Math.Min(N - 1, zHiIn / s);
+            if (ncx1 < ncx0 || ncz1 < ncz0) return false;
+            for (int ncz = ncz0; ncz <= ncz1; ncz++)
+                for (int ncx = ncx0; ncx <= ncx1; ncx++)
+                    if (!ColumnCoversRange(g, ncx, ncz, b, t)) return false;
+            return true;
+        }
+
+        // True if the column at (ncx, ncz) in `g` is solid across world Y [b, t).
+        private static bool ColumnCoversRange(LodColumnGrid g, int ncx, int ncz, int b, int t)
+        {
+            var segs = g.Column(ncx, ncz);
             int y = b;
             for (int i = 0; i < segs.Length; i++)
             {

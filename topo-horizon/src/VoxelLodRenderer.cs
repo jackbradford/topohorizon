@@ -70,7 +70,23 @@ namespace TopoHorizon
 
         private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
-            foreach (var k in keys) dirty.Add(k);
+            foreach (var k in keys)
+            {
+                dirty.Add(k);
+                // M2.6a: a new neighbor changes seam-face culling, so any
+                // already-meshed cardinal neighbor needs to re-mesh. Chunks
+                // not yet meshed will pick up this one as their neighbor on
+                // their first mesh, so no need to add them.
+                MarkNeighborDirty((k.X - 1, k.Z));
+                MarkNeighborDirty((k.X + 1, k.Z));
+                MarkNeighborDirty((k.X, k.Z - 1));
+                MarkNeighborDirty((k.X, k.Z + 1));
+            }
+        }
+
+        private void MarkNeighborDirty((int X, int Z) key)
+        {
+            if (chunks.ContainsKey(key)) dirty.Add(key);
         }
 
         // M2.5b polish: when the client store evicts cold chunks (Chebyshev-
@@ -232,7 +248,16 @@ namespace TopoHorizon
             }
             if (minY > maxY) { minY = 0; maxY = 0; }
 
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOf);
+            // M2.6a: provide the 4 cardinal-direction neighbors so the mesher
+            // can cull seam faces (cross-detail-aware). Missing neighbors are
+            // null → mesher conservatively emits the face.
+            var neighbors = new LodNeighbors();
+            store.TryGetColumn(key.X - 1, key.Z, out neighbors.West);
+            store.TryGetColumn(key.X + 1, key.Z, out neighbors.East);
+            store.TryGetColumn(key.X, key.Z - 1, out neighbors.North);
+            store.TryGetColumn(key.X, key.Z + 1, out neighbors.South);
+
+            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOf, neighbors);
 
             if (chunks.TryGetValue(key, out var old) && old.Ref != null)
                 capi.Render.DeleteMesh(old.Ref);
