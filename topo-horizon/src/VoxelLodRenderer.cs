@@ -182,7 +182,11 @@ namespace TopoHorizon
             // real-chunk edge instead of leaving a viewDist+16 gap. A small
             // +1 margin avoids z-fight at the exact-edge fragment.
             int viewDist = ResolveViewDist();
-            float nearCutoff = Math.Max(viewDist + 1f, 64f);
+            // Exact disc edge — paired with the vertex-stage depth bias so
+            // any LOD voxel that overlaps a real chunk loses the depth test
+            // (the real-chunk corners can extend up to a chunk past the
+            // disc at chunk granularity; the bias makes that overlap safe).
+            float nearCutoff = Math.Max((float)viewDist, 64f);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -538,7 +542,16 @@ out float vDepth;
 out float vXZDist;
 void main() {
     vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
-    gl_Position = projectionMatrix * viewPos;
+    vec4 clipPos = projectionMatrix * viewPos;
+    // M2.6e depth bias: LOD always loses the depth test to a real chunk at
+    // the same world position. Real chunks at the disc edge can extend up
+    // to a chunk past the cull radius at chunk granularity, so the LOD
+    // and real geometry can coexist there, and the bias keeps real on top.
+    // Far-clamp prevents the bias from pushing LOD past the (degenerate
+    // infinite-far) clip plane.
+    clipPos.z += clipPos.w * 0.0001;
+    clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
+    gl_Position = clipPos;
     vColor  = color;
     vSky    = float(flags & 0x1Fu) / 31.0;
     vBlock  = float((flags >> 5) & 0x1Fu) / 31.0;

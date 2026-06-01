@@ -973,17 +973,30 @@ namespace TopoHorizon
             // mode-change packets and stays at 0 in normal join flows —
             // checking it here blocks all M2 streaming forever (observed
             // 2026-05-31, store=0 after fix). Take the max with sentRadius
-            // and a chunk-aligned ceil so a stale sentRadius=1 doesn't
-            // shrink the disc inside the join window.
+            // (converted to blocks) so a stale sentRadius=1 doesn't shrink
+            // the disc inside the join window.
             int viewBlocks = p.WorldData?.LastApprovedViewDistance ?? 0;
-            int viewChunks = (viewBlocks + 31) / 32;
-            int effectiveRadius = Math.Max(sentRadius, viewChunks);
-            // Join-window guard: when both signals are still small enough
-            // to be implausible as a real view distance (< 4 chunks =
-            // 128 blocks), treat as inside disc and delay enqueue.
-            if (effectiveRadius < 4) return true;
-            long radSq = (long)effectiveRadius * effectiveRadius;
-            return (long)dx * dx + (long)dz * dz <= radSq;
+            int effectiveBlocks = Math.Max(sentRadius * 32, viewBlocks);
+            // Join-window guard: when the effective radius is still small
+            // enough to be implausible as a real view distance (< 128
+            // blocks = 4 chunks), treat as inside disc and delay enqueue.
+            if (effectiveBlocks < 128) return true;
+            // M2.6e (server side): skip iff every BLOCK of the chunk is
+            // inside the real-chunk disc, in block coordinates. The old
+            // chunk-Chebyshev test (dx²+dz² <= R_chunks²) left a 1-chunk
+            // gap in cardinal directions — e.g. with viewBlocks=1024 a
+            // chunk at chunk offset (32,0) has chunk-Chebyshev² = 1024 =
+            // 32² so it skipped, but its block range is [1024, 1056) so
+            // its first block is exactly at the real-chunk edge. The
+            // farthest block of chunk (dx, dz) is conservatively at
+            // ((|dx|+1)*32, (|dz|+1)*32) blocks from the camera (assumes
+            // worst-case intra-chunk camera position), so skipping iff
+            // that point is inside guarantees the LOD has data right at
+            // the real-chunk edge.
+            long farXBlocks = (Math.Abs((long)dx) + 1L) * 32L;
+            long farZBlocks = (Math.Abs((long)dz) + 1L) * 32L;
+            long discBlocksSq = (long)effectiveBlocks * effectiveBlocks;
+            return farXBlocks * farXBlocks + farZBlocks * farZBlocks <= discBlocksSq;
         }
 
         /// <summary>
