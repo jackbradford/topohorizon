@@ -976,10 +976,16 @@ namespace TopoHorizon
             // (converted to blocks) so a stale sentRadius=1 doesn't shrink
             // the disc inside the join window.
             int viewBlocks = p.WorldData?.LastApprovedViewDistance ?? 0;
-            int effectiveBlocks = Math.Max(sentRadius * 32, viewBlocks);
-            // Join-window guard: when the effective radius is still small
-            // enough to be implausible as a real view distance (< 128
-            // blocks = 4 chunks), treat as inside disc and delay enqueue.
+            // Use viewBlocks directly once it's a plausible view distance
+            // (>=128 blocks = 4 chunks). VS's sentRadius can be transiently
+            // bumped one or two chunks past ceil(viewBlocks/32) (see
+            // ServerSystemSendChunks line 137-139 — increments past `num`
+            // on chunk-load failures); using `max(sentRadius*32, viewBlocks)`
+            // grows the disc by 32-64 blocks and over-skips chunks like
+            // (+31, 0) and (+32, 0) that should be in the LOD ring.
+            // Fall back to sentRadius * 32 only during the join window
+            // when viewBlocks is still 0/tiny.
+            int effectiveBlocks = viewBlocks >= 128 ? viewBlocks : sentRadius * 32;
             if (effectiveBlocks < 128) return true;
             // M2.6e (server side): skip iff every BLOCK of the chunk is
             // inside the real-chunk disc, in block coordinates. The old

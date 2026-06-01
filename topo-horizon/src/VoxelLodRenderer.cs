@@ -493,6 +493,32 @@ namespace TopoHorizon
             for (int b = 0; b < bands.Length; b++) sb.AppendFormat(" {0}={1}", bandLabels[b], bands[b]);
             sb.Append("\n");
 
+            // Boundary-ring (cheb 30-34) quadrant histogram: if one
+            // quadrant has many fewer chunks than the others, the gap is
+            // directional and points at a bias in either the server's
+            // emit logic or the client LRU's tied-eviction order.
+            int qN = 0, qS = 0, qE = 0, qW = 0;  // cardinal-ish strips
+            int qNE = 0, qSE = 0, qSW = 0, qNW = 0;  // diagonal quadrants
+            foreach (var kv in store.Columns)
+            {
+                int dx = kv.Key.X - pcx;
+                int dz = kv.Key.Z - pcz;
+                int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
+                if (cheb < 30 || cheb > 34) continue;
+                // cardinal-ish: the smaller axis is within 4 of zero;
+                // anything else is a diagonal quadrant.
+                if (Math.Abs(dz) <= 4 && dx > 0) qE++;
+                else if (Math.Abs(dz) <= 4 && dx < 0) qW++;
+                else if (Math.Abs(dx) <= 4 && dz > 0) qS++;
+                else if (Math.Abs(dx) <= 4 && dz < 0) qN++;
+                else if (dx > 0 && dz > 0) qSE++;
+                else if (dx > 0 && dz < 0) qNE++;
+                else if (dx < 0 && dz > 0) qSW++;
+                else if (dx < 0 && dz < 0) qNW++;
+            }
+            sb.AppendFormat("[vstat] cheb 30-34 by quadrant: N={0} S={1} E={2} W={3}  NE={4} SE={5} SW={6} NW={7}\n",
+                qN, qS, qE, qW, qNE, qSE, qSW, qNW);
+
             // Nearest stored chunks by NEAREST-corner distance (block units),
             // with both the all-corners-inside cull (what the render path
             // actually uses post-M2.6e) and the nearest-distance for
@@ -514,7 +540,7 @@ namespace TopoHorizon
                 nearest.Add((kv.Key, (float)Math.Sqrt(ndx * ndx + ndz * ndz), (float)Math.Sqrt(fdx * fdx + fdz * fdz), cheb));
             }
             nearest.Sort((a, b) => a.NearDist.CompareTo(b.NearDist));
-            int show = Math.Min(24, nearest.Count);
+            int show = Math.Min(60, nearest.Count);
             sb.AppendFormat("[vstat] nearest {0} stored chunks (sorted by near-block-distance):\n", show);
             for (int i = 0; i < show; i++)
             {
