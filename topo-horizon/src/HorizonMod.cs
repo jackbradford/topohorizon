@@ -60,8 +60,14 @@ namespace TopoHorizon
                 // M2.5a-ii diagnostic: top-level client command (separate
                 // namespace from the server's /topohorizon, which intercepts
                 // any matching subcommand). Mirrors the M1 /frustumtest pattern.
+                // Client-side `.topohorizon vstat`. Independent namespace from
+                // the server's `/topohorizon ...` (different prefix dispatch:
+                // server commands use `/`, local client commands use `.`),
+                // so the names don't collide.
                 api.ChatCommands
-                    .Create("lodstat")
+                    .Create("topohorizon")
+                    .WithDescription("Topo Horizon client diagnostics")
+                    .BeginSubCommand("vstat")
                     .WithDescription("Voxel LOD client stats (M2.5a-ii)")
                     .HandleWith(_ =>
                     {
@@ -78,11 +84,12 @@ namespace TopoHorizon
                         }
                         catch (System.Exception ex)
                         {
-                            api.Logger.Warning("[TopoHorizon] lodstat file write failed: {0}", ex.Message);
+                            api.Logger.Warning("[TopoHorizon] vstat file write failed: {0}", ex.Message);
                         }
                         api.Logger.Notification("[TopoHorizon]\n{0}", s);
-                        return TextCommandResult.Success($"lodstat appended to {outPath}\n{s}");
-                    });
+                        return TextCommandResult.Success($"vstat appended to {outPath}\n{s}");
+                    })
+                    .EndSubCommand();
                 return;
             }
             if (ds != "dem")
