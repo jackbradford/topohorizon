@@ -32,12 +32,39 @@ namespace TopoHorizon
             return b.Build(fine.DetailLevel + 1, fine.OriginBlockX, fine.OriginBlockZ);
         }
 
-        /// <summary>Downsample to (at most) targetLevel, stopping at 1 column.</summary>
+        /// <summary>
+        /// Downsample directly to targetLevel in one pass (vs. chaining
+        /// DownsampleOnce). For nearest-neighbor sampling, jumping N levels
+        /// is equivalent to picking source column (cx * 2^N, cz * 2^N) at
+        /// the destination, so we avoid building N-1 intermediate grids
+        /// + their builder allocations + their .ToArray() copies. For
+        /// detail 0 → 4 (the common LOD-ring case) this drops from ~3400
+        /// segment copies per chunk to ~40 — the dominant cost of
+        /// PushColumns at refill rate (300-700 ms ticks observed pre-fix).
+        ///
+        /// If a future improved downsampler needs neighbor-averaging or
+        /// majority sampling, it should iterate level-by-level via
+        /// DownsampleOnce; this fast path only applies to nearest-pick.
+        /// </summary>
         public static LodColumnGrid DownsampleTo(LodColumnGrid grid, int targetLevel)
         {
-            while (grid.DetailLevel < targetLevel && grid.ColumnsPerEdge > 1)
-                grid = DownsampleOnce(grid);
-            return grid;
+            if (targetLevel <= grid.DetailLevel) return grid;
+            int steps = targetLevel - grid.DetailLevel;
+            int factor = 1 << steps;
+            int coarseEdge = grid.ColumnsPerEdge / factor;
+            if (coarseEdge < 1) return grid;  // Can't downsample further; return as-is.
+
+            var b = new LodColumnGridBuilder(coarseEdge, grid.Segments.Length / (factor * factor) + 1);
+            for (int cz = 0; cz < coarseEdge; cz++)
+            {
+                for (int cx = 0; cx < coarseEdge; cx++)
+                {
+                    var src = grid.Column(cx * factor, cz * factor);  // nearest: SW sub-column
+                    foreach (var s in src) b.Add(s);
+                    b.EndColumn();
+                }
+            }
+            return b.Build(targetLevel, grid.OriginBlockX, grid.OriginBlockZ);
         }
     }
 }
