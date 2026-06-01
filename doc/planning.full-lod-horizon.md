@@ -317,11 +317,67 @@ after without rework. Implements the architecture above.
     cooldown. Silent in normal operation; surfaces a regression if the
     worker pool falls behind the peek rate.
 
-**M2.6 — Seam stitching + lighting/color fidelity.** Stitch boundaries
-between adjacent regions at different detail levels (DH "transitions") to
-kill cracks. Apply block + sky light, day/night, texture-averaged /
-biome-tinted colors, and fog parity with vanilla chunks. (Also where the
-nearest-neighbor downsample improves to averaging/majority.)
+**M2.6 — Seam stitching + lighting/color fidelity. [DONE 2026-05-31, pending in-game validation]**
+Landed in four self-contained commits — each ships one of the M2.6
+fidelity pillars and can be reverted independently.
+
+- **M2.6a — cross-chunk seam stitching (`e6776ca`).** The mesher now
+  accepts the 4 cardinal-direction neighbor grids and consults them
+  when culling edge-column side faces. A new cross-detail-aware
+  `SolidInRect` helper walks every neighbor column whose footprint
+  overlaps the face and culls only if all of them cover the segment's
+  `[BottomY, TopY)` — so same-detail seams no longer z-fight (both
+  sides were emitting the same face) and detail-level transitions no
+  longer crack (the coarse chunk's face now culls against all the
+  finer neighbor columns it spans). Missing neighbors stay null →
+  mesher conservatively emits, so partial-store states are visually
+  graceful. `VoxelLodRenderer.OnColumnsUpdated` marks each new
+  arrival's 4 already-meshed neighbors dirty so their seam faces
+  re-cull against the new neighbor; chunks not yet meshed pick up the
+  new neighbor on their first mesh.
+- **M2.6b — block + sky light, day/night (`efb38d2`).** The
+  already-captured `LodSegment.BlockLight`/`SkyLight` (from M2.2)
+  now ride the mesh as a per-vertex packed `uint` Flags attribute (5
+  bits each, matching VS's `MaxLightLevel`=32). The fragment shader
+  picks `max(sky*dayBrightness, block)` with a small ambient floor;
+  `dayBrightness` is read every frame from
+  `capi.World.Calendar.DayLightStrength`/`MoonLightStrength`, so the
+  LOD dims and brightens in sync with the rest of the sky. The
+  directional shade (top/bottom/NS/EW) baked into the vertex color is
+  preserved and now reads as proper ambient occlusion under the
+  lighting term.
+- **M2.6c — majority-vote downsample (`abf5d04`).** Replaces the M2.4
+  SW-nearest pick with a surface-block majority vote across the source
+  2^L × 2^L footprint. Each source column votes its topmost segment's
+  block id; the winner becomes the coarse cell's surface signal, and
+  the coarse column inherits the SW-most source column matching the
+  winner so the full Y profile (overhangs, cliffs) survives. Outlier
+  blocks (a single leaf sticking up out of a stone hill) no longer
+  paint the whole coarse cell. Deterministic lower-id tiebreaker
+  keeps coarse cells stable when surface votes tie. Cost stays in
+  the same envelope as the M2.5b instrumentation — `lookup` (region
+  paging) is still the dominant `PushColumns` cost, not the
+  downsample.
+- **M2.6d — block-color fidelity + VS fog (`adf44fb`).** Color comes
+  from `Block.GetColor(capi, pos)` (the texture-averaged + climate/
+  season-tinted pixel VS uses for the world map) instead of the M1
+  `EnumBlockMaterial` palette, with a per-chunk `int → int` cache so
+  each unique block id only resolves once per chunk; climate is
+  sampled at the chunk-center column at sea level. The renderer's
+  shader now reads `capi.Render.FogColor`/`FogMin`/`FogDensity` each
+  frame and applies the standard.fsh distance-fog formula
+  (`1 - 1/exp(min(250, depth) * fogDensity) + fogMin`) in the
+  fragment stage, so distant LOD hazes out to the same blue-grey
+  horizon as real chunks instead of staying saturated all the way
+  out. The old palette is kept as the fallback for textureless
+  blocks (zero color). Height-based flat fog (the second
+  `getFogLevel` term) is **not** yet replicated — only visible in
+  heavy ground-fog conditions and a candidate for M2.7 polish.
+
+**Not yet covered (deferred to M2.7).** Per-Y averaged light during
+downsample (M2.6c uses the chosen source column's lights wholesale);
+flat-fog height term; greedy meshing of long same-block segments;
+detail-0 grid cache to avoid re-extracting on detail-level transitions.
 
 **M2.7 — Distant-gen parity, polish, retire M1.** Configurable distant-gen
 feature level (cf. DH generation modes); fold the offline pre-gen (old
