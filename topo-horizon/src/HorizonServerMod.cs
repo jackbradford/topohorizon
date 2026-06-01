@@ -785,15 +785,26 @@ namespace TopoHorizon
         {
             if (p == null) return true;
             int sentRadius = p.CurrentChunkSentRadius;
-            int desiredBlocks = p.WorldData?.DesiredViewDistance ?? 0;
-            int desiredChunks = (desiredBlocks + 31) / 32;  // ceil to chunks
-            // BOTH signals must be populated. The bug case that surfaced via
-            // /lodstat was sentRadius=1, desired=0 (mode-change packet not
-            // processed yet): max(1,0)=1, radSq=1, anything past cheb=1
-            // sails through. Until both are set, treat as inside disc (=
-            // delay enqueue, don't ship inner chunks).
-            if (sentRadius <= 0 || desiredChunks <= 0) return true;
-            int effectiveRadius = Math.Max(sentRadius, desiredChunks);
+            if (sentRadius <= 0) return true;
+            // On the server side, LastApprovedViewDistance's getter returns
+            // the WorldData.Viewdistance field — the value that actually
+            // drives chunk-sending in ServerSystemSendChunks (`val =
+            // ceil(client.WorldData.Viewdistance / 32)`). Since real chunks
+            // ARE streaming to the player, that field is non-zero, so this
+            // is the reliable view-distance signal. DesiredViewDistance is
+            // a separate auto-property that is only written on explicit
+            // mode-change packets and stays at 0 in normal join flows —
+            // checking it here blocks all M2 streaming forever (observed
+            // 2026-05-31, store=0 after fix). Take the max with sentRadius
+            // and a chunk-aligned ceil so a stale sentRadius=1 doesn't
+            // shrink the disc inside the join window.
+            int viewBlocks = p.WorldData?.LastApprovedViewDistance ?? 0;
+            int viewChunks = (viewBlocks + 31) / 32;
+            int effectiveRadius = Math.Max(sentRadius, viewChunks);
+            // Join-window guard: when both signals are still small enough
+            // to be implausible as a real view distance (< 4 chunks =
+            // 128 blocks), treat as inside disc and delay enqueue.
+            if (effectiveRadius < 4) return true;
             long radSq = (long)effectiveRadius * effectiveRadius;
             return (long)dx * dx + (long)dz * dz <= radSq;
         }
