@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
@@ -38,6 +39,11 @@ namespace TopoHorizon
         private HorizonConfig config;
         private LodSummaryStore store;
         private readonly LodColumnStore columnStore = new();  // M2.5a voxel source of truth
+        // M2.5b: memory-LRU cache of downsampled (coarse) grids keyed by
+        // (cx, cz, detail). Skips re-running the downsampler on repeat sends
+        // (multi-player, detail-level transitions). Sized to cover ~200 chunks
+        // × 5 detail levels of working set; LRU evicts cold entries.
+        private readonly ICoarseCache coarseCache = new MemoryCoarseCache(maxEntries: 1024);
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         private IServerNetworkChannel channel;
@@ -375,9 +381,20 @@ namespace TopoHorizon
                         continue;
                     }
                     int detail = LodDetailLevels.DetailForDistance(entry.Dist);
-                    var coarse = detail > grid.DetailLevel
-                        ? LodColumnDownsampler.DownsampleTo(grid, detail)
-                        : grid;
+                    LodColumnGrid coarse;
+                    if (detail <= grid.DetailLevel)
+                    {
+                        coarse = grid;
+                    }
+                    else if (coarseCache.TryGet(key.X, key.Z, detail, out var cached))
+                    {
+                        coarse = cached;
+                    }
+                    else
+                    {
+                        coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
+                        coarseCache.Put(key.X, key.Z, detail, coarse);
+                    }
                     var msg = LodColumnGridMsg.From(key.X, key.Z, coarse);
                     int sz = EstimateMsgBytes(msg);
                     if (batch.Grids.Count > 0 && estBytes + sz > MaxColumnBatchBytes) break;
@@ -734,15 +751,41 @@ namespace TopoHorizon
                 dirtyForPush.Add((cx, cz));
             }
 
-            // M2.5a: also capture the detail-0 voxel column grid (source of
-            // truth for the voxel LOD). M1 summary above is kept until M2.7.
-            columnStore.Put(cx, cz, LodColumnExtractor.Extract(column, cx, cz));
-
-            // M2.5a-ii: enqueue for any connected player whose LOD ring includes
-            // this chunk. Detail level is computed at push time from the
-            // player's current position (player may have moved since enqueue).
-            EnqueueColumnForAllInRangePlayers(cx, cz);
+            // M2.5b: extract OFF the main thread. The extractor is read-only
+            // over the peeked chunk-column array — VS doesn't touch peeked
+            // chunks once the OnGenerated callback returns, so concurrent
+            // access is safe. Write-back (columnStore.Put, cache invalidate,
+            // EnqueueColumnForAllInRangePlayers) must hop back to the main
+            // thread because those structures are not thread-safe.
+            // Saves the ~6 ms main-thread cost per peek (140 ms/sec at
+            // saturated 23 peeks/sec rate during refill).
+            var capturedColumn = column;
+            int capturedCx = cx, capturedCz = cz;
+            Interlocked.Increment(ref pendingExtracts);
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var grid = LodColumnExtractor.Extract(capturedColumn, capturedCx, capturedCz);
+                    sapi.Event.EnqueueMainThreadTask(() =>
+                    {
+                        columnStore.Put(capturedCx, capturedCz, grid);
+                        coarseCache.Invalidate(capturedCx, capturedCz);
+                        EnqueueColumnForAllInRangePlayers(capturedCx, capturedCz);
+                        Interlocked.Decrement(ref pendingExtracts);
+                    }, "topohorizon-extract-writeback");
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error(
+                        "[TopoHorizon] off-thread extract failed for ({0},{1}): {2}",
+                        capturedCx, capturedCz, ex);
+                    Interlocked.Decrement(ref pendingExtracts);
+                }
+            });
         }
+        private int pendingExtracts;
+        public int PendingExtractCount => pendingExtracts;
 
         private void EnqueueColumnForAllInRangePlayers(int cx, int cz)
         {
@@ -885,6 +928,8 @@ namespace TopoHorizon
             var sb = new StringBuilder();
             sb.AppendFormat("[M2.5a] column store: {0} chunks total ({1} chunks / {2} regions resident).\n",
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
+            sb.AppendFormat("[M2.5b] coarse cache: {0} entries; pending extracts: {1}.\n",
+                coarseCache.Count, pendingExtracts);
 
             if (!columnStore.TryGet(cx, cz, out var grid))
             {

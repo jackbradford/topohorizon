@@ -260,14 +260,23 @@ after without rework. Implements the architecture above.
       enqueue, push-time drop) use the tighter `sentRadius` (no overlap)
       via `IsInsideVoxelDisc` — matches the renderer's cull boundary so
       we don't ship chunks the client would immediately discard.
-- **M2.5b — Serving + capture performance** (no format/protocol change).
-  - Coarse-level cache **behind a backend seam** (`ICoarseCache`), with a
-    **memory-LRU** implementation so repeat/multi-player serves skip the
-    downsample. The seam lets the future disk-persist toggle
+- **M2.5b — Serving + capture performance. [DONE — needs in-game validation]**
+  (no format/protocol change).
+  - Coarse-level cache **behind a backend seam** (`ICoarseCache` in
+    `LodCoarseCache.cs`), with a **memory-LRU** implementation
+    (`MemoryCoarseCache`, default 1024 entries) so repeat/multi-player
+    serves skip the downsample. The seam lets the future disk-persist toggle
     (`CoarseCachePersist`, see architecture §2) drop in without rework; it
     is **not** implemented now.
-  - Move extraction **off the main thread** (snapshot on tick, process on
-    a worker); **incremental** re-extract on edits (changed columns only).
+  - Extraction runs **off the main thread**: `OnChunkPeeked` queues a
+    `Task.Run`, the worker runs `LodColumnExtractor.Extract`, then
+    `Event.EnqueueMainThreadTask` hops the result back to the main thread
+    for `columnStore.Put` + cache invalidate + enqueue. Peeked chunks are
+    not touched by VS after `OnGenerated`, so concurrent read access is
+    safe. Saves ~6 ms/peek of main-thread time (~140 ms/sec at saturated
+    refill rate). Incremental re-extract on edits is **not** implemented
+    (no edit path touches the column store yet); will land naturally when
+    block edits get wired up.
 
 **M2.6 — Seam stitching + lighting/color fidelity.** Stitch boundaries
 between adjacent regions at different detail levels (DH "transitions") to
