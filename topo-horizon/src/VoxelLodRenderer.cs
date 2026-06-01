@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -293,6 +294,82 @@ namespace TopoHorizon
                 if (a * px + b * py + c * pz + d < 0) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Diagnostic: snapshot of view distance, store size, distance bands,
+        /// and the nearest stored chunks with their would-be-culled flag. Used
+        /// by /topohorizon vstat to verify whether near-player LOD artifacts
+        /// are a cull bug, a sending bug, or visual misreading.
+        /// </summary>
+        public string DumpStats()
+        {
+            EntityPlayer entity = capi.World?.Player?.Entity;
+            if (entity == null) return "[vstat] no player entity";
+
+            int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
+            int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
+            float nearCutoff = Math.Max(viewDist + 16f, 64f);
+            float ncSq = nearCutoff * nearCutoff;
+            int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
+            int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);
+            float camWorldX = (float)entity.CameraPos.X;
+            float camWorldZ = (float)entity.CameraPos.Z;
+
+            var sb = new StringBuilder();
+            sb.AppendFormat("[vstat] player chunk ({0},{1}) camPos ({2:F0},{3:F0})\n",
+                pcx, pcz, camWorldX, camWorldZ);
+            sb.AppendFormat("[vstat] viewDist={0} (desired={1}) nearCutoff={2:F0} blocks\n",
+                viewDist, desiredViewDist, nearCutoff);
+            sb.AppendFormat("[vstat] store: {0} chunks  meshed: {1}  dirty: {2}\n",
+                store.ColumnCount, chunks.Count, dirty.Count);
+
+            // Distance-band histogram (chunk-Chebyshev to player).
+            int[] bands = new int[8];
+            int[] bandEdges = { 1, 2, 3, 4, 8, 16, 32, int.MaxValue };
+            string[] bandLabels = { "0", "1", "2", "3", "4-7", "8-15", "16-31", "32+" };
+            (int X, int Z) nearestKey = default;
+            int nearestCheb = int.MaxValue;
+            foreach (var kv in store.Columns)
+            {
+                int cheb = Math.Max(Math.Abs(kv.Key.X - pcx), Math.Abs(kv.Key.Z - pcz));
+                for (int b = 0; b < bands.Length; b++)
+                    if (cheb < bandEdges[b]) { bands[b]++; break; }
+                if (cheb < nearestCheb) { nearestCheb = cheb; nearestKey = kv.Key; }
+            }
+            sb.Append("[vstat] store-bands (cheb chunks):");
+            for (int b = 0; b < bands.Length; b++) sb.AppendFormat(" {0}={1}", bandLabels[b], bands[b]);
+            sb.Append("\n");
+
+            // Nearest 8 stored chunks, with culled-by-disc flag.
+            var nearest = new List<((int X, int Z) K, int Cheb)>(store.ColumnCount);
+            foreach (var kv in store.Columns)
+            {
+                int cheb = Math.Max(Math.Abs(kv.Key.X - pcx), Math.Abs(kv.Key.Z - pcz));
+                nearest.Add((kv.Key, cheb));
+            }
+            nearest.Sort((a, b) => a.Cheb.CompareTo(b.Cheb));
+            int show = Math.Min(8, nearest.Count);
+            sb.AppendFormat("[vstat] nearest {0} stored chunks:\n", show);
+            for (int i = 0; i < show; i++)
+            {
+                var (key, cheb) = nearest[i];
+                float minx = (float)(key.X * CS);
+                float maxx = minx + CS;
+                float minz = (float)(key.Z * CS);
+                float maxz = minz + CS;
+                float dx = Math.Max(0f, Math.Max(camWorldX - maxx, minx - camWorldX));
+                float dz = Math.Max(0f, Math.Max(camWorldZ - maxz, minz - camWorldZ));
+                float distSq = dx * dx + dz * dz;
+                bool culled = distSq < ncSq;
+                bool meshed = chunks.ContainsKey(key);
+                int detail = chunks.TryGetValue(key, out var cm) ? cm.Detail : -1;
+                sb.AppendFormat("  ({0,5},{1,5}) cheb={2,3} nearDist={3,5:F0}  meshed={4}{5}  cull={6}\n",
+                    key.X, key.Z, cheb, Math.Sqrt(distSq),
+                    meshed ? "Y" : "n", meshed ? $" d{detail}" : "  ",
+                    culled ? "Y" : "n");
+            }
+            return sb.ToString();
         }
 
         public void Dispose()
