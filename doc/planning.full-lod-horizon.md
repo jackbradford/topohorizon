@@ -260,7 +260,7 @@ after without rework. Implements the architecture above.
       enqueue, push-time drop) use the tighter `sentRadius` (no overlap)
       via `IsInsideVoxelDisc` — matches the renderer's cull boundary so
       we don't ship chunks the client would immediately discard.
-- **M2.5b — Serving + capture performance. [DONE, validated 2026-05-31]**
+- **M2.5b — Serving + capture performance. [DONE, validated + loose-end-fix 2026-05-31]**
   (no format/protocol change).
   - Coarse-level cache **behind a backend seam** (`ICoarseCache` in
     `LodCoarseCache.cs`), with a **memory-LRU** implementation
