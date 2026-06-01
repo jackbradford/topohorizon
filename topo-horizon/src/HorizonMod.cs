@@ -66,8 +66,22 @@ namespace TopoHorizon
                     .HandleWith(_ =>
                     {
                         string s = voxelRenderer.DumpStats();
+                        // Three sinks: file (guaranteed readable), Notification
+                        // logger (client-main.log), and the chat-result string
+                        // (UI only, not logged). The file is the reliable one;
+                        // path printed back so the user knows where to look.
+                        const string outPath = "/tmp/lodstat.txt";
+                        try
+                        {
+                            string stamped = $"=== {System.DateTime.Now:O} ===\n{s}\n";
+                            System.IO.File.AppendAllText(outPath, stamped);
+                        }
+                        catch (System.Exception ex)
+                        {
+                            api.Logger.Warning("[TopoHorizon] lodstat file write failed: {0}", ex.Message);
+                        }
                         api.Logger.Notification("[TopoHorizon]\n{0}", s);
-                        return TextCommandResult.Success(s);
+                        return TextCommandResult.Success($"lodstat appended to {outPath}\n{s}");
                     });
                 return;
             }
