@@ -147,7 +147,7 @@ namespace TopoHorizon
             // still draw a tall silhouette right next to the player without
             // this. Same scheme as the M1 ChunkLodRenderer near-cutoff (and the
             // server's circular ring-skip), so the boundary matches.
-            int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 256;
+            int viewDist = ResolveViewDist();
             // viewDist + small margin so a chunk whose closest face is exactly
             // at viewDist still gets culled (avoids 1-block z-fight at the
             // seam). M1 went the other way (viewDist - fade) because it uses
@@ -302,13 +302,27 @@ namespace TopoHorizon
         /// by /topohorizon vstat to verify whether near-player LOD artifacts
         /// are a cull bug, a sending bug, or visual misreading.
         /// </summary>
+        // LastApprovedViewDistance is often 0 on the client (server hasn't
+        // sent the approval yet, or a race after sentRadius changes), even
+        // when DesiredViewDistance has the right value. A zero cutoff caused
+        // every chunk past 64 blocks to render, totally defeating the disc
+        // cull. Take the max of approved/desired, with a sane floor.
+        private int ResolveViewDist()
+        {
+            int approved = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 0;
+            int desired = capi.World.Player.WorldData?.DesiredViewDistance ?? 0;
+            int vd = Math.Max(approved, desired);
+            return vd > 0 ? vd : 256;
+        }
+
         public string DumpStats()
         {
             EntityPlayer entity = capi.World?.Player?.Entity;
             if (entity == null) return "[vstat] no player entity";
 
-            int viewDist = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
+            int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
+            int viewDist = ResolveViewDist();
             float nearCutoff = Math.Max(viewDist + 16f, 64f);
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
@@ -319,8 +333,8 @@ namespace TopoHorizon
             var sb = new StringBuilder();
             sb.AppendFormat("[vstat] player chunk ({0},{1}) camPos ({2:F0},{3:F0})\n",
                 pcx, pcz, camWorldX, camWorldZ);
-            sb.AppendFormat("[vstat] viewDist={0} (desired={1}) nearCutoff={2:F0} blocks\n",
-                viewDist, desiredViewDist, nearCutoff);
+            sb.AppendFormat("[vstat] viewDist={0} (approved={1} desired={2}) nearCutoff={3:F0} blocks\n",
+                viewDist, approvedVD, desiredViewDist, nearCutoff);
             sb.AppendFormat("[vstat] store: {0} chunks  meshed: {1}  dirty: {2}\n",
                 store.ColumnCount, chunks.Count, dirty.Count);
 

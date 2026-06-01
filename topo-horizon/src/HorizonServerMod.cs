@@ -324,6 +324,7 @@ namespace TopoHorizon
         // target level, and accumulate into a LodColumnBatch until either the
         // size budget or pending set is exhausted.
         private readonly List<((int X, int Z) Key, int Dist)> _columnScratch = new();
+        private readonly List<(int X, int Z)> _staleInDisc = new();
         private void PushColumns()
         {
             foreach (var st in playerColumnStates.Values)
@@ -337,12 +338,25 @@ namespace TopoHorizon
 
                 // Snapshot pending with their current distance, then sort
                 // ascending so we drain the visually-closest chunks first.
+                // Drop entries that have drifted inside the player's real-chunk
+                // disc since being enqueued (player moved, peek raced, etc.) —
+                // sending those would overlay real terrain.
                 _columnScratch.Clear();
+                _staleInDisc.Clear();
+                IServerPlayer isp = st.Player;
                 foreach (var c in st.Pending)
                 {
-                    int d = Math.Max(Math.Abs(c.X - pcx), Math.Abs(c.Z - pcz));
+                    int dx = c.X - pcx, dz = c.Z - pcz;
+                    if (IsInsidePlayerDisc(isp, dx, dz))
+                    {
+                        _staleInDisc.Add(c);
+                        continue;
+                    }
+                    int d = Math.Max(Math.Abs(dx), Math.Abs(dz));
                     _columnScratch.Add((c, d));
                 }
+                foreach (var c in _staleInDisc) st.Pending.Remove(c);
+                _staleInDisc.Clear();
                 _columnScratch.Sort((a, b) => a.Dist.CompareTo(b.Dist));
 
                 var batch = new LodColumnBatch();
@@ -734,9 +748,25 @@ namespace TopoHorizon
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
                 int cheb = Math.Max(Math.Abs(cx - pcx), Math.Abs(cz - pcz));
                 if (cheb > lodChunkRadius) continue;
+                if (IsInsidePlayerDisc(p as IServerPlayer, cx - pcx, cz - pcz)) continue;
                 if (playerColumnStates.TryGetValue(p.PlayerName, out var st))
                     st.Pending.Add((cx, cz));
             }
+        }
+
+        // True if chunk-offset (dx, dz) from a player sits inside their
+        // real-chunk disc (same boundary the rescan uses). Captures the case
+        // where a peek issued for an outer-ring chunk completes after the
+        // player has moved into range of it — without this, the chunk would
+        // be enqueued and stream into the player's loaded-chunk area.
+        private static bool IsInsidePlayerDisc(IServerPlayer p, int dx, int dz)
+        {
+            if (p == null) return false;
+            int sentRadius = p.CurrentChunkSentRadius;
+            if (sentRadius <= 0) return false;
+            int maxR = Math.Max(sentRadius - 1, 1);
+            long maxRSq = (long)maxR * maxR;
+            return (long)dx * dx + (long)dz * dz <= maxRSq;
         }
 
         /// <summary>
