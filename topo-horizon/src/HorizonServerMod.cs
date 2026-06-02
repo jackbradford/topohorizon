@@ -1254,12 +1254,23 @@ namespace TopoHorizon
                 }
             }
             int totalChunks = (2 * radius + 1) * (2 * radius + 1);
-            double etaHours = enqueued / (double)Math.Max(1, genBudgetPerTick) / 3600.0;
+            // Approximation: budget tick rate is ~10 ticks/sec, so
+            // genBudgetPerTick = ceil(chunksPerSec / 10). Recover the
+            // approximate chunks/sec by inverting that.
+            int chunksPerSec = Math.Max(1, genBudgetPerTick * 10);
+            double etaHours = enqueued / (double)chunksPerSec / 3600.0;
             string msg = string.Format(
                 "[topohorizon pregen] radius={0} ({1} chunks). enqueued={2}, already stored={3}, in flight={4}. " +
-                "Drain at LodGenChunksPerSec={5} => ETA ~{6:F1} hr (Vegetation pass is the actual bottleneck; see m2store).",
-                radius, totalChunks, enqueued, alreadyStored, inFlight, genBudgetPerTick, etaHours);
+                "Drain at {5} chunks/sec => ETA ~{6:F1} hr (Vegetation pass is the actual bottleneck; see m2store).",
+                radius, totalChunks, enqueued, alreadyStored, inFlight, chunksPerSec, etaHours);
             sapi.Logger.Notification(msg);
+            // Also push directly to the caller's chat as a regular message —
+            // the TextCommandResult.Success below should do this but in
+            // testing didn't appear for the player, so belt-and-braces.
+            if (args.Caller?.Player is IServerPlayer caller)
+            {
+                caller.SendMessage(0, msg, EnumChatType.CommandSuccess);
+            }
             return TextCommandResult.Success(msg);
         }
 
