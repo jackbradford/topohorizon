@@ -257,6 +257,12 @@ have to re-derive:
   survives what kind of restart, sizing knobs.
 - `doc/notes.client-cache-tradeoffs.md` — when (and whether) we'd move
   LOD persistence to the client, with bandwidth math and migration cost.
+- `doc/notes.inspect-vs-streamed.md` — what inspect mode proved (and
+  didn't) about post-pregen visual quality.
+- `doc/notes.vs-dh-pregen.md` — why our pregen is slower than DH's and
+  what we could do about it.
+- `doc/notes.depth-bias-vs-alpha.md` — why "draw real chunks on top of
+  LOD" doesn't fix the seam, and the alpha-blend approach that does.
 - `doc/pregen-throughput.md` — why pregen runs at ~3 c/s and the levers
   to push it higher.
 - `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;
