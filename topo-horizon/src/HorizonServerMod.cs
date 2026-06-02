@@ -223,7 +223,28 @@ namespace TopoHorizon
                 .WithDescription("M2.7 fast-path: for every chunk in <radius> that already has detail-0 in the column store but is missing coarse detail levels, downsample and persist. ~30 chunks/sec vs ~3 for a full re-peek. Use to populate the coarse pyramid for chunks that pre-date the M2.7 OnChunkPeeked changes.")
                 .WithArgs(api.ChatCommands.Parsers.Int("radius"))
                 .HandleWith(OnBuildCoarseCommand)
+                .EndSubCommand()
+                .BeginSubCommand("emitall")
+                .WithDescription("M2.8 experiment: emit LOD chunks for every chunk within <chunks> Chebyshev radius regardless of the real-chunk disc. 0 = restore normal disc-cull behavior. Use with `.topohorizon dbg realover on` on the client to make real chunks render over LOD.")
+                .WithArgs(api.ChatCommands.Parsers.Int("chunks"))
+                .HandleWith(OnEmitAllCommand)
                 .EndSubCommand();
+        }
+
+        private TextCommandResult OnEmitAllCommand(TextCommandCallingArgs args)
+        {
+            int n = Math.Max(0, (int)args[0]);
+            int prior = config.LodTestEmitAllRadius;
+            config.LodTestEmitAllRadius = n;
+            string msg = n == 0
+                ? $"[TopoHorizon] emitall disabled (was {prior}) -- normal disc-cull restored"
+                : $"[TopoHorizon] emitall = {n} chunks ({n * 32} blocks); LOD will stream for ALL chunks within that radius";
+            sapi.Logger.Notification(msg);
+            if (args.Caller?.Player is IServerPlayer caller)
+            {
+                caller.SendMessage(0, msg, EnumChatType.CommandSuccess);
+            }
+            return TextCommandResult.Success(msg);
         }
 
         private void OnSaveGameLoaded()
@@ -1016,6 +1037,16 @@ namespace TopoHorizon
         private bool IsInsideVoxelDisc(IServerPlayer p, int dx, int dz)
         {
             if (p == null) return true;
+            // M2.8 experiment: when LodTestEmitAllRadius > 0, override the disc
+            // cull for chunks within that Chebyshev distance. Emits LOD even
+            // inside the disc so we can see what the LOD-only horizon looks
+            // like under real chunks.
+            int emitAllR = config?.LodTestEmitAllRadius ?? 0;
+            if (emitAllR > 0)
+            {
+                int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
+                if (cheb <= emitAllR) return false;  // don't skip
+            }
             int sentRadius = p.CurrentChunkSentRadius;
             if (sentRadius <= 0) return true;
             // On the server side, LastApprovedViewDistance's getter returns

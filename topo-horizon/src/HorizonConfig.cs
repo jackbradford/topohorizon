@@ -94,6 +94,18 @@ namespace TopoHorizon
         /// </summary>
         public int LodFogOverlapBlocks { get; set; } = 128;
 
+        /// <summary>
+        /// M2.8 experiment: when &gt; 0, the server emits LOD chunks for
+        /// every chunk within this Chebyshev distance (in chunks) regardless
+        /// of the real-chunk disc — so LOD streams inside the disc too,
+        /// even where real chunks render the same XZ. Lets us see what the
+        /// LOD-only horizon looks like over the entire 2048-block (64-chunk)
+        /// neighborhood with real chunks rendered on top via positive bias.
+        /// 0 = disabled (normal disc-cull behavior).
+        /// Toggle live via `/topohorizon emitall N`.
+        /// </summary>
+        public int LodTestEmitAllRadius { get; set; } = 0;
+
         // --- M2.7 inspect mode (client-side, voxel data source only) ---------
 
         /// <summary>
@@ -149,5 +161,13 @@ namespace TopoHorizon
         /// underlying height-step geometry. Toggle via
         /// `.topohorizon dbg flat on/off`.</summary>
         public bool LodDbgFlatShade { get; set; } = false;
+
+        /// <summary>M2.8 experiment: force every LOD face to a fixed positive
+        /// depth bias so real chunks always win the depth test where they
+        /// exist. Pairs with server's LodTestEmitAllRadius — when LOD streams
+        /// inside the disc, this keeps the real chunks visible on top while
+        /// LOD only shows in gaps real chunks don't cover. Toggle via
+        /// `.topohorizon dbg realover on/off`.</summary>
+        public bool LodDbgRealOverLod { get; set; } = false;
     }
 }

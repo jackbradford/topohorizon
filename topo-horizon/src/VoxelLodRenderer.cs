@@ -126,11 +126,13 @@ namespace TopoHorizon
         public void SetDbgHideSides(bool on) => config.LodDbgHideSides = on;
         public void SetDbgOverdraw(bool on) => config.LodDbgOverdraw = on;
         public void SetDbgFlatShade(bool on) => config.LodDbgFlatShade = on;
+        public void SetDbgRealOverLod(bool on) => config.LodDbgRealOverLod = on;
 
         public string DbgStatus() =>
             $"dbg sides={(config.LodDbgHideSides ? "HIDDEN" : "shown")}  " +
             $"over={(config.LodDbgOverdraw ? "ON (LOD wins all)" : "off")}  " +
-            $"flat={(config.LodDbgFlatShade ? "ON (undark sides)" : "off")}";
+            $"flat={(config.LodDbgFlatShade ? "ON (undark sides)" : "off")}  " +
+            $"realover={(config.LodDbgRealOverLod ? "ON (real on top)" : "off")}";
 
         private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
@@ -331,6 +333,12 @@ namespace TopoHorizon
             shaderProg.Uniform("topOnlyBias", dbgOver ? 0.0f : 1.0f);
             shaderProg.Uniform("hideSides", config.LodDbgHideSides ? 1.0f : 0.0f);
             shaderProg.Uniform("flatShade", config.LodDbgFlatShade ? 1.0f : 0.0f);
+            // M2.8 experiment: realOverLod=1 forces positive bias on every
+            // LOD face, regardless of face type or distance. Real chunks
+            // naturally win wherever they render. Pairs with the server's
+            // /topohorizon emitall so LOD streams inside the disc for
+            // comparison.
+            shaderProg.Uniform("realOverLod", config.LodDbgRealOverLod ? 1.0f : 0.0f);
             int tileCulled = 0, frustumCulled = 0, drawn = 0;
             foreach (var kv in chunks)
             {
@@ -558,6 +566,7 @@ namespace TopoHorizon
             // honest LOD view; debug shading would confuse inspection).
             shaderProg.Uniform("hideSides", 0.0f);
             shaderProg.Uniform("flatShade", 0.0f);
+            shaderProg.Uniform("realOverLod", 0.0f);
 
             int drawn = 0, frustumCulled = 0;
             foreach (var kv in inspectChunks)
@@ -802,6 +811,7 @@ namespace TopoHorizon
                 viewDist, approvedVD, desiredViewDist, nearCutoff);
             sb.AppendFormat("[vstat] store: {0} chunks  meshed: {1}  dirty: {2}\n",
                 store.ColumnCount, chunks.Count, dirty.Count);
+            sb.AppendFormat("[vstat] cache: {0}\n", store.CacheStats());
             sb.AppendFormat("[vstat] last frame: drawn={0}  tileCulled={1}  frustumCulled={2}\n",
                 lastFrameDrawn, lastFrameTileCulled, lastFrameFrustumCulled);
 
@@ -940,6 +950,11 @@ uniform float biasFadeWidth;
 // below-ground portion. When 0 (inspect mode and dbg over), all faces
 // get the bias inversion so LOD wins unconditionally.
 uniform float topOnlyBias;
+// M2.8 experiment: when 1, every LOD face uses a fixed positive bias
+// so real chunks ALWAYS win the depth test where they exist. Pairs
+// with the server emitall override so LOD streams inside the disc
+// for visualization, and real chunks render on top.
+uniform float realOverLod;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
@@ -988,6 +1003,10 @@ void main() {
     float useTopForAll = 1.0 - topOnlyBias;
     float pickTop  = max(isTop, useTopForAll);
     float biasMul  = mix(sideBias, topBias, pickTop);
+    // realOverLod=1 forces ALL faces to positive bias (sideBias=+1.0),
+    // overriding whatever the top/side branches chose. LOD always loses
+    // to real chunks at the same depth wherever they exist.
+    biasMul = mix(biasMul, sideBias, realOverLod);
     clipPos.z += clipPos.w * biasMul * 0.0001;
     clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
     gl_Position = clipPos;

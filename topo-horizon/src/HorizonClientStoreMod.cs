@@ -44,6 +44,17 @@ namespace TopoHorizon
         private const int MaxColumns = 8192;
         private readonly List<(int X, int Z)> _evictScratch = new();
 
+        // M2.8 Option 3: client-side persistent LOD cache. Streamed chunks
+        // are written to per-region files on disk; on subsequent joins the
+        // cache pre-populates `columns` before the server starts streaming,
+        // so the LOD ring is visible immediately (instead of the server
+        // needing to re-push everything).
+        private ClientLodCache cache;
+        // Set to true the first time we've flushed at least once after a
+        // chunk receive — avoids redundant flushes when the dirty bucket
+        // is empty.
+        private bool hasDirty;
+
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
 
         public override void Start(ICoreAPI api)
@@ -59,7 +70,74 @@ namespace TopoHorizon
             var ch = api.Network.GetChannel(HorizonServerMod.ChannelName);
             ch.SetMessageHandler<LodSummaryBatch>(batch => OnSummaryBatch(api, batch));
             ch.SetMessageHandler<LodColumnBatch>(batch => OnColumnBatch(api, batch));
+
+            // M2.8 Option 3 wiring. Cache directory is global for now (not
+            // per-saveGUID) -- the dev box is single-world, and stale data
+            // from a different world gets overwritten on the first server
+            // push. See doc/notes.client-cache-tradeoffs.md for the
+            // per-world isolation discussion.
+            string cacheDir = api.GetOrCreateDataPath("topohorizon-cache");
+            cache = new ClientLodCache();
+            cache.Init(cacheDir);
+
+            // Load existing cache once the world has finalized -- at that
+            // point the player position is known so the renderer's
+            // nearest-first mesh budget can prioritize relevant chunks.
+            api.Event.LevelFinalize += () => LoadCacheIntoStore(api);
+
+            // Periodic flush: write buffered chunks every 30 seconds.
+            // Flush also runs on LeaveWorld for clean disconnect.
+            api.Event.RegisterGameTickListener(_ =>
+            {
+                if (hasDirty)
+                {
+                    int n = cache.Flush();
+                    if (n > 0) api.Logger.Notification(
+                        "[TopoHorizon] cache flushed {0} dirty regions", n);
+                    hasDirty = false;
+                }
+            }, 30000);
+
+            api.Event.LeaveWorld += () =>
+            {
+                int n = cache?.Flush() ?? 0;
+                if (n > 0) api.Logger.Notification(
+                    "[TopoHorizon] cache flushed {0} regions on LeaveWorld", n);
+            };
         }
+
+        private void LoadCacheIntoStore(ICoreClientAPI api)
+        {
+            if (cache == null) return;
+            var newKeys = new List<(int X, int Z)>();
+            int loaded = cache.LoadAll((cx, cz, grid) =>
+            {
+                // Server may have already pushed a fresher version during the
+                // join handshake -- if so, leave it alone. Otherwise install
+                // the cached grid.
+                if (!columns.ContainsKey((cx, cz)))
+                {
+                    columns[(cx, cz)] = grid;
+                    newKeys.Add((cx, cz));
+                }
+            });
+            if (newKeys.Count > 0)
+            {
+                api.Logger.Notification(
+                    "[TopoHorizon] loaded {0} LOD chunks from disk cache (store now {1})",
+                    newKeys.Count, columns.Count);
+                ColumnsUpdated?.Invoke(newKeys);
+                if (columns.Count > MaxColumns) EvictFurthest(api);
+            }
+            else if (loaded == 0)
+            {
+                api.Logger.Notification(
+                    "[TopoHorizon] disk cache empty -- first session in {0}",
+                    cache.BaseDir);
+            }
+        }
+
+        public string CacheStats() => cache?.Stats() ?? "cache not initialized";
 
         private void OnSummaryBatch(ICoreClientAPI api, LodSummaryBatch batch)
         {
@@ -90,7 +168,12 @@ namespace TopoHorizon
             {
                 columns[(msg.ChunkX, msg.ChunkZ)] = msg.ToGrid();
                 keys.Add((msg.ChunkX, msg.ChunkZ));
+                // M2.8 Option 3: persist to disk cache. EnqueueWrite buffers
+                // the raw wire-format msg; the periodic flush ticks merge
+                // buffered entries into per-region files.
+                cache?.EnqueueWrite(msg.ChunkX, msg.ChunkZ, msg);
             }
+            hasDirty = true;
             api.Logger.Notification(
                 "[TopoHorizon] Received {0} column grids (store now {1})",
                 batch.Grids.Count, columns.Count);

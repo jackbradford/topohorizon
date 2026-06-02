@@ -179,6 +179,22 @@ namespace TopoHorizon
                     })
                     .EndSubCommand()
                     .EndSubCommand()
+                    .BeginSubCommand("realover")
+                    .BeginSubCommand("on")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgRealOverLod(true);
+                        return TextCommandResult.Success("dbg realover ON — real chunks render over LOD — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgRealOverLod(false);
+                        return TextCommandResult.Success("dbg realover off — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .EndSubCommand()
                     .BeginSubCommand("status")
                     .HandleWith(_ => TextCommandResult.Success(voxelRenderer.DbgStatus()))
                     .EndSubCommand()
