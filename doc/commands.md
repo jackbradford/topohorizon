@@ -60,36 +60,94 @@ column-extractor produces sane data for actual world chunks.
 ### `/topohorizon m2store`
 
 M2.5a–b column-store + worker diagnostics, plus a serialize round-trip
-check on the caller's chunk. Reports four lines:
+check on the caller's chunk. Five lines (as of M2.7):
 
 ```
 [M2.5a] column store: N chunks total (R chunks / M regions resident).
-[M2.5b] coarse cache: C entries; pending extracts: E.
+[M2.7] coarse cache (disk): C entries on disk, K regions resident; pending extracts: E.
 [M2.5b] region worker: Q queued; loads Xl/Yl; puts Xp/Yp.
+[M2.6e] peek queue: P candidates pending; F chunks in flight.
 chunk (cx,cz) is stored. grid: detail 0, K cols, S segs. serialize round-trip OK.
 ```
 
 - **column store** — `N` is the in-memory presence index of every stored
-  chunk key (cheap, no disk). `R/M` is the currently-resident set, bounded
-  by `MaxResidentRegions = 256` (see `LodColumnStore.cs`).
-- **coarse cache** — `C` is the count of downsampled (detail-N) grids
-  cached for repeat sends. Bounded at 4096 entries; LRU evicts cold.
-  `E` is the number of off-thread extracts in flight (worker queue depth
-  on the extract path); should sit at 0-1 in steady state.
+  detail-0 chunk key (cheap, no disk). `R/M` is the currently-resident set,
+  bounded by `MaxResidentRegions = 256` (see `LodColumnStore.cs`).
+- **coarse cache (disk)** — `C` is the count of cached `(cx, cz, detail)`
+  triples on disk across detail levels 1..4. Disk-persistent as of M2.7
+  via `LodCoarseStore`. `K` is the currently-resident regions (cap 64).
+  `E` is the number of off-thread extracts in flight; should sit at 0-1
+  in steady state.
 - **region worker** — single thread that handles both region loads (from
   PushColumns misses) and region puts (from off-thread extract writebacks).
-  `Q` is the current work-queue depth (sum of pending loads + pending
-  puts). `Xl/Yl` = completed loads / total scheduled loads.
-  `Xp/Yp` = completed puts / total scheduled puts. Catching-up state
-  shows `Xl < Yl` or `Xp < Yp` briefly; healthy state shows them in
-  step (gap ≤ ~10).
-- **chunk** — whether the caller's chunk is in the resident store. If
-  not, it's extracted live for the round-trip check.
-- **serialize round-trip** — `OK` confirms the chunk's grid can be
+  `Q` is the current work-queue depth. `Xl/Yl` = completed loads /
+  total scheduled loads. `Xp/Yp` = completed puts / total scheduled puts.
+  Catching-up state shows `Xl < Yl` or `Xp < Yp` briefly; healthy state
+  shows them in step (gap ≤ ~10).
+- **peek queue** — `P` is the number of chunks queued for peek
+  (`lodCandidates.Count`); `F` is in flight (`lodInFlight.Count`).
+  Capped at `MaxInFlightPeeks=64` to avoid VS worldgen cascade contention
+  (see `doc/pregen-throughput.md`).
+- **chunk + serialize round-trip** — caller's chunk presence + a
+  `LodColumnGridMsg` round-trip check. `OK` confirms the grid can be
   serialized to wire/disk format and back without data loss.
 
-Used during M2.5a-i in-game validation; still the canonical "is the
-column store healthy?" smoke test.
+The canonical "is the column store healthy?" smoke test. Also the only
+way to watch `pregen` / `buildcoarse` progress: run it before, wait some
+minutes, run it again, compare the deltas.
+
+### `/topohorizon repeek <radius>`
+
+Invalidate every stored chunk within `<radius>` chunks (Chebyshev) of the
+caller. Removes the chunk from `columnStore` (presence index + region
+grids) and invalidates the coarse cache for that chunk. The rescan tick
+will then re-enqueue them for peek under the *current* `UntilPass`
+setting.
+
+Use when the peek policy has changed (e.g. switching from
+`Terrain` to `Vegetation`) and existing region files hold stale data
+that needs refreshing — without nuking the entire `columns/` directory.
+Reports the count of invalidated chunks. Bound by `radius ≤ lodChunkRadius`.
+
+### `/topohorizon pregen <radius>`
+
+M2.7. Walk a chunk-Chebyshev square around the caller and queue every
+chunk that isn't already in the column store for peek. The existing
+rescan/peek pipeline drains the queue at `LodGenChunksPerSec` (effective
+rate capped by VS Vegetation throughput — see `doc/pregen-throughput.md`).
+Each completed peek extracts detail-0, downsamples the full detail
+pyramid, and persists every level. Idempotent (chunks already on disk
+are skipped, counted as `already stored`).
+
+Reports `enqueued`, `already stored`, `in flight`, and an ETA based on
+budget vs. queue size. Use once per world; on subsequent joins the cached
+pyramid loads from disk with no recompute.
+
+`lodCandidates` is in-memory only — a server restart wipes the queue (but
+the chunks already peeked and stored on disk are preserved). To resume,
+re-run `pregen` with the same radius; already-stored chunks are skipped.
+
+### `/topohorizon buildcoarse <radius>`
+
+M2.7 fast-path. For every chunk in `<radius>` that has detail-0 in the
+column store but is missing one or more coarse detail levels in
+`coarseCache`, load detail-0, downsample to all missing levels, and
+`Put` each. Runs the actual work on a background `Task.Run` so the
+chat command returns immediately; progress logs every 5 s.
+
+~30-90 chunks/sec (just `TryGet(detail-0) + downsample + Put`), versus
+~3 chunks/sec for a full re-peek through the Vegetation pass.
+**Use to populate the coarse pyramid for chunks that pre-date the
+M2.7 OnChunkPeeked downsample-pyramid change** without paying the
+re-peek cost.
+
+Typical workflow on an existing world:
+
+1. `/topohorizon buildcoarse 256` — fast-path the chunks that have
+   detail-0 already (~10-25 min).
+2. `/topohorizon pregen 256` — fill in chunks that don't have detail-0
+   (the actually missing data; hours).
+3. Wait for `m2store`'s `peek queue: 0 candidates pending` then restart.
 
 ---
 
@@ -110,21 +168,55 @@ Reports:
 
 - Player chunk + camera world position.
 - `viewDist=N (approved=A desired=D)` — see "ViewDistance quirks" below.
-- `nearCutoff` in blocks (= `viewDist + 16`).
+- `nearCutoff` in blocks. After M2.6e+ this is `0` (no fragment-stage
+  disc cull); the distance-dependent depth bias does the work instead.
 - Client column store size, meshed count, dirty (received-but-not-meshed) count.
+- Per-frame counts: `drawn=N tileCulled=M frustumCulled=K`. The actual
+  render path's bookkeeping — `drawn` is what reaches the GPU each frame.
 - Distance-band histogram of stored chunks by chunk-Chebyshev distance:
   `0`, `1`, `2`, `3`, `4-7`, `8-15`, `16-31`, `32+`.
-- The 8 nearest stored chunks with their chunk coords, cheb distance, exact
-  nearest-face-from-camera block distance, mesh state (`meshed=Y/n` + detail
-  level), and would-be-culled flag (`cull=Y/n`).
+- `cheb 30-34 by quadrant` — count of boundary chunks in each cardinal
+  strip (N/S/E/W) and each diagonal quadrant (NE/SE/SW/NW). Detects
+  asymmetric population that would indicate a one-sided server emit
+  or LRU bias.
+- The 60 nearest stored chunks (was 8 pre-M2.6e), sorted by nearest-face
+  block-distance, with both `near` and `far` distances, `meshed=Y/n`,
+  detail level, and `tileCull=Y/n`.
 
-The `cull` column matches the renderer's runtime decision exactly (same
-`TileInsideNearDisc` logic, recomputed each call), so it's the authoritative
-answer to "is this chunk being drawn?".
+The histogram, quadrant counts, and nearest-list were the single most
+useful diagnostic during the M2.6e debug iteration — see
+`doc/lessons-m2.5a-ii.md` and the M2.6e commits for the bug-by-bug log.
 
-The distance-band histogram + nearest-chunks list was the single most useful
-diagnostic during the M2.5a-ii debug iteration — see
-`doc/lessons-m2.5a-ii.md` for the bug-by-bug log.
+### `.topohorizon inspect on`
+### `.topohorizon inspect off`
+### `.topohorizon inspect detail <0-4>`
+### `.topohorizon inspect radius <chunks>`
+### `.topohorizon inspect status`
+
+M2.7 near-field LOD inspection mode. Lets you stand anywhere and judge
+whether the LOD mesher / downsampler produce correct voxels at each
+detail level, by extracting your already-loaded real chunks on the
+client and rendering the resulting LOD voxels on top of real chunks
+with negative depth bias (LOD always wins). The streamed-LOD ring is
+suppressed while inspect is on.
+
+- **`on`** / **`off`** — toggle. Default off. While on, real chunks are
+  visually hidden by the LOD voxels covering them (depth bias inverted).
+- **`detail <0-4>`** — force every visible LOD chunk to render at this
+  quadtree detail level. 0 = per-block (32 cols/edge); 4 = 16-block
+  cuboids (2 cols/edge). Default 0.
+- **`radius <chunks>`** — Chebyshev radius around the player to extract
+  from. Default 16 chunks (~512 blocks). Larger = more client-side
+  extract cost per frame.
+- **`status`** — prints `inspect mode={ON,off} detail=N radius=N meshed=M
+  dirty=D grids cached=C`. The `grids cached` count grows as the client
+  extracts new chunks and shrinks as you walk away.
+
+Workflow: stand on flat plains → `.topohorizon inspect on` → toggle
+through `detail 0..4` → check shores, cliffs, overhangs at each level.
+What to flag: missing top faces, vertical walls at chunk boundaries,
+empty chunks, wrong colors. See the M2.7-inspect commit for the
+expected-vs-broken visual list.
 
 ### `/frustumtest` (legacy client command, top-level)
 
@@ -155,3 +247,17 @@ have to re-derive:
   `WorldData.DesiredViewDistance` is a separate auto-property that's only
   written on explicit mode-change packets and can sit at `0` indefinitely
   in normal join flows — **don't use it server-side**.
+
+---
+
+## See also
+
+- `doc/planning.full-lod-horizon.md` — full roadmap with M2.6/M2.7 status.
+- `doc/pregen-throughput.md` — why pregen runs at ~3 c/s and the levers
+  to push it higher.
+- `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;
+  pick up after pregen completes.
+- `doc/lessons-m2.5a-ii.md` — bug-by-bug log of the streaming debug
+  iteration that produced most of the current `vstat` design.
+- `doc/lessons-m2.5b.md` — debug iteration that produced the async
+  region worker.
