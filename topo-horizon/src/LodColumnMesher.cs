@@ -11,6 +11,22 @@ namespace TopoHorizon
     }
 
     /// <summary>
+    /// Per-direction override: when the corresponding neighbor in
+    /// <see cref="LodNeighbors"/> is null, the mesher defaults to emitting
+    /// the seam face (conservative — show the wall when we don't know what's
+    /// on the other side). Set the matching field here to true to override
+    /// that to "assume covered" instead (cull the wall). Used by the
+    /// renderer for chunks at the LOD ring inner edge whose missing
+    /// neighbors are inside the real-chunks disc, where real chunks render
+    /// the seam-facing geometry and the LOD wall would just z-fight or
+    /// poke through.
+    /// </summary>
+    public struct LodNeighborsAssumeCovered
+    {
+        public bool West, East, North, South;
+    }
+
+    /// <summary>
     /// M2.3: turns a <see cref="LodColumnGrid"/> into a cuboid mesh — the
     /// first DH-faithful (blocky, overhang-capable) geometry. Each segment is a
     /// box; hidden faces are culled:
@@ -38,9 +54,12 @@ namespace TopoHorizon
         private const float ShTop = 1.00f, ShBottom = 0.45f, ShNS = 0.80f, ShEW = 0.65f;
 
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf)
-            => BuildMesh(grid, originX, originZ, colorOf, default);
+            => BuildMesh(grid, originX, originZ, colorOf, default, default);
 
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors)
+            => BuildMesh(grid, originX, originZ, colorOf, neighbors, default);
+
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered)
         {
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
@@ -88,18 +107,23 @@ namespace TopoHorizon
 
                         // sides — in-grid for interior columns, the corresponding
                         // cardinal-neighbor grid for edge columns. SolidInRect
-                        // handles cross-detail lookups uniformly.
+                        // handles cross-detail lookups uniformly. When the
+                        // edge-column neighbor is null, default to "not
+                        // covered" (emit), unless assumeCovered overrides
+                        // (e.g., the missing neighbor is inside the real-
+                        // chunks disc where the renderer trusts real chunks
+                        // to render the seam-facing geometry).
                         var westG = cx > 0 ? grid : neighbors.West;
-                        if (!SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t))
+                        if (!(westG == null ? assumeCovered.West : SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t)))
                             AddQuad(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightPacked); // west
                         var eastG = cx < N - 1 ? grid : neighbors.East;
-                        if (!SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t))
+                        if (!(eastG == null ? assumeCovered.East : SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t)))
                             AddQuad(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightPacked); // east
                         var northG = cz > 0 ? grid : neighbors.North;
-                        if (!SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t))
+                        if (!(northG == null ? assumeCovered.North : SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t)))
                             AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightPacked); // north
                         var southG = cz < N - 1 ? grid : neighbors.South;
-                        if (!SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t))
+                        if (!(southG == null ? assumeCovered.South : SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t)))
                             AddQuad(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightPacked); // south
                     }
                 }

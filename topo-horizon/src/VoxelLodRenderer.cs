@@ -307,13 +307,24 @@ namespace TopoHorizon
             if (minY > maxY) { minY = 0; maxY = 0; }
 
             // M2.6a: provide the 4 cardinal-direction neighbors so the mesher
-            // can cull seam faces (cross-detail-aware). Missing neighbors are
-            // null → mesher conservatively emits the face.
+            // can cull seam faces (cross-detail-aware). When the cardinal
+            // neighbor is missing from the client store we now assume it's
+            // covered (cull the wall) rather than emitting conservatively.
+            // The mismatched-neighbor case is dominated by neighbors that
+            // are inside the real-chunks disc (the server skips those, so
+            // they never reach the client) — and there real chunks cover
+            // the seam-facing geometry; emitting the LOD wall would
+            // z-fight or visibly poke through. The minority case (chunks
+            // at the LRU outer edge whose far neighbors are evicted) loses
+            // its seam walls too, which makes distant LOD chunks read as
+            // flat tops instead of full boxes — acceptable trade because
+            // those chunks are far from the camera anyway.
             var neighbors = new LodNeighbors();
-            store.TryGetColumn(key.X - 1, key.Z, out neighbors.West);
-            store.TryGetColumn(key.X + 1, key.Z, out neighbors.East);
-            store.TryGetColumn(key.X, key.Z - 1, out neighbors.North);
-            store.TryGetColumn(key.X, key.Z + 1, out neighbors.South);
+            var assumeCovered = new LodNeighborsAssumeCovered();
+            assumeCovered.West = !store.TryGetColumn(key.X - 1, key.Z, out neighbors.West);
+            assumeCovered.East = !store.TryGetColumn(key.X + 1, key.Z, out neighbors.East);
+            assumeCovered.North = !store.TryGetColumn(key.X, key.Z - 1, out neighbors.North);
+            assumeCovered.South = !store.TryGetColumn(key.X, key.Z + 1, out neighbors.South);
 
             // M2.6d: per-chunk Block.GetColor cache. GetColor reads pixels from
             // the texture atlas + applies the chunk's climate/season colormap,
@@ -331,7 +342,7 @@ namespace TopoHorizon
                 return cached;
             }
 
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, neighbors);
+            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, neighbors, assumeCovered);
 
             if (chunks.TryGetValue(key, out var old) && old.Ref != null)
                 capi.Render.DeleteMesh(old.Ref);
