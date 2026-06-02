@@ -543,11 +543,47 @@ namespace TopoHorizon
                         }
                         else
                         {
-                            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                            coarse = LodColumnDownsampler.DownsampleTo(grid, detail);
-                            coarseCache.Put(key.X, key.Z, detail, coarse);
-                            pcTickDownsample += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
-                            pcDownsamples++;
+                            // M2.8: schedule downsample on a background worker
+                            // instead of running it inline. Sync downsample at
+                            // ~5 ms/chunk was producing 400-500 ms drain spikes
+                            // during walking (server-main.log: step:
+                            // downsample=475ms per 100-chunk batch). Dedup via
+                            // pushDownsampleInFlight so we don't queue the
+                            // same (cx, cz, detail) twice while waiting.
+                            int cxc = key.X, czc = key.Z, dc = detail;
+                            bool kick = false;
+                            lock (pushDownsampleLock)
+                            {
+                                if (pushDownsampleInFlight.Add((cxc, czc, dc))) kick = true;
+                            }
+                            if (kick)
+                            {
+                                Interlocked.Increment(ref pendingPushDownsamples);
+                                System.Threading.Tasks.Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        var ds = LodColumnDownsampler.DownsampleTo(grid, dc);
+                                        coarseCache.Put(cxc, czc, dc, ds);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        sapi.Logger.Error(
+                                            "[TopoHorizon] async downsample failed for ({0},{1},d{2}): {3}",
+                                            cxc, czc, dc, ex);
+                                    }
+                                    finally
+                                    {
+                                        lock (pushDownsampleLock)
+                                            pushDownsampleInFlight.Remove((cxc, czc, dc));
+                                        Interlocked.Decrement(ref pendingPushDownsamples);
+                                    }
+                                });
+                            }
+                            pcLoadScheduled++;
+                            // Leave key in Pending so it gets retried next tick
+                            // (by which time the coarse cache has the entry).
+                            continue;
                         }
                     }
                     else
@@ -1009,6 +1045,15 @@ namespace TopoHorizon
         }
         private int pendingExtracts;
         public int PendingExtractCount => pendingExtracts;
+
+        // M2.8 async coarse downsamples scheduled from PushColumns when the
+        // chunk has detail-0 in columnStore but the target detail isn't yet
+        // in coarseCache. Dedup on (cx, cz, detail) so a chunk waiting on a
+        // downsample doesn't get re-queued every tick.
+        private int pendingPushDownsamples;
+        public int PendingPushDownsampleCount => pendingPushDownsamples;
+        private readonly object pushDownsampleLock = new();
+        private readonly HashSet<(int CX, int CZ, int Detail)> pushDownsampleInFlight = new();
         // High-water alarm: warn once when pendingExtracts crosses the
         // threshold for the first time after a cooldown. Steady-state in
         // healthy operation is 0-1; ≥ 100 means the off-thread worker pool
@@ -1197,9 +1242,10 @@ namespace TopoHorizon
             var sb = new StringBuilder();
             sb.AppendFormat("[M2.5a] column store: {0} chunks total ({1} chunks / {2} regions resident).\n",
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
-            sb.AppendFormat("[M2.7] coarse cache (disk): {0} entries on disk, {1} regions resident; pending extracts: {2}; async loads: {3} pending / {4} completed.\n",
+            sb.AppendFormat("[M2.7] coarse cache (disk): {0} entries on disk, {1} regions resident; pending extracts: {2}; async loads: {3} pending / {4} completed; push downsamples in flight: {5}.\n",
                 coarseCache.Count, coarseCache.ResidentRegionCount, pendingExtracts,
-                coarseCache.PendingLoadCount, coarseCache.CompletedLoadCount);
+                coarseCache.PendingLoadCount, coarseCache.CompletedLoadCount,
+                pendingPushDownsamples);
             sb.AppendFormat("[M2.5b] region worker: {0} queued; loads {1}/{2}; puts {3}/{4}.\n",
                 columnStore.PendingWorkCount,
                 columnStore.LoadedCount, columnStore.ScheduledCount,
