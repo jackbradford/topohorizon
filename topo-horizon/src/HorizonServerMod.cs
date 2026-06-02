@@ -34,7 +34,20 @@ namespace TopoHorizon
         // lodInFlight forever — never stored, never re-queued — leaving
         // permanent voids (the NW/NE holes, 2026-05-28). Entries older than
         // this are swept so the next rescan re-queues and re-issues them.
-        private const long InFlightTimeoutMs = 60_000;
+        // Bumped 60s -> 300s (5 min). The Vegetation peek pass cascades
+        // neighbor-chunk generation up to the same pass, and at saturated
+        // load each chunk's effective completion time blows past a minute.
+        // The 60s value caused 60-70% of peeks to time out and get
+        // re-queued via rescan, doubling the work. 5 minutes lets the
+        // cascade complete naturally and the chunk lands on disk first try.
+        private const long InFlightTimeoutMs = 300_000;
+        // Cap simultaneous peeks so VS's worldgen isn't drowning in
+        // neighbor cascades. With the previous unbounded issue rate we hit
+        // ~520 in-flight, and each one took longer because of the
+        // contention. Capping near 64 keeps the queue depth manageable and
+        // lets individual chunks complete at the rate the actual
+        // worldgen can sustain.
+        private const int MaxInFlightPeeks = 64;
 
         private ICoreServerAPI sapi;
         private HorizonConfig config;
@@ -691,7 +704,7 @@ namespace TopoHorizon
             }
 
             int issued = 0;
-            while (issued < genBudgetPerTick && lodCandidates.Count > 0)
+            while (issued < genBudgetPerTick && lodCandidates.Count > 0 && lodInFlight.Count < MaxInFlightPeeks)
             {
                 if (!TryPopNearestCandidate(out var coord)) break;
                 IssuePeek(coord.X, coord.Z);
