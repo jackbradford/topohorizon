@@ -253,6 +253,8 @@ have to re-derive:
 ## See also
 
 - `doc/planning.full-lod-horizon.md` — full roadmap with M2.6/M2.7 status.
+- `doc/notes.lod-storage.md` — where every byte of LOD data lives, what
+  survives what kind of restart, sizing knobs.
 - `doc/pregen-throughput.md` — why pregen runs at ~3 c/s and the levers
   to push it higher.
 - `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;
