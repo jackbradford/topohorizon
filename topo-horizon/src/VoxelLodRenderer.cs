@@ -193,16 +193,19 @@ namespace TopoHorizon
             // real-chunk edge instead of leaving a viewDist+16 gap. A small
             // +1 margin avoids z-fight at the exact-edge fragment.
             int viewDist = ResolveViewDist();
-            // VS culls real chunks by chunk-CENTER vs viewDist² + 400, so
-            // the last rendered real chunk's FAR edge can extend up to a
-            // full chunk past viewDist (depending on the camera's
-            // intra-chunk position). Pull nearCutoff back by one chunk so
-            // the LOD always renders strictly before the last real chunk
-            // ends — the vertex-stage depth bias hides the inevitable
-            // 0-to-32-block overlap with real chunks. Without this, the
-            // cardinal direction has a ~16-block gap where real has
-            // already ended but LOD hasn't started yet.
-            float nearCutoff = Math.Max(viewDist - 32f, 64f);
+            // VS standard chunks alpha-fade their RGBA toward the disc edge
+            // (chunkopaque.vsh: rgba.a = clamp(17 - 20*XZ/viewDist + ...)),
+            // so the real-chunks layer is *translucent* in roughly the last
+            // 100 blocks before viewDist — sky shows through, and any LOD
+            // voxel discarded in that ring leaves a visible "gap" where the
+            // user expects to see distant terrain through the fading real
+            // chunks. Drop nearCutoff to 0 so LOD voxels render everywhere
+            // (the vertex-stage depth bias keeps them strictly behind real
+            // chunks where real is opaque, so they're hidden until the real
+            // chunks fade out). Cost is more LOD chunks rendered, but
+            // tile-cull keeps it bounded and the GPU mostly depth-rejects
+            // the inside-disc LOD fragments anyway.
+            float nearCutoff = 0f;
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -455,11 +458,10 @@ namespace TopoHorizon
             int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
             int viewDist = ResolveViewDist();
-            // Match the actual render-side cull: nearCutoff = viewDist - 32
-            // so the LOD covers real chunks' far edge (which can extend up
-            // to a chunk past viewDist due to chunk-center cull granularity).
-            // Overlap is hidden by the vertex-stage depth bias.
-            float nearCutoff = Math.Max(viewDist - 32f, 64f);
+            // Match the actual render-side cull: nearCutoff = 0 so LOD
+            // voxels fill the area where real chunks alpha-fade at the
+            // disc edge. Depth bias keeps LOD behind opaque real chunks.
+            float nearCutoff = 0f;
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);
