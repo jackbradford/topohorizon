@@ -51,7 +51,7 @@ namespace TopoHorizon
                         "Voxel LOD rendering disabled.");
                     return;
                 }
-                voxelRenderer = new VoxelLodRenderer(api, store, config.LodChunkRadius);
+                voxelRenderer = new VoxelLodRenderer(api, store, config, config.LodChunkRadius);
                 api.Event.RegisterRenderer(voxelRenderer, EnumRenderStage.Opaque);
                 api.Logger.Notification(
                     "[TopoHorizon] VoxelLodRenderer (M2.5a-ii streamed) registered for Opaque stage, radius {0} chunks",
@@ -89,6 +89,44 @@ namespace TopoHorizon
                         api.Logger.Notification("[TopoHorizon]\n{0}", s);
                         return TextCommandResult.Success($"vstat appended to {outPath}\n{s}");
                     })
+                    .EndSubCommand()
+                    .BeginSubCommand("inspect")
+                    .WithDescription("M2.7 near-field LOD inspection mode controls")
+                    .BeginSubCommand("on")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetInspectMode(true);
+                        return TextCommandResult.Success("inspect mode ON  — " + voxelRenderer.InspectStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetInspectMode(false);
+                        return TextCommandResult.Success("inspect mode OFF — streamed LOD ring restored");
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("detail")
+                    .WithArgs(api.ChatCommands.Parsers.Int("level"))
+                    .HandleWith(args =>
+                    {
+                        int level = (int)args[0];
+                        voxelRenderer.SetInspectDetail(level);
+                        return TextCommandResult.Success($"inspect detail = {level}  — " + voxelRenderer.InspectStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("radius")
+                    .WithArgs(api.ChatCommands.Parsers.Int("chunks"))
+                    .HandleWith(args =>
+                    {
+                        int r = (int)args[0];
+                        voxelRenderer.SetInspectRadius(r);
+                        return TextCommandResult.Success($"inspect radius = {r} chunks  — " + voxelRenderer.InspectStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("status")
+                    .HandleWith(_ => TextCommandResult.Success(voxelRenderer.InspectStatus()))
+                    .EndSubCommand()
                     .EndSubCommand();
                 return;
             }

@@ -80,5 +80,39 @@ namespace TopoHorizon
         /// 256 ≈ a 512-chunk-wide disc (~200k summaries for the full ring).
         /// </summary>
         public int LodChunkRadius { get; set; } = 256;
+
+        // --- M2.7 inspect mode (client-side, voxel data source only) ---------
+
+        /// <summary>
+        /// When true, the VoxelLodRenderer enters near-field inspect mode:
+        /// the client walks its own loaded chunks within
+        /// <see cref="LodInspectRadius"/>, extracts them on-device into
+        /// LodColumnGrid form at <see cref="LodInspectDetail"/> detail, and
+        /// renders them ON TOP of real chunks (LOD always wins the depth
+        /// test in this mode). Lets you stand anywhere and judge whether
+        /// the LOD mesher / downsampler produces correct-looking voxels at
+        /// each detail level without waiting on server peek + push. The
+        /// streamed LOD ring is suppressed while inspect mode is on.
+        /// Toggle via `.topohorizon inspect on|off`. Default false.
+        /// </summary>
+        public bool LodInspectMode { get; set; } = false;
+
+        /// <summary>
+        /// Inspect mode: chunk-Chebyshev radius around the player to
+        /// extract from. 16 chunks ≈ 512 blocks, comfortably under VS's
+        /// typical view distance so all the chunks in the radius are
+        /// already loaded as real chunks. Larger = more client-side
+        /// extract cost per frame.
+        /// </summary>
+        public int LodInspectRadius { get; set; } = 16;
+
+        /// <summary>
+        /// Inspect mode: force every visible LOD chunk to render at this
+        /// quadtree detail level. 0 = per-block (32x32 cols/edge); 1, 2,
+        /// 3, 4 = progressively coarser (16, 8, 4, 2 cols/edge). -1 uses
+        /// the distance-based selection from <see cref="LodDetailLevels"/>.
+        /// Change via `.topohorizon inspect detail N`. Default 0.
+        /// </summary>
+        public int LodInspectDetail { get; set; } = 0;
     }
 }

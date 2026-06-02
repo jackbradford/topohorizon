@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
@@ -31,10 +32,26 @@ namespace TopoHorizon
 
         private readonly ICoreClientAPI capi;
         private readonly HorizonClientStoreMod store;
+        private readonly HorizonConfig config;
         private readonly int radiusChunks;
 
         private double originX, originZ;
         private bool originSet;
+
+        // --- M2.7 inspect-mode state (only used when config.LodInspectMode=true) ---
+        // Per-chunk detail-0 cache. We extract from the client's loaded chunks once
+        // and downsample to the configured detail level on the way to meshing, so
+        // toggling detail doesn't re-touch the chunk column.
+        private readonly Dictionary<(int X, int Z), LodColumnGrid> inspectDetail0 = new();
+        // Per-chunk mesh for the currently-active inspect detail level.
+        private readonly Dictionary<(int X, int Z), ChunkMesh> inspectChunks = new();
+        private readonly HashSet<(int X, int Z)> inspectDirty = new();
+        private int inspectActiveDetail = int.MinValue;
+        private int inspectLastPcx = int.MinValue;
+        private int inspectLastPcz = int.MinValue;
+        private bool inspectWasOnLastFrame = false;
+        private const int MaxInspectExtractsPerFrame = 2;
+        private const int MaxInspectMeshesPerFrame = 4;
 
         private IShaderProgram shaderProg;
         private readonly Matrixf mvMat = new Matrixf();
@@ -68,16 +85,41 @@ namespace TopoHorizon
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
 
-        public VoxelLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store, int radiusChunks)
+        public VoxelLodRenderer(ICoreClientAPI capi, HorizonClientStoreMod store, HorizonConfig config, int radiusChunks)
         {
             this.capi = capi;
             this.store = store;
+            this.config = config;
             this.radiusChunks = Math.Max(1, radiusChunks);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
             store.ColumnsUpdated += OnColumnsUpdated;
             store.ColumnsEvicted += OnColumnsEvicted;
         }
+
+        /// <summary>
+        /// Inspect-mode toggle for chat commands. Sets the config flag; the
+        /// next render frame picks up the new state, extracting nearby chunks
+        /// when turning on or freeing inspect resources when turning off.
+        /// </summary>
+        public void SetInspectMode(bool on) => config.LodInspectMode = on;
+
+        /// <summary>
+        /// Force every visible LOD chunk to render at this quadtree detail
+        /// level. 0..MaxDetail; values outside that range are clamped. Called
+        /// from <c>.topohorizon inspect detail N</c>; takes effect next frame.
+        /// </summary>
+        public void SetInspectDetail(int detail) =>
+            config.LodInspectDetail = Math.Clamp(detail, 0, LodDetailLevels.MaxDetail);
+
+        /// <summary>Chunk-Chebyshev radius around the player to extract for inspect mode.</summary>
+        public void SetInspectRadius(int radius) =>
+            config.LodInspectRadius = Math.Clamp(radius, 1, 64);
+
+        public string InspectStatus() =>
+            $"inspect mode={(config.LodInspectMode ? "ON" : "off")} detail={config.LodInspectDetail} " +
+            $"radius={config.LodInspectRadius}  meshed={inspectChunks.Count} dirty={inspectDirty.Count} " +
+            $"grids cached={inspectDetail0.Count}";
 
         private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
@@ -144,6 +186,24 @@ namespace TopoHorizon
                 originX = pcx * CS;
                 originZ = pcz * CS;
                 originSet = true;
+            }
+
+            // M2.7 inspect mode: walk the client's loaded chunks within
+            // LodInspectRadius, extract them into LodColumnGrids on the
+            // device, downsample to LodInspectDetail, and render the
+            // resulting voxels on top of real chunks (LOD always wins the
+            // depth test). The streamed path is suppressed while inspect
+            // is on so the user sees a pure-LOD view of their surroundings.
+            if (config.LodInspectMode)
+            {
+                RenderInspectFrame(entity, pcx, pcz);
+                inspectWasOnLastFrame = true;
+                return;
+            }
+            if (inspectWasOnLastFrame)
+            {
+                CleanupInspect();
+                inspectWasOnLastFrame = false;
             }
 
             // Evict meshes outside the render radius (Chebyshev). The store may
@@ -350,6 +410,224 @@ namespace TopoHorizon
             var cm = new ChunkMesh { MinY = minY, MaxY = maxY, Detail = grid.DetailLevel };
             if (mesh != null) cm.Ref = capi.Render.UploadMesh(mesh);
             chunks[key] = cm;  // store even if empty so we don't retry every frame
+        }
+
+        // --- M2.7 inspect mode ------------------------------------------------
+
+        private void RenderInspectFrame(EntityPlayer entity, int pcx, int pcz)
+        {
+            int targetDetail = Math.Clamp(config.LodInspectDetail, 0, LodDetailLevels.MaxDetail);
+            int radius = Math.Clamp(config.LodInspectRadius, 1, 64);
+
+            // Detail level changed -> wipe meshes and re-mesh at new detail
+            // (keep extracted detail-0 grids in the cache for the rebuild).
+            if (targetDetail != inspectActiveDetail)
+            {
+                foreach (var cm in inspectChunks.Values)
+                    if (cm.Ref != null) capi.Render.DeleteMesh(cm.Ref);
+                inspectChunks.Clear();
+                inspectActiveDetail = targetDetail;
+                foreach (var k in inspectDetail0.Keys) inspectDirty.Add(k);
+            }
+
+            // Player crossed a chunk -> recompute which chunks should be in
+            // the inspect radius. New chunks go to dirty; out-of-range ones
+            // get evicted from both the mesh dict and the extract cache.
+            if (pcx != inspectLastPcx || pcz != inspectLastPcz)
+            {
+                inspectLastPcx = pcx;
+                inspectLastPcz = pcz;
+                var toKeep = new HashSet<(int, int)>();
+                for (int dz = -radius; dz <= radius; dz++)
+                    for (int dx = -radius; dx <= radius; dx++)
+                    {
+                        var k = (pcx + dx, pcz + dz);
+                        toKeep.Add(k);
+                        if (!inspectChunks.ContainsKey(k)) inspectDirty.Add(k);
+                    }
+                var toEvict = new List<(int, int)>();
+                foreach (var k in inspectChunks.Keys)
+                    if (!toKeep.Contains(k)) toEvict.Add(k);
+                foreach (var k in toEvict)
+                {
+                    if (inspectChunks[k].Ref != null) capi.Render.DeleteMesh(inspectChunks[k].Ref);
+                    inspectChunks.Remove(k);
+                    inspectDetail0.Remove(k);
+                }
+                foreach (var k in new List<(int, int)>(inspectDirty))
+                    if (!toKeep.Contains(k)) inspectDirty.Remove(k);
+            }
+
+            // Extract + mesh dirty chunks (nearest-first, budgeted).
+            int extracted = 0, meshed = 0;
+            var nearestDirty = inspectDirty
+                .OrderBy(k => Math.Max(Math.Abs(k.X - pcx), Math.Abs(k.Z - pcz)))
+                .ToList();
+            foreach (var key in nearestDirty)
+            {
+                if (extracted >= MaxInspectExtractsPerFrame && meshed >= MaxInspectMeshesPerFrame) break;
+
+                if (!inspectDetail0.TryGetValue(key, out var d0))
+                {
+                    if (extracted >= MaxInspectExtractsPerFrame) continue;
+                    d0 = ExtractClientChunk(key.X, key.Z);
+                    if (d0 == null) continue;  // chunk not yet loaded; retry next frame
+                    inspectDetail0[key] = d0;
+                    extracted++;
+                }
+
+                if (meshed >= MaxInspectMeshesPerFrame) continue;
+                var targetGrid = targetDetail > 0
+                    ? LodColumnDownsampler.DownsampleTo(d0, targetDetail)
+                    : d0;
+                BuildInspectChunkMesh(key, targetGrid);
+                inspectDirty.Remove(key);
+                meshed++;
+            }
+
+            // Render. Same shader as the streamed path; biasThreshold=-1
+            // forces the smoothstep in the vertex stage to always pick
+            // negative bias (LOD wins the depth test), so the LOD voxels
+            // are visible covering the real chunks underneath.
+            mvMat.Identity()
+                 .Set(capi.Render.CameraMatrixOrigin)
+                 .Translate(
+                     (float)(originX - entity.CameraPos.X),
+                     (float)(0      - entity.CameraPos.Y),
+                     (float)(originZ - entity.CameraPos.Z));
+
+            float[] proj = capi.Render.CurrentProjectionMatrix;
+            MultiplyMat4(clipMat, proj, mvMat.Values);
+            ExtractFrustumPlanes(clipMat);
+
+            float dayBrightness = Math.Max(
+                capi.World?.Calendar?.DayLightStrength ?? 1f,
+                (capi.World?.Calendar?.MoonLightStrength ?? 0f) * 0.3f);
+            var fogColor = capi.Render.FogColor;
+            float fogR = fogColor?.R ?? 0.7f;
+            float fogG = fogColor?.G ?? 0.7f;
+            float fogB = fogColor?.B ?? 0.8f;
+            float fogMin = capi.Render.FogMin;
+            float fogDensity = capi.Render.FogDensity;
+            float camOffX = (float)(originX - entity.CameraPos.X);
+            float camOffZ = (float)(originZ - entity.CameraPos.Z);
+
+            shaderProg.Use();
+            capi.Render.GLEnableDepthTest();
+            capi.Render.GLDepthMask(true);
+            capi.Render.GlToggleBlend(false);
+            shaderProg.UniformMatrix("projectionMatrix", proj);
+            shaderProg.UniformMatrix("modelViewMatrix", mvMat.Values);
+            shaderProg.Uniform("dayBrightness", dayBrightness);
+            shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
+            shaderProg.Uniform("fogMin", fogMin);
+            shaderProg.Uniform("fogDensity", fogDensity);
+            shaderProg.Uniform("nearCutoff", 0f);
+            shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
+            shaderProg.Uniform("biasThreshold", -1f);
+            shaderProg.Uniform("biasFadeWidth", 1f);
+
+            int drawn = 0, frustumCulled = 0;
+            foreach (var kv in inspectChunks)
+            {
+                var cm = kv.Value;
+                if (cm.Ref == null) continue;
+                float minx = (float)(kv.Key.X * CS - originX);
+                float maxx = minx + CS;
+                float minz = (float)(kv.Key.Z * CS - originZ);
+                float maxz = minz + CS;
+                if (!AabbInFrustum(minx, cm.MinY - 1f, minz, maxx, cm.MaxY + 1f, maxz)) { frustumCulled++; continue; }
+                capi.Render.RenderMesh(cm.Ref);
+                drawn++;
+            }
+            lastFrameDrawn = drawn;
+            lastFrameFrustumCulled = frustumCulled;
+            lastFrameTileCulled = 0;
+            shaderProg.Stop();
+        }
+
+        private void BuildInspectChunkMesh((int X, int Z) key, LodColumnGrid grid)
+        {
+            int minY = int.MaxValue, maxY = int.MinValue;
+            foreach (var s in grid.Segments)
+            {
+                if (s.BottomY < minY) minY = s.BottomY;
+                if (s.TopY > maxY) maxY = s.TopY;
+            }
+            if (minY > maxY) { minY = 0; maxY = 0; }
+
+            // Cross-chunk neighbors come from the inspect cache. Downsample
+            // each neighbor's detail-0 grid to match the meshed chunk's
+            // detail level so SolidInRect can do its cross-detail coverage
+            // check correctly.
+            int detail = grid.DetailLevel;
+            var neighbors = new LodNeighbors();
+            var assumeCovered = new LodNeighborsAssumeCovered();
+            assumeCovered.West = !TryGetInspectNeighborAtDetail(key.X - 1, key.Z, detail, out neighbors.West);
+            assumeCovered.East = !TryGetInspectNeighborAtDetail(key.X + 1, key.Z, detail, out neighbors.East);
+            assumeCovered.North = !TryGetInspectNeighborAtDetail(key.X, key.Z - 1, detail, out neighbors.North);
+            assumeCovered.South = !TryGetInspectNeighborAtDetail(key.X, key.Z + 1, detail, out neighbors.South);
+
+            var localColor = new Dictionary<int, int>(8);
+            int seaLevel = capi.World?.SeaLevel ?? 110;
+            var centerPos = new BlockPos(key.X * CS + CS / 2, seaLevel, key.Z * CS + CS / 2);
+            int ColorOfLocal(int blockId)
+            {
+                if (localColor.TryGetValue(blockId, out int cached)) return cached;
+                cached = ColorFor(blockId, centerPos);
+                localColor[blockId] = cached;
+                return cached;
+            }
+
+            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, neighbors, assumeCovered);
+
+            if (inspectChunks.TryGetValue(key, out var old) && old.Ref != null)
+                capi.Render.DeleteMesh(old.Ref);
+
+            var cm = new ChunkMesh { MinY = minY, MaxY = maxY, Detail = detail };
+            if (mesh != null) cm.Ref = capi.Render.UploadMesh(mesh);
+            inspectChunks[key] = cm;
+        }
+
+        private bool TryGetInspectNeighborAtDetail(int cx, int cz, int targetDetail, out LodColumnGrid grid)
+        {
+            if (!inspectDetail0.TryGetValue((cx, cz), out var d0))
+            {
+                grid = null;
+                return false;
+            }
+            grid = targetDetail > 0 ? LodColumnDownsampler.DownsampleTo(d0, targetDetail) : d0;
+            return true;
+        }
+
+        // Build a detail-0 grid from the client's already-loaded chunks at
+        // (cx, cz). Returns null if no sub-chunk of the column is loaded
+        // (the client hasn't streamed the chunk yet); the caller leaves the
+        // entry in the dirty set so we retry on the next frame.
+        private LodColumnGrid ExtractClientChunk(int cx, int cz)
+        {
+            int sizeY = capi.World.BlockAccessor.MapSizeY / CS;
+            var column = new IWorldChunk[sizeY];
+            bool anyLoaded = false;
+            for (int cy = 0; cy < sizeY; cy++)
+            {
+                column[cy] = capi.World.BlockAccessor.GetChunk(cx, cy, cz);
+                if (column[cy] != null) anyLoaded = true;
+            }
+            if (!anyLoaded) return null;
+            return LodColumnExtractor.Extract(column, cx, cz);
+        }
+
+        private void CleanupInspect()
+        {
+            foreach (var cm in inspectChunks.Values)
+                if (cm.Ref != null) capi.Render.DeleteMesh(cm.Ref);
+            inspectChunks.Clear();
+            inspectDetail0.Clear();
+            inspectDirty.Clear();
+            inspectActiveDetail = int.MinValue;
+            inspectLastPcx = int.MinValue;
+            inspectLastPcz = int.MinValue;
         }
 
         // M2.6d: blockId -> packed 0xRRGGBB using VS's own world-map color
@@ -589,6 +867,7 @@ namespace TopoHorizon
             foreach (var kv in chunks)
                 if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             chunks.Clear();
+            CleanupInspect();
             shaderProg?.Dispose();
             shaderProg = null;
         }
