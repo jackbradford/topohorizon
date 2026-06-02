@@ -47,7 +47,10 @@ namespace TopoHorizon
         // saturated during steady-state pushes. PushColumns now consults
         // this BEFORE columnStore.TryGet, so cache hits skip the disk-paging
         // path entirely.
-        private readonly ICoarseCache coarseCache = new MemoryCoarseCache(maxEntries: 4096);
+        // M2.7: disk-persistent coarse cache. Initialized in OnSaveGameLoaded
+        // with a per-world directory under columns/. Survives restart so the
+        // pregen output is reusable across sessions — no recompute on join.
+        private readonly LodCoarseStore coarseCache = new LodCoarseStore();
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         private IServerNetworkChannel channel;
@@ -197,6 +200,11 @@ namespace TopoHorizon
                 .WithDescription("Invalidate stored LOD chunks within <radius> chunks of caller so the rescan re-peeks them under the current UntilPass setting. Use when peek policy changed and existing chunks have stale data.")
                 .WithArgs(api.ChatCommands.Parsers.Int("radius"))
                 .HandleWith(OnRepeekCommand)
+                .EndSubCommand()
+                .BeginSubCommand("pregen")
+                .WithDescription("M2.7 pre-generate the LOD ring: enqueue every chunk within <radius> chunks of caller that isn't already in the column store. Run this once per world; on subsequent joins the cached detail pyramid loads from disk with no recompute.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .HandleWith(OnPregenCommand)
                 .EndSubCommand();
         }
 
@@ -206,6 +214,7 @@ namespace TopoHorizon
                 Path.Combine("topo-horizon", sapi.WorldManager.SaveGame.SavegameIdentifier));
             lodFilePath = Path.Combine(baseDir, "summary.lod");
             columnStore.Init(Path.Combine(baseDir, "columns"));  // M2.5a region files
+            coarseCache.Init(Path.Combine(baseDir, "coarse"));   // M2.7 disk-persistent coarse
 
             try
             {
@@ -230,6 +239,7 @@ namespace TopoHorizon
             {
                 store.Save(lodFilePath);
                 columnStore.SaveAll();  // M2.5a: flush dirty region files
+                coarseCache.SaveAll();  // M2.7: flush coarse cache region files
                 sapi.Logger.Notification(
                     "[TopoHorizon] Saved {0} chunk summaries to {1}; column store flushed ({2} chunks / {3} regions resident)",
                     store.Count, lodFilePath, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
@@ -905,7 +915,19 @@ namespace TopoHorizon
                     // SchedulePut — safe to invoke from this worker
                     // thread, and Has() reflects the put synchronously.
                     columnStore.SchedulePut(capturedCx, capturedCz, grid);
+                    // M2.7: drop any prior coarse-cache entries for this
+                    // chunk, then pre-compute the entire detail pyramid and
+                    // persist each level. After this writeback completes,
+                    // any future PushColumns hit for any detail level reads
+                    // straight from the cache — no on-demand downsample,
+                    // no detail-0 region paging. ~5-10 ms per peek, off the
+                    // main thread.
                     coarseCache.Invalidate(capturedCx, capturedCz);
+                    for (int d = 1; d <= LodDetailLevels.MaxDetail; d++)
+                    {
+                        var coarse = LodColumnDownsampler.DownsampleTo(grid, d);
+                        coarseCache.Put(capturedCx, capturedCz, d, coarse);
+                    }
                     // EnqueueColumnForAllInRangePlayers touches
                     // playerColumnStates + st.Pending which are owned by the
                     // main thread (read by PushColumns each tick), so it has
@@ -1096,8 +1118,8 @@ namespace TopoHorizon
             var sb = new StringBuilder();
             sb.AppendFormat("[M2.5a] column store: {0} chunks total ({1} chunks / {2} regions resident).\n",
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
-            sb.AppendFormat("[M2.5b] coarse cache: {0} entries; pending extracts: {1}.\n",
-                coarseCache.Count, pendingExtracts);
+            sb.AppendFormat("[M2.7] coarse cache (disk): {0} entries on disk, {1} regions resident; pending extracts: {2}.\n",
+                coarseCache.Count, coarseCache.ResidentRegionCount, pendingExtracts);
             sb.AppendFormat("[M2.5b] region worker: {0} queued; loads {1}/{2}; puts {3}/{4}.\n",
                 columnStore.PendingWorkCount,
                 columnStore.LoadedCount, columnStore.ScheduledCount,
@@ -1194,6 +1216,49 @@ namespace TopoHorizon
                 "[topohorizon repeek] invalidated {0} chunks within radius {1} of ({2},{3}). " +
                 "Next rescan tick will enqueue them for peek; expect drain at LodGenChunksPerSec={4}.",
                 removed, radius, pcx, pcz, genBudgetPerTick);
+            sapi.Logger.Notification(msg);
+            return TextCommandResult.Success(msg);
+        }
+
+        /// <summary>
+        /// M2.7 pre-generate: enqueue every chunk in a Chebyshev radius
+        /// around the caller that isn't already in the column store. The
+        /// existing rescan/peek pipeline drains the queue at
+        /// LodGenChunksPerSec (Vegetation pass, ~3-5 effective chunks/sec
+        /// per dev-box measurement). Each completed peek extracts detail-0,
+        /// downsamples to the full pyramid (M2.7 OnChunkPeeked change), and
+        /// persists everything via columnStore + coarseCache. Once the
+        /// queue drains, every subsequent join reads the cached pyramid
+        /// from disk with no recompute.
+        /// </summary>
+        private TextCommandResult OnPregenCommand(TextCommandCallingArgs args)
+        {
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int pcx = (int)Math.Floor(pos.X / 32.0);
+            int pcz = (int)Math.Floor(pos.Z / 32.0);
+            int radius = (int)args[0];
+            if (radius < 1 || radius > lodChunkRadius)
+                return TextCommandResult.Error($"radius must be in [1, {lodChunkRadius}]");
+
+            int alreadyStored = 0, inFlight = 0, enqueued = 0;
+            for (int dz = -radius; dz <= radius; dz++)
+            {
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int cx = pcx + dx, cz = pcz + dz;
+                    var key = (cx, cz);
+                    if (columnStore.Has(cx, cz)) { alreadyStored++; continue; }
+                    if (lodInFlight.ContainsKey(key)) { inFlight++; continue; }
+                    if (lodCandidates.Add(key)) enqueued++;
+                }
+            }
+            int totalChunks = (2 * radius + 1) * (2 * radius + 1);
+            double etaHours = enqueued / (double)Math.Max(1, genBudgetPerTick) / 3600.0;
+            string msg = string.Format(
+                "[topohorizon pregen] radius={0} ({1} chunks). enqueued={2}, already stored={3}, in flight={4}. " +
+                "Drain at LodGenChunksPerSec={5} => ETA ~{6:F1} hr (Vegetation pass is the actual bottleneck; see m2store).",
+                radius, totalChunks, enqueued, alreadyStored, inFlight, genBudgetPerTick, etaHours);
             sapi.Logger.Notification(msg);
             return TextCommandResult.Success(msg);
         }
