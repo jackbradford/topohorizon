@@ -109,31 +109,56 @@ namespace TopoHorizon
         private void LoadCacheIntoStore(ICoreClientAPI api)
         {
             if (cache == null) return;
-            var newKeys = new List<(int X, int Z)>();
-            int loaded = cache.LoadAll((cx, cz, grid) =>
+
+            // Player position drives "nearest first" sorting so we only load
+            // chunks that fit in the active working set. Loading everything
+            // (a fully-populated Portland cache can be 250k+ chunks) triggers
+            // an O(N*toDrop) eviction cascade that starves the mesh budget
+            // and somehow leaves the nearest chunks orphaned in the dirty
+            // queue. Cap the load to MaxColumns; the rest stays on disk for
+            // future sessions where the player has walked closer to them.
+            var pos = api.World?.Player?.Entity?.Pos;
+            int pcx = pos == null ? 0 : (int)Math.Floor(pos.X / 32.0);
+            int pcz = pos == null ? 0 : (int)Math.Floor(pos.Z / 32.0);
+
+            // Gather then sort. A 250k-entry list is ~5 MB transient; sort is
+            // O(N log N) = ~5M comparisons, well under a second.
+            var all = new List<(int X, int Z, LodColumnGrid Grid, int Cheb)>();
+            int totalOnDisk = cache.LoadAll((cx, cz, grid) =>
             {
-                // Server may have already pushed a fresher version during the
-                // join handshake -- if so, leave it alone. Otherwise install
-                // the cached grid.
-                if (!columns.ContainsKey((cx, cz)))
-                {
-                    columns[(cx, cz)] = grid;
-                    newKeys.Add((cx, cz));
-                }
+                int cheb = Math.Max(Math.Abs(cx - pcx), Math.Abs(cz - pcz));
+                all.Add((cx, cz, grid, cheb));
             });
-            if (newKeys.Count > 0)
-            {
-                api.Logger.Notification(
-                    "[TopoHorizon] loaded {0} LOD chunks from disk cache (store now {1})",
-                    newKeys.Count, columns.Count);
-                ColumnsUpdated?.Invoke(newKeys);
-                if (columns.Count > MaxColumns) EvictFurthest(api);
-            }
-            else if (loaded == 0)
+            if (totalOnDisk == 0)
             {
                 api.Logger.Notification(
                     "[TopoHorizon] disk cache empty -- first session in {0}",
                     cache.BaseDir);
+                return;
+            }
+            all.Sort((a, b) => a.Cheb.CompareTo(b.Cheb));
+
+            int limit = Math.Min(all.Count, MaxColumns);
+            var newKeys = new List<(int X, int Z)>(limit);
+            for (int i = 0; i < limit; i++)
+            {
+                var entry = all[i];
+                // Server may have already pushed a fresher version during
+                // the join handshake -- if so, leave it alone.
+                if (!columns.ContainsKey((entry.X, entry.Z)))
+                {
+                    columns[(entry.X, entry.Z)] = entry.Grid;
+                    newKeys.Add((entry.X, entry.Z));
+                }
+            }
+            if (newKeys.Count > 0)
+            {
+                int farthestKept = limit > 0 ? all[limit - 1].Cheb : 0;
+                api.Logger.Notification(
+                    "[TopoHorizon] loaded {0} nearest LOD chunks from disk cache (of {1} total on disk; farthest kept = cheb {2}; store now {3})",
+                    newKeys.Count, all.Count, farthestKept, columns.Count);
+                ColumnsUpdated?.Invoke(newKeys);
+                // No eviction needed -- we capped the load at MaxColumns.
             }
         }
 

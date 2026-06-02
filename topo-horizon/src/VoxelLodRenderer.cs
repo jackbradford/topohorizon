@@ -28,7 +28,11 @@ namespace TopoHorizon
     public class VoxelLodRenderer : IRenderer
     {
         private const int CS = LodColumnExtractor.CS;       // 32
-        private const int MaxChunkMeshesPerFrame = 2;
+        // M2.8: bumped 2 -> 16 to drain the dirty queue after a cache load
+        // (and after large detail-band transitions during walking) within
+        // a couple of seconds instead of ~1 minute. Each mesh upload is a
+        // tiny vertex buffer; cost per frame is negligible for the GPU.
+        private const int MaxChunkMeshesPerFrame = 16;
 
         private readonly ICoreClientAPI capi;
         private readonly HorizonClientStoreMod store;
@@ -95,6 +99,46 @@ namespace TopoHorizon
             LoadShader();
             store.ColumnsUpdated += OnColumnsUpdated;
             store.ColumnsEvicted += OnColumnsEvicted;
+            // M2.8: HorizonClientStoreMod persists across disconnect/reconnect
+            // but the renderer instance does NOT -- chunks dict and dirty set
+            // start empty in this fresh instance. Mark every column the store
+            // already has as dirty so the mesh pass picks them up. Also covers
+            // the case where the cache-load LevelFinalize ran before this
+            // constructor (if the renderer registration order ever flips).
+            if (store.ColumnCount > 0)
+            {
+                var existing = new List<(int X, int Z)>(store.ColumnCount);
+                foreach (var k in store.Columns.Keys) existing.Add(k);
+                OnColumnsUpdated(existing);
+                capi.Logger.Notification(
+                    "[TopoHorizon] renderer caught up to {0} pre-existing store entries", existing.Count);
+            }
+
+            // M2.8 reconciliation tick. Safety net: whatever timing or
+            // ordering issue ever causes a store entry to be missing from
+            // both `chunks` and `dirty`, this catches it. Runs every 10 s;
+            // negligible CPU cost (one HashSet contains-check per stored
+            // chunk). The cheb-8 chunks that previously never meshed under
+            // either the cache-load path or the constructor catch-up path
+            // will be picked up here within at most 10 s of joining.
+            capi.Event.RegisterGameTickListener(_ => ReconcileDirty(), 10000);
+        }
+
+        private void ReconcileDirty()
+        {
+            if (store == null) return;
+            int added = 0;
+            foreach (var k in store.Columns.Keys)
+            {
+                if (!chunks.ContainsKey(k) && dirty.Add(k)) added++;
+            }
+            if (added > 0)
+            {
+                capi.Logger.Notification(
+                    "[TopoHorizon] reconcile: re-queued {0} store chunks missing from dirty/chunks " +
+                    "(store={1} meshed={2} dirty-now={3})",
+                    added, store.ColumnCount, chunks.Count, dirty.Count);
+            }
         }
 
         /// <summary>

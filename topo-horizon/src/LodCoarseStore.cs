@@ -35,7 +35,16 @@ namespace TopoHorizon
     public sealed class LodCoarseStore : ICoarseCache
     {
         private const int RegionShift = 4;  // 16 chunks per region edge
-        private const int MaxResidentRegions = 64;
+        // M2.8: bumped 64 -> 256 to stop region-thrashing during initial sync.
+        // After a fresh client join the rescan adds every chunk in the LOD
+        // ring to Pending, and PushColumns iterates them in player-distance
+        // order, touching dozens of regions per tick. With only 64 resident,
+        // each tick spends 100-500 ms inside synchronous LoadRegion calls
+        // (~5 MB protobuf reads on the main thread per miss) -- visible in
+        // server-main.log as `step: lookup=300ms` per 100-chunk batch.
+        // 256 regions × ~5 MB = ~1.3 GB resident; the column-store cap was
+        // already 256 for the same reason.
+        private const int MaxResidentRegions = 256;
 
         private sealed class Region
         {
