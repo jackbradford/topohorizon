@@ -205,6 +205,11 @@ namespace TopoHorizon
                 .WithDescription("M2.7 pre-generate the LOD ring: enqueue every chunk within <radius> chunks of caller that isn't already in the column store. Run this once per world; on subsequent joins the cached detail pyramid loads from disk with no recompute.")
                 .WithArgs(api.ChatCommands.Parsers.Int("radius"))
                 .HandleWith(OnPregenCommand)
+                .EndSubCommand()
+                .BeginSubCommand("buildcoarse")
+                .WithDescription("M2.7 fast-path: for every chunk in <radius> that already has detail-0 in the column store but is missing coarse detail levels, downsample and persist. ~30 chunks/sec vs ~3 for a full re-peek. Use to populate the coarse pyramid for chunks that pre-date the M2.7 OnChunkPeeked changes.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .HandleWith(OnBuildCoarseCommand)
                 .EndSubCommand();
         }
 
@@ -1272,6 +1277,117 @@ namespace TopoHorizon
                 caller.SendMessage(0, msg, EnumChatType.CommandSuccess);
             }
             return TextCommandResult.Success(msg);
+        }
+
+        /// <summary>
+        /// M2.7 fast-path: walk a chunk-Cheb radius, and for every chunk that
+        /// already has detail-0 in the column store but is missing coarse
+        /// detail levels in the coarse cache, load detail-0, downsample to
+        /// every level 1..MaxDetail, and Put each. Used to retroactively
+        /// populate the coarse pyramid for chunks that were peeked before the
+        /// M2.7 OnChunkPeeked downsample-pyramid changes. ~30 chunks/sec
+        /// (detail-0 region load + ~5 ms of downsample) versus the ~3
+        /// chunks/sec of a full Vegetation-pass re-peek.
+        ///
+        /// Runs the actual work on a background Task so the chat command
+        /// returns immediately and the main thread isn't blocked for the
+        /// duration of the radius walk. Progress is reported every 5 s in
+        /// the server log; final summary lands in both log and caller chat.
+        /// </summary>
+        private TextCommandResult OnBuildCoarseCommand(TextCommandCallingArgs args)
+        {
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int pcx = (int)Math.Floor(pos.X / 32.0);
+            int pcz = (int)Math.Floor(pos.Z / 32.0);
+            int radius = (int)args[0];
+            if (radius < 1 || radius > lodChunkRadius)
+                return TextCommandResult.Error($"radius must be in [1, {lodChunkRadius}]");
+
+            // Phase 1 (sync): scan the radius. Cheap — only Has() calls, no
+            // disk paging — so safe to do on the main thread.
+            var toBuild = new List<(int, int)>();
+            int missingDetail0 = 0, alreadyCached = 0;
+            for (int dz = -radius; dz <= radius; dz++)
+            {
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int cx = pcx + dx, cz = pcz + dz;
+                    if (!columnStore.Has(cx, cz)) { missingDetail0++; continue; }
+                    bool allCached = true;
+                    for (int d = 1; d <= LodDetailLevels.MaxDetail; d++)
+                    {
+                        if (!coarseCache.Has(cx, cz, d)) { allCached = false; break; }
+                    }
+                    if (allCached) { alreadyCached++; continue; }
+                    toBuild.Add((cx, cz));
+                }
+            }
+
+            int total = toBuild.Count;
+            string startMsg = string.Format(
+                "[topohorizon buildcoarse] radius={0}: {1} chunks queued for coarse-pyramid rebuild. " +
+                "{2} chunks have full pyramid already, {3} chunks missing detail-0 (pregen them separately).",
+                radius, total, alreadyCached, missingDetail0);
+            sapi.Logger.Notification(startMsg);
+            if (args.Caller?.Player is IServerPlayer caller)
+            {
+                caller.SendMessage(0, startMsg, EnumChatType.CommandSuccess);
+            }
+
+            // Phase 2 (async): downsample + Put per chunk on a worker thread.
+            // LodColumnStore.TryGet and LodCoarseStore.Put are thread-safe
+            // (both take their own lock), so the call sequence below is safe
+            // off the main thread.
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    long lastReportMs = 0;
+                    int built = 0, miss = 0;
+                    foreach (var (cx, cz) in toBuild)
+                    {
+                        if (!columnStore.TryGet(cx, cz, out var d0))
+                        {
+                            miss++;
+                            continue;
+                        }
+                        for (int d = 1; d <= LodDetailLevels.MaxDetail; d++)
+                        {
+                            if (coarseCache.Has(cx, cz, d)) continue;
+                            var coarse = LodColumnDownsampler.DownsampleTo(d0, d);
+                            coarseCache.Put(cx, cz, d, coarse);
+                        }
+                        built++;
+                        long ms = sw.ElapsedMilliseconds;
+                        if (ms - lastReportMs > 5000)
+                        {
+                            lastReportMs = ms;
+                            sapi.Logger.Notification(
+                                "[topohorizon buildcoarse] progress: {0}/{1} chunks ({2:F1}%) — {3:F1} chunks/sec",
+                                built, total, 100.0 * built / total, built / (ms / 1000.0));
+                        }
+                    }
+                    string doneMsg = string.Format(
+                        "[topohorizon buildcoarse] done: {0}/{1} chunks rebuilt in {2:F1}s ({3:F1} chunks/sec). {4} chunks lost detail-0 mid-run (eviction).",
+                        built, total, sw.Elapsed.TotalSeconds, built / Math.Max(0.001, sw.Elapsed.TotalSeconds), miss);
+                    sapi.Logger.Notification(doneMsg);
+                    if (args.Caller?.Player is IServerPlayer doneCaller)
+                    {
+                        sapi.Event.EnqueueMainThreadTask(() =>
+                        {
+                            doneCaller.SendMessage(0, doneMsg, EnumChatType.CommandSuccess);
+                        }, "topohorizon-buildcoarse-done");
+                    }
+                }
+                catch (System.Exception ex)
+                {
+                    sapi.Logger.Error("[topohorizon buildcoarse] background task failed: {0}", ex);
+                }
+            });
+
+            return TextCommandResult.Success(startMsg);
         }
 
         private bool TryComputeSummaryFromChunks(int chunkX, int chunkZ, IServerChunk[] column, out LodSummary summary)
