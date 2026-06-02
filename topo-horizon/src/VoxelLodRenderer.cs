@@ -243,6 +243,12 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", fogDensity);
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
+            // M2.6e+: bias inversion threshold + smoothing band. At 0.85 *
+            // viewDist real chunks are still opaque-textured, so M2 should
+            // lose; past that they're mostly fog-colored, so M2 should win
+            // and supply the actual distant terrain colors.
+            shaderProg.Uniform("biasThreshold", viewDist * 0.85f);
+            shaderProg.Uniform("biasFadeWidth", viewDist * 0.04f);
             int tileCulled = 0, frustumCulled = 0, drawn = 0;
             foreach (var kv in chunks)
             {
@@ -600,6 +606,12 @@ uniform mat4 modelViewMatrix;
 // XZ world distance for the M2.6e seam-disc discard; rotation-invariant, so
 // pitch/yaw don't shift the cull boundary.
 uniform vec2 cameraOffsetXZ;
+// Distance-dependent depth-bias control. biasThreshold is roughly where
+// real chunks transition from opaque-and-textured to opaque-but-fog-colored
+// (~0.85 * viewDist); biasFadeWidth smooths the sign flip around that
+// distance so the seam doesn't z-fight at exactly the threshold.
+uniform float biasThreshold;
+uniform float biasFadeWidth;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
@@ -608,21 +620,30 @@ out float vXZDist;
 void main() {
     vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
     vec4 clipPos = projectionMatrix * viewPos;
-    // M2.6e depth bias: LOD always loses the depth test to a real chunk at
-    // the same world position. Real chunks at the disc edge can extend up
-    // to a chunk past the cull radius at chunk granularity, so the LOD
-    // and real geometry can coexist there, and the bias keeps real on top.
-    // Far-clamp prevents the bias from pushing LOD past the (degenerate
-    // infinite-far) clip plane.
-    clipPos.z += clipPos.w * 0.0001;
+    vec2 worldRelXZ = vertex.xz + cameraOffsetXZ;
+    float xzDist = length(worldRelXZ);
+    // Distance-dependent depth bias: LOD LOSES (positive bias, hidden behind
+    // real chunks) where real chunks render opaque-and-textured, but WINS
+    // (negative bias, drawn on top of real chunks) in the far ring where
+    // VS standard chunks render with heavy fog that looks like sky. Without
+    // the win, M2 voxels stay hidden behind real chunks' fog-colored
+    // rasterization right up to the disc edge, leaving a fog-colored 'gap'
+    // ring between real foreground and the visible LOD ring past viewDist.
+    // Threshold ~0.85*viewDist marks roughly where chunkopaque.vsh's alpha
+    // term starts dipping into the fog territory. Far-clamp prevents the
+    // bias from pushing LOD past the degenerate infinite-far clip plane.
+    float threshold = biasThreshold;
+    float fadeWidth = biasFadeWidth;
+    float t = smoothstep(threshold - fadeWidth, threshold + fadeWidth, xzDist);
+    float biasMul = mix(1.0, -1.0, t);
+    clipPos.z += clipPos.w * biasMul * 0.0001;
     clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
     gl_Position = clipPos;
     vColor  = color;
     vSky    = float(flags & 0x1Fu) / 31.0;
     vBlock  = float((flags >> 5) & 0x1Fu) / 31.0;
     vDepth  = length(viewPos.xyz);
-    vec2 worldRelXZ = vertex.xz + cameraOffsetXZ;
-    vXZDist = length(worldRelXZ);
+    vXZDist = xzDist;
 }
 ";
 
