@@ -506,13 +506,33 @@ namespace TopoHorizon
                     // never need to touch columnStore (which can page from
                     // disk under LRU). Major win during steady-state pushes
                     // when the same chunks recur across detail transitions.
+                    //
+                    // M2.8: coarseCache lookup is now non-blocking. If the
+                    // chunk's coarse region isn't resident but IS on disk
+                    // (Has() == true), schedule an async load and leave the
+                    // chunk in Pending for retry next tick. Mirrors the
+                    // columnStore.TryGetIfResident+ScheduleLoad path that
+                    // already worked. The previous synchronous TryGet was
+                    // the dominant cost of 100-300 ms drain spikes during
+                    // initial sync (server-main.log: step: lookup=N ms per
+                    // 100-chunk batch).
                     LodColumnGrid coarse = null;
                     long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    if (detail > 0 && coarseCache.TryGet(key.X, key.Z, detail, out var cached))
+                    if (detail > 0 && coarseCache.TryGetIfResident(key.X, key.Z, detail, out var cached))
                     {
                         coarse = cached;
                         pcCacheHits++;
                         pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                    }
+                    else if (detail > 0 && coarseCache.Has(key.X, key.Z, detail))
+                    {
+                        // Coarse cache HAS it on disk but the region isn't
+                        // resident. Schedule async load, leave in Pending,
+                        // retry on a future tick once the region is hot.
+                        coarseCache.ScheduleLoad(key.X, key.Z);
+                        pcLoadScheduled++;
+                        pcTickLookup += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                        continue;
                     }
                     else if (columnStore.TryGetIfResident(key.X, key.Z, out var grid))
                     {
@@ -1177,8 +1197,9 @@ namespace TopoHorizon
             var sb = new StringBuilder();
             sb.AppendFormat("[M2.5a] column store: {0} chunks total ({1} chunks / {2} regions resident).\n",
                 columnStore.PresentCount, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
-            sb.AppendFormat("[M2.7] coarse cache (disk): {0} entries on disk, {1} regions resident; pending extracts: {2}.\n",
-                coarseCache.Count, coarseCache.ResidentRegionCount, pendingExtracts);
+            sb.AppendFormat("[M2.7] coarse cache (disk): {0} entries on disk, {1} regions resident; pending extracts: {2}; async loads: {3} pending / {4} completed.\n",
+                coarseCache.Count, coarseCache.ResidentRegionCount, pendingExtracts,
+                coarseCache.PendingLoadCount, coarseCache.CompletedLoadCount);
             sb.AppendFormat("[M2.5b] region worker: {0} queued; loads {1}/{2}; puts {3}/{4}.\n",
                 columnStore.PendingWorkCount,
                 columnStore.LoadedCount, columnStore.ScheduledCount,

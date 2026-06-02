@@ -1,5 +1,8 @@
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using ProtoBuf;
 
 namespace TopoHorizon
@@ -28,22 +31,25 @@ namespace TopoHorizon
     /// **Thread-safety.** All public methods take an internal lock so the
     /// off-thread extract worker (which downsamples + Puts after each
     /// peek) and the main-thread PushColumns reader can share the cache.
-    /// Region I/O happens inside the lock; for now the assumption is that
-    /// regions are small enough that the blocking cost is acceptable
-    /// (coarse files are ~5 MB worst case vs detail-0's ~22 MB).
+    ///
+    /// **Async load (M2.8).** PushColumns hot-paths through
+    /// <see cref="TryGetIfResident"/> + <see cref="ScheduleLoad"/>: never
+    /// blocks on disk. A background worker drains the load queue, runs
+    /// the protobuf deserialize off-thread, then installs the resulting
+    /// region under the lock. Replaces the synchronous TryGet path that
+    /// was producing 100-300 ms drain spikes during initial sync (visible
+    /// in server-main.log as `step: lookup=N ms` per 100-chunk batch).
+    /// Blocking <see cref="TryGet"/> kept for one-shot callers like
+    /// /topohorizon buildcoarse.
     /// </summary>
     public sealed class LodCoarseStore : ICoarseCache
     {
         private const int RegionShift = 4;  // 16 chunks per region edge
-        // M2.8: bumped 64 -> 256 to stop region-thrashing during initial sync.
-        // After a fresh client join the rescan adds every chunk in the LOD
-        // ring to Pending, and PushColumns iterates them in player-distance
-        // order, touching dozens of regions per tick. With only 64 resident,
-        // each tick spends 100-500 ms inside synchronous LoadRegion calls
-        // (~5 MB protobuf reads on the main thread per miss) -- visible in
-        // server-main.log as `step: lookup=300ms` per 100-chunk batch.
-        // 256 regions × ~5 MB = ~1.3 GB resident; the column-store cap was
-        // already 256 for the same reason.
+        // M2.8: bumped 64 -> 256 to give the now-async loader more room to
+        // keep regions resident across player movement. With async loads,
+        // resident misses no longer block the main thread; the cap still
+        // matters for working-set retention (so we don't reload the same
+        // region 3 ticks in a row).
         private const int MaxResidentRegions = 256;
 
         private sealed class Region
@@ -60,6 +66,17 @@ namespace TopoHorizon
         private string baseDir;
         private bool initialized;
 
+        // --- M2.8 async load worker ---
+        private readonly ConcurrentQueue<(int RX, int RZ)> loadQueue = new();
+        // Must be touched under lockObj: avoids races where two threads queue
+        // the same region back-to-back (first sees not resident, queues;
+        // second also sees not resident before worker installs, queues again).
+        private readonly HashSet<(int RX, int RZ)> loadingOrPending = new();
+        private Thread workerThread;
+        private volatile bool workerStop;
+        private readonly ManualResetEventSlim workerSignal = new(false);
+        private long pendingLoads, completedLoads;
+
         public void Init(string dir)
         {
             lock (lockObj)
@@ -68,6 +85,60 @@ namespace TopoHorizon
                 Directory.CreateDirectory(baseDir);
                 LoadPresence();
                 initialized = true;
+            }
+            StartLoader();
+        }
+
+        public void Shutdown()
+        {
+            workerStop = true;
+            workerSignal.Set();
+            try { workerThread?.Join(2000); } catch { }
+        }
+
+        private void StartLoader()
+        {
+            workerStop = false;
+            workerThread = new Thread(WorkerLoop)
+            {
+                IsBackground = true,
+                Name = "TopoHorizon-CoarseLoader"
+            };
+            workerThread.Start();
+        }
+
+        private void WorkerLoop()
+        {
+            while (!workerStop)
+            {
+                workerSignal.Wait();
+                if (workerStop) return;
+                workerSignal.Reset();
+
+                while (loadQueue.TryDequeue(out var rk))
+                {
+                    if (workerStop) return;
+                    Region loaded = null;
+                    try { loaded = LoadRegion(rk); }
+                    catch { /* swallow; install empty region below */ }
+                    lock (lockObj)
+                    {
+                        loadingOrPending.Remove(rk);
+                        // Someone else may have created/loaded the region under
+                        // the lock while we were reading from disk. Prefer the
+                        // existing resident copy (their LRU position is right).
+                        if (resident.ContainsKey(rk))
+                        {
+                            Interlocked.Increment(ref completedLoads);
+                            continue;
+                        }
+                        loaded ??= new Region();
+                        resident[rk] = loaded;
+                        loaded.LruNode = lru.AddFirst(rk);
+                        EvictIfNeeded();
+                    }
+                    Interlocked.Increment(ref completedLoads);
+                }
             }
         }
 
@@ -81,11 +152,76 @@ namespace TopoHorizon
             get { lock (lockObj) return resident.Count; }
         }
 
+        public int PendingLoadCount
+        {
+            get { lock (lockObj) return loadingOrPending.Count; }
+        }
+
+        public long CompletedLoadCount => Interlocked.Read(ref completedLoads);
+        public long PendingScheduledCount => Interlocked.Read(ref pendingLoads);
+
         public bool Has(int chunkX, int chunkZ, int detail)
         {
             lock (lockObj) return present.Contains((chunkX, chunkZ, detail));
         }
 
+        /// <summary>
+        /// M2.8 non-blocking lookup: returns true only if the chunk's region
+        /// is already resident in memory. Never touches disk. PushColumns
+        /// uses this on the hot path; on a miss it pairs with
+        /// <see cref="ScheduleLoad"/> to queue an async load and retries
+        /// the chunk on a future tick.
+        /// </summary>
+        public bool TryGetIfResident(int chunkX, int chunkZ, int detail, out LodColumnGrid grid)
+        {
+            lock (lockObj)
+            {
+                if (!initialized || !present.Contains((chunkX, chunkZ, detail)))
+                {
+                    grid = null;
+                    return false;
+                }
+                var rk = RegionOf(chunkX, chunkZ);
+                if (!resident.TryGetValue(rk, out var region))
+                {
+                    grid = null;
+                    return false;
+                }
+                // Touch LRU so steady-state hits stay resident.
+                lru.Remove(region.LruNode);
+                region.LruNode = lru.AddFirst(rk);
+                return region.Grids.TryGetValue((chunkX, chunkZ, detail), out grid);
+            }
+        }
+
+        /// <summary>
+        /// M2.8: queue a background load for the region containing the
+        /// given chunk. No-op if already resident or already queued. The
+        /// worker thread runs disk I/O off the main thread; once the
+        /// region is installed, subsequent <see cref="TryGetIfResident"/>
+        /// calls succeed.
+        /// </summary>
+        public void ScheduleLoad(int chunkX, int chunkZ)
+        {
+            var rk = RegionOf(chunkX, chunkZ);
+            bool kick = false;
+            lock (lockObj)
+            {
+                if (resident.ContainsKey(rk)) return;
+                if (!loadingOrPending.Add(rk)) return;
+                loadQueue.Enqueue(rk);
+                Interlocked.Increment(ref pendingLoads);
+                kick = true;
+            }
+            if (kick) workerSignal.Set();
+        }
+
+        /// <summary>
+        /// Blocking lookup: if the chunk's region is not resident, loads it
+        /// from disk synchronously. Use from one-shot callers like
+        /// /topohorizon buildcoarse; for the per-tick PushColumns hot path
+        /// prefer <see cref="TryGetIfResident"/> + <see cref="ScheduleLoad"/>.
+        /// </summary>
         public bool TryGet(int chunkX, int chunkZ, int detail, out LodColumnGrid grid)
         {
             lock (lockObj)
