@@ -168,6 +168,8 @@ decreasing order) are: reduce `LodChunkRadius`, delete the legacy
   does.
 - `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;
   doesn't change storage, just streaming policy.
+- `doc/notes.client-cache-tradeoffs.md` — companion: when, if ever, the
+  client should hold its own LOD cache instead of pure RAM streaming.
 - `topo-horizon/src/LodColumnStore.cs` — detail-0 region store.
 - `topo-horizon/src/LodCoarseStore.cs` — coarse pyramid store.
 - `topo-horizon/src/HorizonClientStoreMod.cs` — client-side
