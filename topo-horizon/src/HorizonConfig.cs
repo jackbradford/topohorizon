@@ -81,6 +81,19 @@ namespace TopoHorizon
         /// </summary>
         public int LodChunkRadius { get; set; } = 256;
 
+        /// <summary>
+        /// M2.8: how many blocks INSIDE the real-chunk disc the server emits
+        /// LOD into. The default disc emit cutoff is `viewBlocks`; with this
+        /// set to e.g. 128, the cutoff shrinks to `viewBlocks - 128`, so the
+        /// server emits ~4 extra chunk-rings of LOD that overlap with VS's
+        /// fog-fade band. The renderer's depth-bias-inversion threshold lives
+        /// at ~0.85*viewBlocks, so without this overlap there's no LOD
+        /// geometry to draw in the band where bias-inverted overdraw could
+        /// replace the fog-colored real chunks. See doc/lod-overlap-plan.md
+        /// for the full analysis. 0 = disabled (original M2.6e behavior).
+        /// </summary>
+        public int LodFogOverlapBlocks { get; set; } = 128;
+
         // --- M2.7 inspect mode (client-side, voxel data source only) ---------
 
         /// <summary>
@@ -114,5 +127,27 @@ namespace TopoHorizon
         /// Change via `.topohorizon inspect detail N`. Default 0.
         /// </summary>
         public int LodInspectDetail { get; set; } = 0;
+
+        // --- M2.8 debug visualization toggles (client-side, voxel only) ----
+
+        /// <summary>Hide side/bottom faces of LOD columns. Tests whether a
+        /// visual artifact is caused by side geometry. Toggle via
+        /// `.topohorizon dbg sides off/on`.</summary>
+        public bool LodDbgHideSides { get; set; } = false;
+
+        /// <summary>Force LOD to always win the depth test (like inspect mode,
+        /// but for the streamed ring). Distance-bias smoothstep is pinned
+        /// negative and side bias is disabled, so LOD covers real chunks
+        /// wherever it exists. Toggle via `.topohorizon dbg over on/off`.
+        /// </summary>
+        public bool LodDbgOverdraw { get; set; } = false;
+
+        /// <summary>Un-darken side/bottom faces in the fragment shader so all
+        /// face types render at top-face brightness. Tests whether a
+        /// "webby" pattern in the LOD is caused by the mesher's directional
+        /// shading (top=1.0, NS=0.80, EW=0.65, bottom=0.45) rather than the
+        /// underlying height-step geometry. Toggle via
+        /// `.topohorizon dbg flat on/off`.</summary>
+        public bool LodDbgFlatShade { get; set; } = false;
     }
 }

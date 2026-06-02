@@ -127,6 +127,61 @@ namespace TopoHorizon
                     .BeginSubCommand("status")
                     .HandleWith(_ => TextCommandResult.Success(voxelRenderer.InspectStatus()))
                     .EndSubCommand()
+                    .EndSubCommand()
+                    // M2.8 debug visualization toggles.
+                    .BeginSubCommand("dbg")
+                    .WithDescription("M2.8 debug visualization toggles (sides/over/flat/status)")
+                    .BeginSubCommand("sides")
+                    .BeginSubCommand("on")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgHideSides(true);
+                        return TextCommandResult.Success("dbg sides HIDDEN  — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgHideSides(false);
+                        return TextCommandResult.Success("dbg sides shown  — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .EndSubCommand()
+                    .BeginSubCommand("over")
+                    .BeginSubCommand("on")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgOverdraw(true);
+                        return TextCommandResult.Success("dbg over ON — LOD wins everywhere — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgOverdraw(false);
+                        return TextCommandResult.Success("dbg over off — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .EndSubCommand()
+                    .BeginSubCommand("flat")
+                    .BeginSubCommand("on")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgFlatShade(true);
+                        return TextCommandResult.Success("dbg flat ON — sides un-darkened — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ =>
+                    {
+                        voxelRenderer.SetDbgFlatShade(false);
+                        return TextCommandResult.Success("dbg flat off — " + voxelRenderer.DbgStatus());
+                    })
+                    .EndSubCommand()
+                    .EndSubCommand()
+                    .BeginSubCommand("status")
+                    .HandleWith(_ => TextCommandResult.Success(voxelRenderer.DbgStatus()))
+                    .EndSubCommand()
                     .EndSubCommand();
                 return;
             }

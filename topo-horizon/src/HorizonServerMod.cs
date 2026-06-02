@@ -1013,7 +1013,7 @@ namespace TopoHorizon
         // The M1 peek disc-skip (the rescan's outer continue) stays wider
         // — sentRadius-1 with overlap — because M1's fade band needs LOD
         // summaries inside the seam to interpolate.
-        private static bool IsInsideVoxelDisc(IServerPlayer p, int dx, int dz)
+        private bool IsInsideVoxelDisc(IServerPlayer p, int dx, int dz)
         {
             if (p == null) return true;
             int sentRadius = p.CurrentChunkSentRadius;
@@ -1042,21 +1042,31 @@ namespace TopoHorizon
             // when viewBlocks is still 0/tiny.
             int effectiveBlocks = viewBlocks >= 128 ? viewBlocks : sentRadius * 32;
             if (effectiveBlocks < 128) return true;
+            // M2.8 fog overlap: shrink the emit-cutoff by LodFogOverlapBlocks
+            // so the server emits LOD into the disc's outer fade band. The
+            // renderer's depth-bias-inversion (at ~0.85*viewBlocks) needs LOD
+            // geometry to draw in that band; without overlap, no LOD chunks
+            // exist there and the band shows fog-colored real chunks only.
+            // Clamp to a min of 128 blocks so a misconfigured huge overlap
+            // can't collapse the cutoff and emit LOD inside the actively-rendered
+            // detailed-real-chunk zone.
+            int overlapBlocks = Math.Max(0, config?.LodFogOverlapBlocks ?? 0);
+            int innerEdge = Math.Max(128, effectiveBlocks - overlapBlocks);
             // M2.6e (server side): skip iff every BLOCK of the chunk is
-            // inside the real-chunk disc, in block coordinates. The old
-            // chunk-Chebyshev test (dx²+dz² <= R_chunks²) left a 1-chunk
-            // gap in cardinal directions — e.g. with viewBlocks=1024 a
-            // chunk at chunk offset (32,0) has chunk-Chebyshev² = 1024 =
-            // 32² so it skipped, but its block range is [1024, 1056) so
-            // its first block is exactly at the real-chunk edge. The
-            // farthest block of chunk (dx, dz) is conservatively at
-            // ((|dx|+1)*32, (|dz|+1)*32) blocks from the camera (assumes
-            // worst-case intra-chunk camera position), so skipping iff
-            // that point is inside guarantees the LOD has data right at
-            // the real-chunk edge.
+            // inside the (overlap-adjusted) real-chunk disc, in block
+            // coordinates. The old chunk-Chebyshev test (dx²+dz² <=
+            // R_chunks²) left a 1-chunk gap in cardinal directions — e.g.
+            // with viewBlocks=1024 a chunk at chunk offset (32,0) has
+            // chunk-Chebyshev² = 1024 = 32² so it skipped, but its block
+            // range is [1024, 1056) so its first block is exactly at the
+            // real-chunk edge. The farthest block of chunk (dx, dz) is
+            // conservatively at ((|dx|+1)*32, (|dz|+1)*32) blocks from
+            // the camera (assumes worst-case intra-chunk camera position),
+            // so skipping iff that point is inside guarantees the LOD has
+            // data right at the (shrunken-by-overlap) real-chunk edge.
             long farXBlocks = (Math.Abs((long)dx) + 1L) * 32L;
             long farZBlocks = (Math.Abs((long)dz) + 1L) * 32L;
-            long discBlocksSq = (long)effectiveBlocks * effectiveBlocks;
+            long discBlocksSq = (long)innerEdge * innerEdge;
             return farXBlocks * farXBlocks + farZBlocks * farZBlocks <= discBlocksSq;
         }
 

@@ -1,5 +1,12 @@
 # Why "draw real chunks on top of LOD" doesn't fix the seam — and what does
 
+**Status**: dead end. Implemented 2026-06-02 (commit before revert),
+deployed, looked terrible. Reverted same session. The actual fix —
+detail-0 at the seam + server emit into the fog band — landed
+immediately after. See the postscript at the bottom of this file for
+why alpha-blend was structurally wrong, and `doc/notes.seam-fix.md`
+for what actually worked.
+
 **Status**: written 2026-06-02, in answer to a CSS-z-index analogy:
 
 > In css, one uses z-index to make one element appear above or below
@@ -121,18 +128,85 @@ probably the right move.
 
 It's also what Distant Horizons does at its seam.
 
+## Postscript: why this approach was wrong (2026-06-02 revert)
+
+We implemented this, deployed, and the visual got dramatically worse.
+Two structural problems made it inherently the wrong fix:
+
+### 1. The blend band contained no LOD geometry
+
+`IsInsideVoxelDisc` emits LOD only past `viewDist` (~1024 blocks). But
+the blend ramp was at `[0.85*vd, 1.0*vd]` = `[870, 1024]`. So:
+
+- Every LOD voxel had `vXZDist >= 1024` ≥ `blendEnd`.
+- `smoothstep(870, 1024, vXZDist)` was always 1.0.
+- **Alpha was always 1.0.** The ramp never engaged.
+
+This is why sweeping `start` and `end` did almost nothing — the knobs
+were operating on a distance band where no LOD geometry existed. We
+could have fixed this by also pulling the server emit-cutoff inward
+(the `lod-overlap-plan.md` change), but the deeper problem below
+would still apply.
+
+### 2. Even with LOD in the band, blending dilutes the signal
+
+At distance `d` between `blendStart` and `blendEnd`, real chunks have
+written `mix(real_color, fog_color, f(d))` opaquely. Alpha-blend LOD
+on top writes `alpha * fog_mixed_LOD + (1-alpha) * fog_mixed_real`.
+
+That simplifies to `(1-f) * [alpha*LOD + (1-alpha)*real] + f*fog`. **The
+fog term dominates** as you approach `vd` because `f` rises to 1. The
+LOD signal gets diluted both by the alpha mix with real chunks AND by
+the fog mix that's baked into both terms.
+
+Depth-bias overwriting, by contrast, produces `mix(LOD, fog, f(d))` —
+same fog mix, no real-chunk dilution. **LOD signal is ~2× stronger
+under depth-bias than under alpha-blend** at any d in the fade band.
+
+### The CSS-z-index analogy was misleading
+
+I led the user down this path by saying "use opacity like CSS." But
+CSS opacity works because the underlying element is either real
+content or transparent. VS's real chunks **aren't transparent at the
+seam — they're opaque-with-fog-color.** Blending over fog gives you
+fog.
+
+For alpha-blend to actually work, we'd need VS's real chunks to fade
+to *true transparency* in the band so LOD shows through clean. That
+requires modifying the upstream `chunkopaque.vsh` shader, which is
+out of scope.
+
+### What actually worked
+
+The depth-bias coarseness mismatch (the user's original complaint —
+"farthest real voxels look ragged") was fixed by giving the LOD voxels
+at the seam **per-block resolution** instead of detail-1 (2-block).
+Combined with the `lod-overlap-plan.md` server-emit overlap so LOD has
+data in the band where bias-inverted overdraw actually occurs:
+
+- `LodDetailLevels.DetailForDistance` returns 0 for chunks at
+  cheb ≤ 40. Per-block voxels match real-chunk silhouette exactly.
+- `IsInsideVoxelDisc` subtracts `LodFogOverlapBlocks` (default 128)
+  from the emit-cutoff, so LOD exists in the fog band where the
+  depth-bias inversion was already designed to draw it.
+
+This is the depth-bias approach, just with the actual ragged-silhouette
+root cause fixed. The reason we went chasing the alpha-blend rabbit
+hole was that the user's intuition "use opacity like CSS" *sounded*
+like a clean architectural answer, and we both wanted to believe it.
+The honest lesson: do the where-does-the-geometry-actually-exist check
+before agreeing to a rendering change.
+
 ## See also
 
-- `doc/lod-overlap-plan.md` — the previous attempted fix (server-side
-  emit-into-fade-band), which would *widen* the depth-bias overdraw
-  band rather than fix it. Supersede with this approach.
+- `doc/lod-overlap-plan.md` — the deferred fix that *was* the right
+  answer, now implemented in `HorizonConfig.LodFogOverlapBlocks`.
+- `topo-horizon/src/LodDetailLevels.cs` — detail-0 at seam.
+- `topo-horizon/src/HorizonServerMod.cs::IsInsideVoxelDisc` — overlap.
 - `doc/notes.lod-storage.md` — the underlying data is unchanged.
 - `doc/notes.inspect-vs-streamed.md` — the data quality remains what
   inspect mode showed; this is purely a rendering-policy change.
-- `topo-horizon/src/VoxelLodRenderer.cs:85` — `RenderOrder` constant.
-- `topo-horizon/src/VoxelLodRenderer.cs:310-311` — current
-  `biasThreshold` / `biasFadeWidth` uniforms.
-- `topo-horizon/src/VoxelLodRenderer.cs:925-928` — the smoothstep +
-  `clipPos.z` write to replace.
-- `VintagestoryApi: assets/game/shaders/chunkopaque.vsh` — the upstream
-  shader that produces the opaque-sky-color seam we're trying to cover.
+- `topo-horizon/src/VoxelLodRenderer.cs` — current depth-bias path
+  retained; no alpha-blend code remains.
+- `VintagestoryApi: assets/game/shaders/chunkopaque.vsh` — the
+  upstream shader that produces the opaque-sky-color seam.

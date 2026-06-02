@@ -98,12 +98,23 @@ namespace TopoHorizon
                         // distant terrain dims at night like real chunks.
                         int lightPacked = (s.SkyLight & 0x1F) | ((s.BlockLight & 0x1F) << 5);
 
+                        // M2.8: pack 2-bit face type into bits 10-11 of the
+                        // per-vertex flags so the shader can:
+                        //   (a) apply distance-bias inversion to tops only;
+                        //   (b) un-darken sides in flat debug mode by dividing
+                        //       out the per-face shading factor exactly.
+                        // Encoding: 0=bottom, 1=NS side, 2=EW side, 3=top.
+                        int lightFaceBot = lightPacked | (0 << 10);
+                        int lightFaceNS  = lightPacked | (1 << 10);
+                        int lightFaceEW  = lightPacked | (2 << 10);
+                        int lightFaceTop = lightPacked | (3 << 10);
+
                         // bottom — occluded by an adjacent segment directly below
                         if (!(i > 0 && segs[i - 1].TopY == b))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom), lightPacked);
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom), lightFaceBot);
                         // top — occluded by an adjacent segment directly above
                         if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
-                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop), lightPacked);
+                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop), lightFaceTop);
 
                         // sides — in-grid for interior columns, the corresponding
                         // cardinal-neighbor grid for edge columns. SolidInRect
@@ -115,16 +126,16 @@ namespace TopoHorizon
                         // to render the seam-facing geometry).
                         var westG = cx > 0 ? grid : neighbors.West;
                         if (!(westG == null ? assumeCovered.West : SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightPacked); // west
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightFaceEW); // west
                         var eastG = cx < N - 1 ? grid : neighbors.East;
                         if (!(eastG == null ? assumeCovered.East : SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t)))
-                            AddQuad(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightPacked); // east
+                            AddQuad(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightFaceEW); // east
                         var northG = cz > 0 ? grid : neighbors.North;
                         if (!(northG == null ? assumeCovered.North : SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightPacked); // north
+                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightFaceNS); // north
                         var southG = cz < N - 1 ? grid : neighbors.South;
                         if (!(southG == null ? assumeCovered.South : SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightPacked); // south
+                            AddQuad(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightFaceNS); // south
                     }
                 }
             }

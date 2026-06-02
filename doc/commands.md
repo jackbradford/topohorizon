@@ -261,8 +261,10 @@ have to re-derive:
   didn't) about post-pregen visual quality.
 - `doc/notes.vs-dh-pregen.md` — why our pregen is slower than DH's and
   what we could do about it.
-- `doc/notes.depth-bias-vs-alpha.md` — why "draw real chunks on top of
-  LOD" doesn't fix the seam, and the alpha-blend approach that does.
+- `doc/notes.depth-bias-vs-alpha.md` — attempted alpha-blend approach
+  (dead end — see the postscript for why).
+- `doc/notes.missing-terrain.md` — the structural cuboid-vs-continuous
+  problem behind the visible "vertical cliff" at the LOD seam.
 - `doc/pregen-throughput.md` — why pregen runs at ~3 c/s and the levers
   to push it higher.
 - `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;

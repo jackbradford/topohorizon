@@ -121,6 +121,17 @@ namespace TopoHorizon
             $"radius={config.LodInspectRadius}  meshed={inspectChunks.Count} dirty={inspectDirty.Count} " +
             $"grids cached={inspectDetail0.Count}";
 
+        // --- M2.8 debug visualization toggles (live, no re-mesh) ---
+
+        public void SetDbgHideSides(bool on) => config.LodDbgHideSides = on;
+        public void SetDbgOverdraw(bool on) => config.LodDbgOverdraw = on;
+        public void SetDbgFlatShade(bool on) => config.LodDbgFlatShade = on;
+
+        public string DbgStatus() =>
+            $"dbg sides={(config.LodDbgHideSides ? "HIDDEN" : "shown")}  " +
+            $"over={(config.LodDbgOverdraw ? "ON (LOD wins all)" : "off")}  " +
+            $"flat={(config.LodDbgFlatShade ? "ON (undark sides)" : "off")}";
+
         private void OnColumnsUpdated(IReadOnlyList<(int X, int Z)> keys)
         {
             foreach (var k in keys)
@@ -307,8 +318,19 @@ namespace TopoHorizon
             // viewDist real chunks are still opaque-textured, so M2 should
             // lose; past that they're mostly fog-colored, so M2 should win
             // and supply the actual distant terrain colors.
-            shaderProg.Uniform("biasThreshold", viewDist * 0.85f);
-            shaderProg.Uniform("biasFadeWidth", viewDist * 0.04f);
+            // M2.8: top-only bias inversion. Sides + bottoms get a fixed
+            // positive bias so the below-ground portion of LOD column sides
+            // is hidden by the real-chunk terrain that would naturally
+            // occlude it. dbg overdraw forces inspect-like always-win
+            // behavior (negative bias for all faces, no distance gating)
+            // so the user can see LOD where it exists without real-chunk
+            // overlap.
+            bool dbgOver = config.LodDbgOverdraw;
+            shaderProg.Uniform("biasThreshold", dbgOver ? -1f : viewDist * 0.85f);
+            shaderProg.Uniform("biasFadeWidth", dbgOver ? 1f : viewDist * 0.04f);
+            shaderProg.Uniform("topOnlyBias", dbgOver ? 0.0f : 1.0f);
+            shaderProg.Uniform("hideSides", config.LodDbgHideSides ? 1.0f : 0.0f);
+            shaderProg.Uniform("flatShade", config.LodDbgFlatShade ? 1.0f : 0.0f);
             int tileCulled = 0, frustumCulled = 0, drawn = 0;
             foreach (var kv in chunks)
             {
@@ -526,6 +548,16 @@ namespace TopoHorizon
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             shaderProg.Uniform("biasThreshold", -1f);
             shaderProg.Uniform("biasFadeWidth", 1f);
+            // Inspect mode: ignore per-vertex face type, apply the (forced
+            // always-negative) bias to all faces so LOD wins over real
+            // chunks uniformly. The whole point of inspect mode is to
+            // judge LOD voxel quality on top of real chunks; we don't want
+            // real terrain to occlude any side of the cuboid here.
+            shaderProg.Uniform("topOnlyBias", 0.0f);
+            // Debug toggles do not apply in inspect mode (we want the
+            // honest LOD view; debug shading would confuse inspection).
+            shaderProg.Uniform("hideSides", 0.0f);
+            shaderProg.Uniform("flatShade", 0.0f);
 
             int drawn = 0, frustumCulled = 0;
             foreach (var kv in inspectChunks)
@@ -902,11 +934,21 @@ uniform vec2 cameraOffsetXZ;
 // distance so the seam doesn't z-fight at exactly the threshold.
 uniform float biasThreshold;
 uniform float biasFadeWidth;
+// M2.8: when 1, apply the distance-bias inversion only to top faces
+// (per-vertex face-type field, flags bits 10-11). Sides and bottoms
+// get a fixed positive bias so real chunks naturally occlude their
+// below-ground portion. When 0 (inspect mode and dbg over), all faces
+// get the bias inversion so LOD wins unconditionally.
+uniform float topOnlyBias;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
 out float vDepth;
 out float vXZDist;
+// M2.8 debug visualization: per-vertex face type info passed to
+// fragment for hide-sides discard and flat-shade un-darkening.
+out float vIsTop;
+out float vShadeFactor;
 void main() {
     vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
     vec4 clipPos = projectionMatrix * viewPos;
@@ -925,7 +967,27 @@ void main() {
     float threshold = biasThreshold;
     float fadeWidth = biasFadeWidth;
     float t = smoothstep(threshold - fadeWidth, threshold + fadeWidth, xzDist);
-    float biasMul = mix(1.0, -1.0, t);
+    // Tops: distance-varying bias (negative past threshold so LOD wins
+    // over fog-colored real chunks). Sides/bottoms: fixed positive bias
+    // so LOD slightly loses to real chunks at the same depth -- the
+    // below-ground portion of a side face gets occluded by real ground,
+    // and only the above-ground stub peeks out where there is no real
+    // terrain to hide it. topOnlyBias=0 (inspect mode) forces top
+    // behavior for all faces.
+    float topBias  = mix(1.0, -1.0, t);
+    float sideBias = 1.0;
+    // 2-bit face-type field in flags bits 10-11: 0=bottom 1=NS 2=EW 3=top.
+    uint faceType = (flags >> 10u) & 0x3u;
+    float isTop = (faceType == 3u) ? 1.0 : 0.0;
+    float shadeFactor =
+        (faceType == 0u) ? 0.45 :
+        (faceType == 1u) ? 0.80 :
+        (faceType == 2u) ? 0.65 : 1.0;
+    vIsTop = isTop;
+    vShadeFactor = shadeFactor;
+    float useTopForAll = 1.0 - topOnlyBias;
+    float pickTop  = max(isTop, useTopForAll);
+    float biasMul  = mix(sideBias, topBias, pickTop);
     clipPos.z += clipPos.w * biasMul * 0.0001;
     clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
     gl_Position = clipPos;
@@ -944,11 +1006,21 @@ in float vSky;
 in float vBlock;
 in float vDepth;
 in float vXZDist;
+in float vIsTop;
+in float vShadeFactor;
 uniform float dayBrightness;
 uniform vec3 fogColor;
 uniform float fogMin;
 uniform float fogDensity;
 uniform float nearCutoff;
+// M2.8 debug toggles. hideSides=1 discards non-top fragments so only the
+// LOD tops are visible (helps isolate whether a visual artifact comes
+// from side geometry). flatShade=1 divides out the mesher's directional
+// shading factor (top=1.0, NS=0.80, EW=0.65, bottom=0.45) so all faces
+// render at top-face brightness (helps isolate whether a webby pattern
+// is shading or actual height-step geometry).
+uniform float hideSides;
+uniform float flatShade;
 out vec4 outColor;
 void main() {
     // M2.6e: trim the LOD ring exactly at the real-chunk disc edge. The
@@ -956,6 +1028,8 @@ void main() {
     // reach the fragment stage and get cut here, so the seam has no gap
     // and no overlap.
     if (vXZDist < nearCutoff) discard;
+    // M2.8 dbg sides: drop non-top fragments when hideSides is on.
+    if (hideSides > 0.5 && vIsTop < 0.5) discard;
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
     // skips NeighbourSunLightFlood, so every captured (sky, block) light
     // pair comes through as (0, 0). Treat all-zero data as unflooded,
@@ -966,6 +1040,11 @@ void main() {
     float lit = max(skyEff * dayBrightness, vBlock);
     lit = max(lit, 0.05);  // ambient floor so night terrain stays readable
     vec3 litRgb = vColor.rgb * lit;
+    // M2.8 dbg flat: divide out per-face shading factor so all faces
+    // render at top brightness. Exact inverse since the mesher baked the
+    // factor into vColor at mesh time.
+    float undark = mix(1.0, 1.0 / vShadeFactor, flatShade);
+    litRgb *= undark;
     // VS's getFogLevel: distance-fog clamped at 250 blocks (asymptote past
     // that), plus a flat fogMin offset.
     float clampedDepth = min(250.0, vDepth);
