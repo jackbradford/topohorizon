@@ -53,6 +53,25 @@ happens at every detail-band edge the player crosses. After enough
 walking, hundreds of thousands of chunks accumulate in Pending and the
 per-tick heap-K cost dominates.
 
+> **Correction (2026-06-02, post-deploy): this root cause was wrong.**
+> The `step: lookup=183.6ms` figure above is `pcTickLookup`, which is
+> accumulated *inside the per-entry push loop* (the `proc` phase), **not**
+> the heap-K pass. After deploying the bounded-Pending fix below, the
+> full-format drain log shows `heap=0 drain=0 proc=259` with
+> `lookup=259ms` — i.e. the heap scan was always trivial; all the cost is
+> the per-entry store lookups. Those lookups (`TryGetIfResident`, `Has`,
+> `ScheduleLoad`) are O(1) in-memory ops, so the time is **lock
+> contention**: `LodColumnStore.HandlePut` deserialized a 22 MB region
+> file *inside* `lockObj` (via `GetRegion(create:true)`), and
+> `EvictIfNeeded` serialized 22 MB inside the lock on dirty eviction. The
+> worker holding `lockObj` across 20–80 ms of disk I/O stalled the main
+> tick's ~100 lock-protected lookups per push. It only bit where regions
+> weren't resident — far from spawn / un-pregenerated areas (peeks fire →
+> non-resident Puts + eviction churn). The real fix was to move that disk
+> I/O off the lock; see *Combined recommendation → follow-up* below.
+> Bounded Pending is still worth keeping (it caps the heap scan and the
+> Pending memory), it just wasn't the lag.
+
 ### Options for issue 1
 
 | Option | Effort | Effect | Notes |
@@ -149,10 +168,54 @@ Total: ~25 lines, ~30 minutes of work. Defers the bigger architectural
 items (B-bucketed Pending, F-tessellated mesh) until we see whether
 they're still needed once the leverage fixes are in.
 
+### Implemented (2026-06-02, M2.9)
+
+All three landed and deployed:
+
+1. **`nearCutoff`** — `HorizonConfig.LodNearCutoffBlocks` (default 400),
+   read by `VoxelLodRenderer`. Confirmed in-game: no LOD over real terrain
+   up close.
+2. **Bounded Pending** — `HorizonConfig.LodMaxPendingPerPlayer` (default
+   30000) + `HorizonServerMod.TryAddPending`. Confirmed: `pending=`
+   plateaus at ~30k, `heap=0` every tick, cap-drop lines log the backlog.
+3. **`cache clear`** — `.topohorizon cache clear|stats`,
+   `ClientLodCache.Clear` + `HorizonClientStoreMod.ClearDiskCache` (disk
+   only; in-memory store left intact to avoid blanking the streamed ring).
+
+### Follow-up (2026-06-02, M2.9): the actual issue-1 fix
+
+The bounded-Pending fix did **not** remove the walk-lag — see the
+correction under *Issue 1 → Root cause*. The real cause was in-lock 22 MB
+region (de)serialization. Fixed by moving disk I/O off `lockObj`:
+
+- `LodColumnStore.HandlePut` now deserializes the region file **outside**
+  the lock (mirrors the existing `HandleLoad`), with a resident/`evicting`
+  fast path. This is the primary fix (peek writebacks, ~10/sec, were each
+  an in-lock 22 MB read).
+- `LodColumnStore.EvictIfNeeded` and `LodCoarseStore.EvictIfNeeded` now
+  defer the dirty-victim save to the worker via a holding map (`evicting`)
+  + a `Save`/`saveQueue` work item. Held regions are immutable
+  (re-promotion **clones**), so the worker serializes them off-lock with no
+  data race; concurrent reads/loads find the latest data via `evicting`
+  rather than a stale file (this preserves correctness — a naive off-lock
+  save would reintroduce missing-chunk holes). `SaveAll` flushes `evicting`
+  on game-save/shutdown.
+
 ## When to revisit
 
 - **Bucketed Pending (1B)** if `pending` regularly exceeds ~50k even
-  after the bound + the rest of M2.9 work.
+  after the bound + the rest of M2.9 work. (Note: with the off-lock fix
+  in, the heap scan is no longer the bottleneck even at 30k, so this is
+  now only about Pending memory, not tick cost.)
+- **In-lock disk audit** if walk-lag persists: `evicting` can hold
+  several 22 MB regions transiently if eviction outruns the worker's save
+  throughput; watch RAM, and check whether the synchronous `Put`/`TryGet`
+  paths (one-shot commands) ever land on the tick.
+- **Vegetation-pass peek cost / NRE** (`notes.vegetation-peek-nre.md`) —
+  the *remaining* lag when traveling into un-pregenerated terrain is VS's
+  on-demand worldgen, ~doubled by our LOD ring peeking the Vegetation
+  pass (which also throws 30k+ vanilla NREs from null climate / block
+  entities). Root-caused 2026-06-02; fix deferred (options A–D there).
 - **Tessellated heightmap (2F)** if the overshoot-at-water artifact is
   noticeable past the nearCutoff distance (~400 blocks).
 - **Client-cache invalidation (2E)** if block-edit-induced
