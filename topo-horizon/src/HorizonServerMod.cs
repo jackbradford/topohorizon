@@ -36,6 +36,12 @@ namespace TopoHorizon
         // Count of Pending adds dropped because a player was at the cap since
         // the last rescan log; surfaced (and reset) in RescanRingForAllPlayers.
         private int pendingCapDrops;
+        // M2.9: worldgen pass each LOD ring peek runs to, from
+        // HorizonConfig.LodPeekPass. Default Terrain keeps surface colours
+        // (GenBlockLayers is pass 1) but skips the Vegetation pass whose
+        // tree/patch generators NRE in virgin-terrain peeks. See
+        // doc/notes.vegetation-peek-nre.md.
+        private EnumWorldGenPass lodPeekPass;
 
         // PeekChunkColumn occasionally never fires its OnGenerated callback
         // (seen when a ring chunk races with normal chunk-loading near the
@@ -172,6 +178,15 @@ namespace TopoHorizon
             genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
             rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
             maxPendingPerPlayer = Math.Max(0, config.LodMaxPendingPerPlayer);
+            if (!Enum.TryParse(config.LodPeekPass, ignoreCase: true, out lodPeekPass)
+                || lodPeekPass == EnumWorldGenPass.None)
+            {
+                api.Logger.Warning(
+                    "[TopoHorizon] LodPeekPass '{0}' not recognized; falling back to Terrain. "
+                    + "Valid: Terrain, TerrainFeatures, Vegetation.", config.LodPeekPass);
+                lodPeekPass = EnumWorldGenPass.Terrain;
+            }
+            api.Logger.Notification("[TopoHorizon] LOD peek pass = {0}", lodPeekPass);
 
             // LodChunkRadius must exceed MaxChunkRadius — the ring generates
             // cheb in (sentRadius, LodChunkRadius], and sentRadius can be as
@@ -982,16 +997,18 @@ namespace TopoHorizon
             lodInFlight[(cx, cz)] = sapi.World.ElapsedMilliseconds;
             var options = new ChunkPeekOptions
             {
-                // Vegetation (was Terrain): adds trees, shrubs, rivulets,
-                // block patches, AND in-chunk sky-light flooding. Without
-                // these, peek-only LOD chunks (past the player's sentRadius)
-                // are ~50 blocks shorter than real-loaded boundary chunks
-                // that have trees, producing the visible 'sky band' at the
-                // disc edge — the silhouette drops sharply between real
-                // forest tops (~Y200) and bare LOD terrain (~Y150). Cost
-                // per peek ~2-3x Terrain (TerrainFeatures + Vegetation run
-                // sequentially), so LodGenChunksPerSec may need tuning.
-                UntilPass = EnumWorldGenPass.Vegetation,
+                // M2.9: configurable via HorizonConfig.LodPeekPass (default
+                // Terrain). Terrain keeps surface block layers (GenBlockLayers
+                // is pass 1) so LOD is coloured, skips the Vegetation pass
+                // (pass 3) whose tree/forest-floor + fruit-patch generators
+                // NRE on null climate / block entities during a peek (see
+                // doc/notes.vegetation-peek-nre.md), and is ~2-3x cheaper.
+                // Trade-off: no trees → ~tree-height "sky-band" at the disc
+                // edge (largely hidden by LodNearCutoffBlocks). Flip to
+                // Vegetation to restore the canopy silhouette (re-incurs the
+                // NRE + cost). TerrainFeatures (pass 2) adds only underground
+                // features LOD can't see.
+                UntilPass = lodPeekPass,
                 OnGenerated = chunks => OnChunkPeeked(cx, cz, chunks)
             };
             sapi.WorldManager.PeekChunkColumn(cx, cz, options);

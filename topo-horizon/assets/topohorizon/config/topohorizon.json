@@ -35,12 +35,23 @@
   // --- Server-side LOD generation (DataSource=summaries) ---------------
   // Read by the server; ignored by a client that isn't hosting.
 
-  // PeekChunkColumn(Terrain) calls issued per second. ~23/sec saturates
-  // worldgen on the dev box; 10 leaves headroom for normal play.
+  // PeekChunkColumn calls issued per second (pass = lodPeekPass below).
+  // ~23/sec saturates worldgen on the dev box; 10 leaves headroom.
   "lodGenChunksPerSec": 10,
 
   // Seconds between LOD-ring rescans around each player.
   "lodGenRescanIntervalSec": 30,
+
+  // Worldgen pass each peek runs to when sourcing a never-generated ring
+  // chunk: "Terrain" | "TerrainFeatures" | "Vegetation".
+  //  - Terrain (default): base terrain + surface block layers (coloured
+  //    LOD), no trees, NO vegetation NRE, ~2-3x cheaper. Cost: distant LOD
+  //    sits below real forest canopy ("sky-band" at the disc edge, mostly
+  //    hidden by lodNearCutoffBlocks).
+  //  - Vegetation: adds tree height to the silhouette, but runs the
+  //    null-context tree/patch generators that NRE in virgin terrain and
+  //    ~double the peek cost. Flip here to A/B the canopy look.
+  "lodPeekPass": "Terrain",
 
   // LOD radius in chunks around the player (generation + client render
   // window). Must exceed the server's MaxChunkRadius (real chunks cover

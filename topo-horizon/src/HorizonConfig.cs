@@ -54,7 +54,8 @@ namespace TopoHorizon
         // --- Phase 5: on-demand LOD-ring chunk gen (server-side) -------------
 
         /// <summary>
-        /// Server-side budget for `PeekChunkColumn(Terrain)` calls per second.
+        /// Server-side budget for `PeekChunkColumn` calls per second (the
+        /// worldgen pass each peek runs to is <see cref="LodPeekPass"/>).
         /// Each peek costs ~40 ms of single-thread worldgen on the dev box;
         /// the value here is "calls issued per second", not CPU saturation.
         /// VS parallelizes peeks internally, so the effective wall-clock rate
@@ -70,6 +71,33 @@ namespace TopoHorizon
         /// higher = less CPU spent on rescans.
         /// </summary>
         public int LodGenRescanIntervalSec { get; set; } = 30;
+
+        /// <summary>
+        /// M2.9: which VS worldgen pass `PeekChunkColumn` runs to when
+        /// sourcing a never-generated ring chunk. One of
+        /// <c>Terrain | TerrainFeatures | Vegetation</c> (case-insensitive;
+        /// bad values fall back to Terrain with a warning).
+        ///
+        /// - **Terrain** (default): base terrain + surface block layers
+        ///   (GenBlockLayers runs at this pass), so LOD is properly coloured.
+        ///   No trees, no block patches → no vegetation worldgen, **and no
+        ///   NRE**: the null-context crash is in GenVegetationAndPatches at
+        ///   the Vegetation pass. ~2-3× cheaper per peek than Vegetation.
+        ///   Cost: distant LOD sits ~tree-height below real forest canopy
+        ///   (the "sky-band" notch at the disc edge — mostly hidden now that
+        ///   LodNearCutoffBlocks pushes LOD past the foreground).
+        /// - **Vegetation**: includes trees (canopy height in the silhouette)
+        ///   but runs the null-context tree/forest-floor + fruit-patch
+        ///   generators, which throw NREs in virgin terrain and ~double the
+        ///   peek cost. The original behaviour; flip back here to A/B the
+        ///   silhouette.
+        /// - **TerrainFeatures**: between the two — adds underground features
+        ///   LOD can't see, so no benefit over Terrain for the horizon.
+        ///
+        /// See doc/notes.vegetation-peek-nre.md and
+        /// doc/notes.lod-ring-peek-pipeline.md.
+        /// </summary>
+        public string LodPeekPass { get; set; } = "Terrain";
 
         /// <summary>
         /// LOD render/generation radius in chunks around the player. The
