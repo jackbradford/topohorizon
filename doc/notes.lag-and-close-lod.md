@@ -229,6 +229,9 @@ region (de)serialization. Fixed by moving disk I/O off `lockObj`:
   for the client cache that fed issue 2.1.
 - `doc/lod-overlap-plan.md` — the fog-overlap design that nearCutoff
   must remain compatible with.
+- `doc/notes.lod-ring-peek-pipeline.md` — how distant LOD is sourced
+  (the ring peek → store → stream pipeline); explains the frontier-only
+  worldgen cost behind the remaining far-travel lag.
 - `topo-horizon/src/HorizonServerMod.cs::PushColumns` — heap-K hot
   path that issue 1 wants to refactor.
 - `topo-horizon/src/VoxelLodRenderer.cs` — where `nearCutoff` was

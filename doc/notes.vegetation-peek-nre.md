@@ -94,5 +94,7 @@ doesn't help (may hurt) performance. Decision deferred.
 
 ## See also
 
+- `doc/notes.lod-ring-peek-pipeline.md` — what the LOD ring peek is and
+  the full source→stream pipeline this NRE sits inside (mental model).
 - `doc/notes.lag-and-close-lod.md` — the server-tick lag work this
   branched off from (issue 1, now fixed off-lock).
