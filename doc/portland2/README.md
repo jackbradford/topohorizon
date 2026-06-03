@@ -42,13 +42,15 @@ Columbia.
 - **Grid:** ≈ 47000 × 48500 px (exact from the pipeline). **~2.28 B cells →
   ~4.56 GB `.bin`.**
 - **Vertical:** sea level **Y110**, 1 m/block.
-- **World height (MapSizeY): provisionally 1024** (= 32×32). Rationale:
-  Council Crest 327 m → Y437; the box's tallest foothills ≈ 600–700 m →
-  ~Y710–810; **1024 → headroom to 914 m**, safe with build room, and ÷32.
-  (Y1200 is *not* a multiple of 32 — use 1216/1184 if you want it; but it's
-  overkill and costlier per column on a world this big.) **Finalize from
-  the max elevation the build reports** (`MapSizeY = ceil((110 + max_elev_m
-  + headroom)/32)·32`).
+- **World height (MapSizeY): size it TIGHT to the terrain** (revised — see
+  the sea-level/climate note below). Council Crest 327 m → Y437; the box's
+  tallest foothills ≈ 600–700 m → ~Y710–810. Use the **smallest ÷32 value
+  above (110 + max_elev_m + a little build room)** — e.g. ~700 m →
+  MapSizeY **832** (26×32), not 1024. Why tight, not generous: VS's *own*
+  sea level = `0.431 × MapSizeY`, and the bigger that is above our Y110,
+  the more VS's climate skews the lowlands warm (below). **Finalize from
+  the build's reported max elevation:** `MapSizeY = ceil((110 + max_elev_m
+  + ~64)/32)·32`.
 - **World origin (MapSize-trap shift):** `worldOriginX = 512000 −
   width/2`, `worldOriginZ = 512000 − height/2` ≈ **(488500, 487750)**
   (use exact px). Set via `topo.json` / `topohorizon.json` overrides.
@@ -88,6 +90,40 @@ portland2 can run, implement the mmap loader (from
 
 Effort: ~a day + testing. This is the main dev work for portland2; the rest
 is data + config.
+
+## Worldgen: water, sea level, climate, geology
+
+What the topo mod does vs. what's VS-config (decide at world creation,
+Phase 3+ — none of it blocks the heightmap build):
+
+- **Water — handled by topo, no new code.** `build_heightmap.py`'s OSM
+  water mask carves water bodies as *negative* elevation (below-sea beds);
+  `TopoFeature.GetColumnLayers` floods water up to `floodLevelBlock =
+  seaLevelBlock + FloodLevelBlockOffset` (110 + 5 = **Y115**) on low
+  columns. Real 0 m → **Y110**; the +5 captures lidar river/lake surfaces
+  (which sit a few m above datum). Inland map (no ocean). Set
+  `FloodLevelBlockOffset: 0` for water exactly at Y110.
+- **⚠️ VS's own sea level scales with height:** `TerraGenConfig.seaLevel =
+  (int)(0.431 × MapSizeY)` (verified in VS GenMaps). So VS sea level is
+  ~441 at MapSizeY 1024, ~359 at 832 — **never 110**. The topo feature
+  overrides VS's water fill (proven: portland @ MapSizeY 512 → VS sea 220,
+  yet water sits at ~110, not drowned). **But VS climate keys
+  altitude-temperature off VS sea level**, so lowlands skew *warm* by
+  ~(VSsea − 110) blocks (portland tolerates ~110; portland2 wants this
+  small). → **Size MapSizeY tight** (above) to minimize it; a full fix
+  would be a topo climate-override (new code, deferred).
+- **Climate / biomes — VS config, not topo.** No climate handling in the
+  mod. The temperate band comes from VS worldgen + worldconfig; ~47 km is
+  small vs VS's climate scale, so it's ~uniform. To guarantee
+  temperate/cool-wet PNW: set worldconfig global temperature, rainfall, and
+  polar↔equator gradient at creation (portland used defaults).
+- **Conifer/pine forests — fall out of climate.** VS picks tree species by
+  climate (cool+wet → conifers); a PNW climate config yields conifer
+  forests with no topo code.
+- **Basalt / PNW geology — not handled; future work.** Rock strata are VS
+  default (`GenRockStrataNew` + `rockstrata.json`). Making basalt
+  intentional = VS rock-strata data config or a new topo geology feature.
+  Not a Phase 1-2 blocker.
 
 ## Scale / cost summary
 

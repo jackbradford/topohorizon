@@ -53,8 +53,11 @@ pipeline/.venv/bin/python pipeline/build_heightmap.py \
 
 ## Phase 3 — finalize world placement + height
 
-- [ ] **MapSizeY** = `ceil((110 + max_elev_m + ~100 headroom)/32)·32`
-      (provisional **1024**; expect ~Y437 Council Crest / ~Y710–810 max).
+- [ ] **MapSizeY** = smallest ÷32 above `110 + max_elev_m + ~64` — keep it
+      **tight**, not generous (~700 m → **832**, not 1024). Why: VS sea
+      level = `0.431·MapSizeY`, and a higher VS sea level skews the climate
+      (lowlands warm). Expect ~Y437 Council Crest / ~Y710–810 max. See the
+      README "Worldgen" section.
 - [ ] **Origin** = `(512000 − width/2, 512000 − height/2)` ≈ (488500, 487750).
 - [ ] **searchRadius** ≈ `⌈max(width,height)/2⌉ + margin` ≈ 25000
       (confirm against the startup `RequiredSearchRadius()` log).
@@ -77,6 +80,10 @@ pipeline/.venv/bin/python pipeline/build_heightmap.py \
 - [ ] `serverconfig.json`: `MapSizeY` (Phase 3), `DefaultSpawn`, fresh
       `Seed`/`WorldName`; **leave `MapSizeX/Z` default** (keeps console
       `/wgen pregen` centered on the core).
+- [ ] **Climate config** (for temperate/cool-wet PNW): tune the worldconfig
+      global temperature / rainfall / polar↔equator gradient at creation if
+      the default band isn't temperate enough. (Topo doesn't set climate;
+      conifer forests follow from a cool-wet climate.) See README "Worldgen".
 
 ## Phase 5 — launch + verify
 
