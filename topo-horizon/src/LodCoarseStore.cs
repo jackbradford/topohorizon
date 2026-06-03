@@ -72,6 +72,17 @@ namespace TopoHorizon
         // the same region back-to-back (first sees not resident, queues;
         // second also sees not resident before worker installs, queues again).
         private readonly HashSet<(int RX, int RZ)> loadingOrPending = new();
+        // M2.9: off-lock eviction save, mirroring LodColumnStore. EvictIfNeeded
+        // moves dirty victims into `evicting` and queues the region key on
+        // `saveQueue`; the worker serializes them OUTSIDE lockObj so the main
+        // tick's coarse TryGetIfResident/Has/ScheduleLoad calls (the hottest
+        // lock in the push loop — consulted first for every detail>0 entry)
+        // don't stall on an in-lock SaveRegion. Held regions are immutable
+        // (re-promotion clones), so off-lock serialize is race-free; reads and
+        // loads find the latest data via `evicting`. Coarse grids are a
+        // regenerable cache, so even a missed save just re-downsamples.
+        private readonly ConcurrentQueue<(int RX, int RZ)> saveQueue = new();
+        private readonly Dictionary<(int RX, int RZ), Region> evicting = new();
         private Thread workerThread;
         private volatile bool workerStop;
         private readonly ManualResetEventSlim workerSignal = new(false);
@@ -132,12 +143,26 @@ namespace TopoHorizon
                             Interlocked.Increment(ref completedLoads);
                             continue;
                         }
+                        // Latest data may be held pending an off-lock save:
+                        // re-promote a clone rather than installing the
+                        // (possibly stale) file we just read.
+                        if (evicting.TryGetValue(rk, out var held))
+                        {
+                            PromoteClone(rk, held);
+                            Interlocked.Increment(ref completedLoads);
+                            continue;
+                        }
                         loaded ??= new Region();
                         resident[rk] = loaded;
                         loaded.LruNode = lru.AddFirst(rk);
                         EvictIfNeeded();
                     }
                     Interlocked.Increment(ref completedLoads);
+                }
+                while (saveQueue.TryDequeue(out var rk))
+                {
+                    if (workerStop) return;
+                    HandleSave(rk);
                 }
             }
         }
@@ -286,6 +311,9 @@ namespace TopoHorizon
             {
                 foreach (var kv in resident)
                     if (kv.Value.Dirty) SaveRegion(kv.Key, kv.Value);
+                // M2.9: regions evicted but not yet written by the worker.
+                foreach (var kv in evicting) SaveRegion(kv.Key, kv.Value);
+                evicting.Clear();
                 SavePresence();
             }
         }
@@ -302,6 +330,9 @@ namespace TopoHorizon
                 r.LruNode = lru.AddFirst(rk);
                 return r;
             }
+            // Region evicted but its data is held pending an off-lock save:
+            // re-promote a clone rather than reading a stale file.
+            if (evicting.TryGetValue(rk, out var held)) { PromoteClone(rk, held); return resident[rk]; }
             r = LoadRegion(rk);
             if (r == null)
             {
@@ -314,13 +345,66 @@ namespace TopoHorizon
             return r;
         }
 
+        // Install a fresh resident clone of a region held in `evicting`
+        // (awaiting its off-lock save). The held copy stays in `evicting` for
+        // the pending write and is never mutated; the clone takes future puts.
+        // Caller must hold lockObj.
+        private void PromoteClone((int RX, int RZ) rk, Region held)
+        {
+            var clone = CloneRegion(held);
+            resident[rk] = clone;
+            clone.LruNode = lru.AddFirst(rk);
+            EvictIfNeeded();
+        }
+
+        private static Region CloneRegion(Region src)
+        {
+            var r = new Region();
+            // Grids are never mutated in place (puts replace the dict entry),
+            // so sharing grid references via a shallow dict copy is safe.
+            foreach (var kv in src.Grids) r.Grids[kv.Key] = kv.Value;
+            r.Dirty = false;  // matches what the pending save will write to disk
+            return r;
+        }
+
         private void EvictIfNeeded()
         {
+            bool queuedSave = false;
             while (resident.Count > MaxResidentRegions)
             {
                 var rk = lru.Last.Value;
                 lru.RemoveLast();
-                if (resident.Remove(rk, out var r) && r.Dirty) SaveRegion(rk, r);
+                if (resident.Remove(rk, out var r) && r.Dirty)
+                {
+                    // Defer the serialize+write to the worker (off-lock).
+                    // Hold the region in `evicting` so its data stays findable
+                    // until written; it is never mutated again (clone-on-
+                    // re-promote).
+                    evicting[rk] = r;
+                    saveQueue.Enqueue(rk);
+                    queuedSave = true;
+                }
+            }
+            if (queuedSave) workerSignal.Set();
+        }
+
+        // Worker: persist a region evicted-but-not-yet-written, OUTSIDE
+        // lockObj. The held region is immutable, so off-lock serialize is
+        // race-free. On success drop it from `evicting`; on failure leave it
+        // for SaveAll to retry (coarse data also self-heals via re-downsample).
+        private void HandleSave((int RX, int RZ) rk)
+        {
+            Region r;
+            lock (lockObj)
+            {
+                if (!evicting.TryGetValue(rk, out r)) return;  // promoted or already saved
+            }
+            try { SaveRegion(rk, r); }
+            catch { return; }
+            lock (lockObj)
+            {
+                if (evicting.TryGetValue(rk, out var cur) && ReferenceEquals(cur, r))
+                    evicting.Remove(rk);
             }
         }
 

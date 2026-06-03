@@ -198,6 +198,23 @@ namespace TopoHorizon
                     .BeginSubCommand("status")
                     .HandleWith(_ => TextCommandResult.Success(voxelRenderer.DbgStatus()))
                     .EndSubCommand()
+                    .EndSubCommand()
+                    // M2.9 client LOD disk-cache controls.
+                    .BeginSubCommand("cache")
+                    .WithDescription("M2.9 client LOD disk-cache controls (stats/clear)")
+                    .BeginSubCommand("stats")
+                    .WithDescription("Print client LOD disk-cache stats")
+                    .HandleWith(_ => TextCommandResult.Success(store.CacheStats()))
+                    .EndSubCommand()
+                    .BeginSubCommand("clear")
+                    .WithDescription("Delete the on-disk LOD cache (purges stale emitall data; rejoin to fully clear resident chunks)")
+                    .HandleWith(_ =>
+                    {
+                        string r = store.ClearDiskCache();
+                        api.Logger.Notification("[TopoHorizon] cache clear: {0}", r);
+                        return TextCommandResult.Success(r);
+                    })
+                    .EndSubCommand()
                     .EndSubCommand();
                 return;
             }

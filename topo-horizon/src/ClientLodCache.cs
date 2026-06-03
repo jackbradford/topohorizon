@@ -200,6 +200,37 @@ namespace TopoHorizon
             File.Move(tmp, path);
         }
 
+        /// <summary>
+        /// M2.9: delete every cached region file from disk and drop all
+        /// buffered (un-flushed) writes. Used by `.topohorizon cache clear`
+        /// to purge stale cached LOD — e.g. inner-disc chunks left over from
+        /// an `emitall` experiment — without manual file deletion. Returns
+        /// the number of region files deleted. Takes the lock so it's safe
+        /// against a concurrent EnqueueWrite from the network thread; a Flush
+        /// already in progress operates on its own pre-cleared snapshot, so
+        /// the worst case is it re-creates a region we just deleted with
+        /// fresh post-clear data, which is correct.
+        /// </summary>
+        public int Clear()
+        {
+            if (!initialized) return 0;
+            lock (lockObj)
+            {
+                dirtyRegions.Clear();
+                string[] files;
+                try { files = Directory.GetFiles(baseDir, "r.*.lodcache"); }
+                catch { return 0; }
+                int deleted = 0;
+                foreach (var f in files)
+                {
+                    try { File.Delete(f); deleted++; }
+                    catch { /* leave it; report what we managed to remove */ }
+                }
+                ChunksLoadedFromDisk = 0;
+                return deleted;
+            }
+        }
+
         private string RegionPath(int rx, int rz)
             => Path.Combine(baseDir, $"r.{rx}.{rz}.lodcache");
 

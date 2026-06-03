@@ -209,6 +209,27 @@ namespace TopoHorizon
 
         public string CacheStats() => cache?.Stats() ?? "cache not initialized";
 
+        /// <summary>
+        /// M2.9: purge the on-disk LOD cache (and its un-flushed write
+        /// buffer). Escape valve for the stale-experiment-data scenario — an
+        /// earlier `emitall` run can leave inner-disc LOD persisted in the
+        /// cache that reloads on every join (see
+        /// doc/notes.lag-and-close-lod.md issue 2.1). Deliberately does NOT
+        /// touch the in-memory `columns` store: the server's per-player
+        /// SentDetail tracks what the client holds and won't re-push dropped
+        /// chunks until a detail-band change, so evicting resident columns
+        /// would blank the legitimately-streamed far ring until the player
+        /// walks. The nearCutoff (LodNearCutoffBlocks) already hides the
+        /// resident inner-disc stale chunks this session; clearing disk stops
+        /// them reloading next session. Returns a human-readable summary.
+        /// </summary>
+        public string ClearDiskCache()
+        {
+            int files = cache?.Clear() ?? 0;
+            return $"cleared {files} disk cache region file(s); " +
+                   $"{columns.Count} in-memory columns left intact (rejoin for a fully clean store)";
+        }
+
         private void OnSummaryBatch(ICoreClientAPI api, LodSummaryBatch batch)
         {
             int n = batch.Count;

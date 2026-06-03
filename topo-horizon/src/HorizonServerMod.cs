@@ -28,6 +28,15 @@ namespace TopoHorizon
         private int lodChunkRadius;
         private const int LodGenTickIntervalMs = 100;
 
+        // M2.9: hard cap on each player's Pending column-push set so
+        // PushColumns's O(N) nearest-K scan stays cheap. From
+        // HorizonConfig.LodMaxPendingPerPlayer; 0 disables the bound.
+        // See doc/notes.lag-and-close-lod.md issue 1.
+        private int maxPendingPerPlayer;
+        // Count of Pending adds dropped because a player was at the cap since
+        // the last rescan log; surfaced (and reset) in RescanRingForAllPlayers.
+        private int pendingCapDrops;
+
         // PeekChunkColumn occasionally never fires its OnGenerated callback
         // (seen when a ring chunk races with normal chunk-loading near the
         // player's sent-radius edge). Such chunks would otherwise sit in
@@ -104,6 +113,24 @@ namespace TopoHorizon
         }
         private readonly Dictionary<string, PlayerColumnState> playerColumnStates = new();
 
+        // M2.9: bounded Pending add. When the player's Pending set is at the
+        // cap, drop NEW keys (re-adds of keys already pending are harmless
+        // no-ops and don't grow the set). Dropped chunks aren't lost — the
+        // periodic rescan re-adds them once the backlog drains below the cap,
+        // so they stream eventually, just more slowly. Keeps PushColumns's
+        // per-tick O(N) nearest-K scan bounded. See
+        // doc/notes.lag-and-close-lod.md issue 1.
+        private void TryAddPending(PlayerColumnState st, (int X, int Z) key)
+        {
+            if (maxPendingPerPlayer > 0 && st.Pending.Count >= maxPendingPerPlayer
+                && !st.Pending.Contains(key))
+            {
+                pendingCapDrops++;
+                return;
+            }
+            st.Pending.Add(key);
+        }
+
         // VS non-creative packet cap is 1 MB. 700 KB matches the M1 batch cap;
         // we estimate bytes per grid (header + arrays) before adding to a batch.
         private const int MaxColumnBatchBytes = 700_000;
@@ -144,6 +171,7 @@ namespace TopoHorizon
             lastRescanMs = -1;  // force a rescan as soon as a player is connected
             genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
             rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
+            maxPendingPerPlayer = Math.Max(0, config.LodMaxPendingPerPlayer);
 
             // LodChunkRadius must exceed MaxChunkRadius — the ring generates
             // cheb in (sentRadius, LodChunkRadius], and sentRadius can be as
@@ -868,7 +896,7 @@ namespace TopoHorizon
                                 int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
                                 int target = LodDetailLevels.DetailForDistance(cheb);
                                 if (!st.SentDetail.TryGetValue(key, out var cur) || cur != (byte)target)
-                                    st.Pending.Add(key);
+                                    TryAddPending(st, key);
                             }
                             continue;
                         }
@@ -886,6 +914,16 @@ namespace TopoHorizon
                 sapi.Logger.Notification(
                     "[TopoHorizon] LOD ring rescan: +{0} candidates (queue now {1}, in-flight {2})",
                     added, lodCandidates.Count, lodInFlight.Count);
+            }
+            // M2.9: surface bounded-Pending drops so a backlog at the cap is
+            // visible rather than silent. They re-add on a later rescan once
+            // the player's Pending drains below LodMaxPendingPerPlayer.
+            if (pendingCapDrops > 0)
+            {
+                sapi.Logger.Notification(
+                    "[TopoHorizon] Pending cap ({0}) hit: dropped {1} adds since last rescan (will re-add as backlog drains)",
+                    maxPendingPerPlayer, pendingCapDrops);
+                pendingCapDrops = 0;
             }
         }
 
@@ -1074,7 +1112,7 @@ namespace TopoHorizon
                 if (cheb > lodChunkRadius) continue;
                 if (IsInsideVoxelDisc(p as IServerPlayer, cx - pcx, cz - pcz)) continue;
                 if (playerColumnStates.TryGetValue(p.PlayerName, out var st))
-                    st.Pending.Add((cx, cz));
+                    TryAddPending(st, (cx, cz));
             }
         }
 

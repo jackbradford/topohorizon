@@ -23,6 +23,15 @@
   "worldOriginXOverride":           501891,
   "worldOriginZOverride":           501957,
 
+  // Blocks within which streamed/cached LOD is discarded (fragment cull),
+  // so LOD is invisible in your vicinity and only real chunks render up
+  // close. Default 400 sits inside a normal view disc and below the
+  // fog-overlap band, so the distant LOD ring is unaffected. It hides
+  // inner-disc LOD (stale `emitall` cache data, cuboid columns
+  // overshooting water/cliffs) that would otherwise z-fight up close.
+  // 0 = render LOD everywhere (old behavior).
+  "lodNearCutoffBlocks": 400,
+
   // --- Server-side LOD generation (DataSource=summaries) ---------------
   // Read by the server; ignored by a client that isn't hosting.
 
@@ -36,5 +45,12 @@
   // LOD radius in chunks around the player (generation + client render
   // window). Must exceed the server's MaxChunkRadius (real chunks cover
   // the interior) — the server clamps + warns at startup otherwise.
-  "lodChunkRadius": 256
+  "lodChunkRadius": 256,
+
+  // Hard cap on a player's server-side Pending column-push backlog. The
+  // push loop scans the whole Pending set each tick to pick the nearest
+  // chunks; left unbounded it grows to ~190k after long walks and the scan
+  // dominates the tick. Adds past the cap are dropped and re-added by a
+  // later rescan once the backlog drains. 0 = unbounded.
+  "lodMaxPendingPerPlayer": 30000
 }

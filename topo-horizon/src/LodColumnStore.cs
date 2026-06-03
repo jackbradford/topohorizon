@@ -54,7 +54,7 @@ namespace TopoHorizon
         // writebacks). Both kinds carry a region key; puts also carry the
         // chunk grid to merge. Worker thread does all disk I/O and lock-
         // protected mutations off the main thread.
-        private enum WorkKind : byte { Load, Put }
+        private enum WorkKind : byte { Load, Put, Save }
         private readonly struct WorkItem
         {
             public readonly WorkKind Kind;
@@ -66,6 +66,19 @@ namespace TopoHorizon
         }
         private readonly ConcurrentQueue<WorkItem> workQueue = new();
         private readonly HashSet<(int RX, int RZ)> loadingOrPending = new();
+        // M2.9: regions removed from `resident` whose dirty data hasn't been
+        // written yet. EvictIfNeeded moves dirty victims here and queues a
+        // WorkKind.Save so the 22 MB serialize+write runs on the worker
+        // OUTSIDE lockObj. The previous in-lock SaveRegion (and the in-lock
+        // GetRegion->LoadRegion in HandlePut) held lockObj across disk I/O,
+        // stalling the main tick's TryGetIfResident/Has/ScheduleLoad calls
+        // 20-80 ms each — the real cause of the walk-lag (doc/notes.lag-and-
+        // close-lod.md issue 1). A held region is NEVER mutated again:
+        // GetRegion/HandlePut/HandleLoad re-promote it by CLONING (grids are
+        // immutable once stored), so the worker can serialize the held copy
+        // off-lock with no data race, and concurrent reads/loads still find
+        // the latest data via `evicting` instead of reading a stale file.
+        private readonly Dictionary<(int RX, int RZ), Region> evicting = new();
         private Thread workerThread;
         private volatile bool workerStop;
         private readonly ManualResetEventSlim workerSignal = new(false);
@@ -102,8 +115,12 @@ namespace TopoHorizon
                 while (workQueue.TryDequeue(out var item))
                 {
                     if (workerStop) return;
-                    if (item.Kind == WorkKind.Load) HandleLoad((item.RX, item.RZ));
-                    else HandlePut(item);
+                    switch (item.Kind)
+                    {
+                        case WorkKind.Load: HandleLoad((item.RX, item.RZ)); break;
+                        case WorkKind.Put:  HandlePut(item); break;
+                        case WorkKind.Save: HandleSave((item.RX, item.RZ)); break;
+                    }
                 }
             }
         }
@@ -111,11 +128,19 @@ namespace TopoHorizon
         private void HandleLoad((int RX, int RZ) rk)
         {
             // Are we still wanting this region? It may have been brought
-            // resident by a put or another scheduled load.
+            // resident by a put or another scheduled load — or its latest
+            // data may be sitting in `evicting` awaiting an off-lock save, in
+            // which case re-promote a CLONE rather than reading a stale file.
             lock (lockObj)
             {
                 if (resident.ContainsKey(rk))
                 {
+                    loadingOrPending.Remove(rk);
+                    return;
+                }
+                if (evicting.TryGetValue(rk, out var held))
+                {
+                    PromoteClone(rk, held);
                     loadingOrPending.Remove(rk);
                     return;
                 }
@@ -128,6 +153,7 @@ namespace TopoHorizon
                 loadingOrPending.Remove(rk);
                 if (r == null) return;  // no file; nothing to install
                 if (resident.ContainsKey(rk)) return;  // raced; discard
+                if (evicting.ContainsKey(rk)) return;   // newer data pending save; discard stale load
                 resident[rk] = r;
                 r.LruNode = lru.AddFirst(rk);
                 EvictIfNeeded();
@@ -138,18 +164,85 @@ namespace TopoHorizon
         private void HandlePut(WorkItem item)
         {
             var rk = (item.RX, item.RZ);
-            // Ensure the region is resident; load if needed. All under lock
-            // to keep the resident + LRU + present sets consistent. Disk I/O
-            // happens inside the lock — acceptable because we're on the
-            // worker thread, not the main tick.
+            // Fast path: region resident (or its latest data is held in
+            // `evicting`) -> apply under lock, no disk.
             lock (lockObj)
             {
-                var region = GetRegion(rk, create: true);
+                if (resident.TryGetValue(rk, out var region))
+                {
+                    Touch(rk, region);
+                    region.Grids[(item.CX, item.CZ)] = item.Grid;
+                    region.Dirty = true;
+                    Interlocked.Increment(ref putCount);
+                    return;
+                }
+                if (evicting.TryGetValue(rk, out var held))
+                {
+                    PromoteClone(rk, held);
+                    var clone = resident[rk];
+                    clone.Grids[(item.CX, item.CZ)] = item.Grid;
+                    clone.Dirty = true;
+                    Interlocked.Increment(ref putCount);
+                    return;
+                }
+            }
+            // Not resident: deserialize the region file OFF the lock (22 MB,
+            // 20-80 ms) so the main tick's lock calls don't stall, then
+            // install + apply under the lock. Mirrors HandleLoad. This is the
+            // primary walk-lag fix: the old code held lockObj across this read
+            // via GetRegion(create:true).
+            Region loaded;
+            try { loaded = LoadRegion(rk); }
+            catch { loaded = null; }
+            lock (lockObj)
+            {
+                if (!resident.TryGetValue(rk, out var region))
+                {
+                    // A concurrent op may have produced newer in-memory data
+                    // while we read the (now-possibly-stale) file off-lock;
+                    // prefer the held copy over what we just read from disk.
+                    region = evicting.TryGetValue(rk, out var held)
+                        ? CloneRegion(held)
+                        : (loaded ?? new Region());
+                    resident[rk] = region;
+                    region.LruNode = lru.AddFirst(rk);
+                    EvictIfNeeded();
+                }
+                else
+                {
+                    Touch(rk, region);
+                }
                 region.Grids[(item.CX, item.CZ)] = item.Grid;
                 region.Dirty = true;
                 // present is already populated synchronously by SchedulePut
                 // so Has() reflects the put before the worker drains it.
                 Interlocked.Increment(ref putCount);
+            }
+        }
+
+        // Worker: persist a region evicted-but-not-yet-written. SaveRegion
+        // runs OUTSIDE lockObj; the held region is immutable (never re-mutated
+        // after eviction), so serializing it off-lock is race-free. On success
+        // drop it from `evicting`; on failure leave it for SaveAll to retry.
+        private void HandleSave((int RX, int RZ) rk)
+        {
+            Region r;
+            lock (lockObj)
+            {
+                if (!evicting.TryGetValue(rk, out r)) return;  // promoted or already saved
+            }
+            try
+            {
+                SaveRegion(rk, r);
+            }
+            catch
+            {
+                return;  // keep it in `evicting`; SaveAll (game save/shutdown) retries
+            }
+            lock (lockObj)
+            {
+                if (evicting.TryGetValue(rk, out var cur) && ReferenceEquals(cur, r))
+                    evicting.Remove(rk);
             }
         }
 
@@ -280,6 +373,9 @@ namespace TopoHorizon
         private Region GetRegion((int RX, int RZ) rk, bool create)
         {
             if (resident.TryGetValue(rk, out var r)) { Touch(rk, r); return r; }
+            // Region evicted but its data is still held pending an off-lock
+            // save: re-promote a clone instead of reading a stale file.
+            if (evicting.TryGetValue(rk, out var held)) { PromoteClone(rk, held); return resident[rk]; }
 
             r = LoadRegion(rk);
             if (r == null)
@@ -299,14 +395,47 @@ namespace TopoHorizon
             r.LruNode = lru.AddFirst(rk);
         }
 
+        // Install a fresh resident clone of a region currently held in
+        // `evicting` (awaiting its off-lock save). The held copy stays in
+        // `evicting` for the pending write and is never mutated; the clone
+        // takes all future puts. Caller must hold lockObj.
+        private void PromoteClone((int RX, int RZ) rk, Region held)
+        {
+            var clone = CloneRegion(held);
+            resident[rk] = clone;
+            clone.LruNode = lru.AddFirst(rk);
+            EvictIfNeeded();
+        }
+
+        private static Region CloneRegion(Region src)
+        {
+            var r = new Region();
+            // Grids are never mutated in place (puts replace the dict entry),
+            // so sharing the grid references via a shallow dict copy is safe.
+            foreach (var kv in src.Grids) r.Grids[kv.Key] = kv.Value;
+            r.Dirty = false;  // matches what the pending save will write to disk
+            return r;
+        }
+
         private void EvictIfNeeded()
         {
+            bool queuedSave = false;
             while (resident.Count > MaxResidentRegions)
             {
                 var rk = lru.Last.Value;
                 lru.RemoveLast();
-                if (resident.Remove(rk, out var r) && r.Dirty) SaveRegion(rk, r);
+                if (resident.Remove(rk, out var r) && r.Dirty)
+                {
+                    // Defer the 22 MB serialize+write to the worker thread
+                    // instead of doing it here under lockObj. Hold the region
+                    // in `evicting` so its data stays findable until written;
+                    // it is never mutated again (re-promotion clones).
+                    evicting[rk] = r;
+                    workQueue.Enqueue(new WorkItem(WorkKind.Save, rk.RX, rk.RZ, 0, 0, null));
+                    queuedSave = true;
+                }
             }
+            if (queuedSave) workerSignal.Set();
         }
 
         private Region LoadRegion((int RX, int RZ) rk)
@@ -341,6 +470,12 @@ namespace TopoHorizon
             {
                 foreach (var kv in resident)
                     if (kv.Value.Dirty) SaveRegion(kv.Key, kv.Value);
+                // M2.9: regions evicted but not yet written by the worker.
+                // Persist them here too so a game save / shutdown never drops
+                // their data. SaveRegion is in-lock here, but SaveAll is a
+                // save/shutdown path, not the per-tick hot path.
+                foreach (var kv in evicting) SaveRegion(kv.Key, kv.Value);
+                evicting.Clear();
                 SavePresence();
             }
         }

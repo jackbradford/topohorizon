@@ -302,27 +302,26 @@ namespace TopoHorizon
             MultiplyMat4(clipMat, proj, mvMat.Values);
             ExtractFrustumPlanes(clipMat);
 
-            // M2.6e: disc cull against the loaded-chunk coverage. The CPU
-            // tile cull skips tiles that are FULLY inside the disc (every
-            // fragment would discard). Partial tiles render and the
-            // fragment stage trims them right at the disc boundary via the
-            // nearCutoff uniform — so the LOD ring starts exactly at the
-            // real-chunk edge instead of leaving a viewDist+16 gap. A small
-            // +1 margin avoids z-fight at the exact-edge fragment.
+            // M2.9: re-introduced near cutoff (config knob LodNearCutoffBlocks,
+            // default 400; M2.8 had pinned it to 0). The CPU tile cull skips
+            // tiles FULLY inside the near disc (every fragment would discard);
+            // partial tiles render and the fragment stage trims them at the
+            // disc boundary via the nearCutoff uniform.
+            //
+            // Why nonzero again: LOD is *for* distance, not the foreground.
+            // With nearCutoff=0 the renderer drew LOD everywhere and leaned
+            // entirely on the depth bias to keep it behind real chunks — but
+            // stale inner-disc LOD (cached emitall data, or cuboid columns
+            // that overshoot real water/cliffs by a block) then z-fights or
+            // floats over real terrain right where the player is standing.
+            // Discarding LOD fragments within LodNearCutoffBlocks makes LOD
+            // genuinely invisible in the vicinity, which is the intent; real
+            // chunks render there anyway. The cutoff (default 400) sits well
+            // inside the real-chunk disc and below the fog-overlap band
+            // (~0.85*viewDist), so the distant ring and the overlap band are
+            // untouched. See doc/notes.lag-and-close-lod.md issue 2.
             int viewDist = ResolveViewDist();
-            // VS standard chunks alpha-fade their RGBA toward the disc edge
-            // (chunkopaque.vsh: rgba.a = clamp(17 - 20*XZ/viewDist + ...)),
-            // so the real-chunks layer is *translucent* in roughly the last
-            // 100 blocks before viewDist — sky shows through, and any LOD
-            // voxel discarded in that ring leaves a visible "gap" where the
-            // user expects to see distant terrain through the fading real
-            // chunks. Drop nearCutoff to 0 so LOD voxels render everywhere
-            // (the vertex-stage depth bias keeps them strictly behind real
-            // chunks where real is opaque, so they're hidden until the real
-            // chunks fade out). Cost is more LOD chunks rendered, but
-            // tile-cull keeps it bounded and the GPU mostly depth-rejects
-            // the inside-disc LOD fragments anyway.
-            float nearCutoff = 0f;
+            float nearCutoff = Math.Max(0f, config.LodNearCutoffBlocks);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -838,10 +837,8 @@ namespace TopoHorizon
             int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
             int viewDist = ResolveViewDist();
-            // Match the actual render-side cull: nearCutoff = 0 so LOD
-            // voxels fill the area where real chunks alpha-fade at the
-            // disc edge. Depth bias keeps LOD behind opaque real chunks.
-            float nearCutoff = 0f;
+            // Match the actual render-side cull (config-driven nearCutoff).
+            float nearCutoff = Math.Max(0f, config.LodNearCutoffBlocks);
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);

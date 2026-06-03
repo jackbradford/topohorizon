@@ -82,6 +82,20 @@ namespace TopoHorizon
         public int LodChunkRadius { get; set; } = 256;
 
         /// <summary>
+        /// M2.9: hard cap on a player's server-side Pending column-push set.
+        /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
+        /// every drain tick; left unbounded it grew to ~190k entries after
+        /// ~15 min of walking (one re-add per detail-band edge crossed),
+        /// pushing the scan to ~180 ms/tick (observed in server-main.log).
+        /// Once Pending hits this cap, new rescan/peek adds are dropped; they
+        /// re-add on a later rescan once the backlog drains below the cap, so
+        /// chunks still stream — just more slowly under a pathological
+        /// backlog. 0 = unbounded (old behavior). See
+        /// doc/notes.lag-and-close-lod.md issue 1.
+        /// </summary>
+        public int LodMaxPendingPerPlayer { get; set; } = 30000;
+
+        /// <summary>
         /// M2.8: how many blocks INSIDE the real-chunk disc the server emits
         /// LOD into. The default disc emit cutoff is `viewBlocks`; with this
         /// set to e.g. 128, the cutoff shrinks to `viewBlocks - 128`, so the
@@ -93,6 +107,21 @@ namespace TopoHorizon
         /// for the full analysis. 0 = disabled (original M2.6e behavior).
         /// </summary>
         public int LodFogOverlapBlocks { get; set; } = 128;
+
+        /// <summary>
+        /// M2.9: blocks within which streamed/cached LOD is discarded in the
+        /// fragment shader, so LOD is invisible in the player's vicinity and
+        /// only the real chunks render up close. Re-introduces the near
+        /// cutoff that M2.8 had pinned to 0. The default (400) sits well
+        /// inside a normal real-chunk disc and below the fog-overlap band
+        /// (~0.85*viewDist), so the distant LOD ring and the overlap band are
+        /// unaffected; it only hides inner-disc LOD — stale `emitall` cache
+        /// data, or cuboid columns overshooting real water/cliffs — that
+        /// otherwise z-fights or floats over real terrain at close range.
+        /// 0 = render LOD everywhere (old M2.8 behavior). See
+        /// doc/notes.lag-and-close-lod.md issue 2 and doc/lod-overlap-plan.md.
+        /// </summary>
+        public int LodNearCutoffBlocks { get; set; } = 400;
 
         /// <summary>
         /// M2.8 experiment: when &gt; 0, the server emits LOD chunks for
