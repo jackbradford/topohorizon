@@ -1,0 +1,111 @@
+# portland2 — build checklist
+
+Executable steps to stand up portland2 (params + rationale in
+[README.md](README.md)). Order matters: **Phase 0 (mmap) is a hard
+prerequisite** — the world can't load without it.
+
+## Phase 0 — memory-map the heightmap loader (REQUIRED)
+
+- [ ] Implement mmap in `topo/src/Heightmap.cs`: replace the whole-grid
+      `new short[width*height]` read with a `MemoryMappedFile` +
+      `MemoryMappedViewAccessor`; expose `short GetMetersAtPixel(int px,
+      int pz)` reading int16 at byte offset `16 + 2*((long)pz*Width + px)`.
+      Use **`long`** throughout (the index overflows int at this size).
+- [ ] Update `topo/src/TopoFeature.cs` (~line 53) to call
+      `map.GetMetersAtPixel(px,pz)` instead of `map.Data[pz*Width+px]`.
+- [ ] **Parity test on existing `portland`** (array-loadable): same terrain
+      via mmap as before. Then `dotnet build` the topo mod.
+- [ ] (Defer unless needed) tile `TopoFeature` if `searchRadius ~25000`
+      hurts IWRW spawn-find.
+
+## Phase 1 — acquire DEM
+
+- [ ] 3DEP 1 m for the bbox (S 45.407 / W −122.927 / N 45.843 / E −122.324)
+      via `build_heightmap.py --source 3dep` (TNM API).
+- [ ] **Clark County, WA (Camas, Battle Ground) — fill the 3DEP gap** with
+      WA DNR Lidar Portal (`lidarportal.dnr.wa.gov`) tiles dropped into the
+      pipeline cache (or extend the fetcher). Verify no large land nodata.
+
+## Phase 2 — build the heightmap
+
+**Command** (bbox = south,west,north,east):
+```
+pipeline/.venv/bin/python pipeline/build_heightmap.py \
+    --bbox 45.407,-122.927,45.843,-122.324 \
+    --source 3dep \
+    --block-size 1 --vertical-block-size 1 \
+    --sea-level-block 110 \
+    --utm-zone 10 \
+    --name portland2 \
+    --output-dir /home/dev/.config/vs-worlds/portland2/Heightmaps
+```
+- [ ] Watch build RAM (~4.6 GB array + reproject buffers, ~10–15 GB peak);
+      **tile the pipeline** if the build box can't hold it.
+- [ ] Record exact **`width_px` / `height_px`** and the reported **max
+      elevation** from the output.
+
+## Phase 3 — finalize world placement + height
+
+- [ ] **MapSizeY** = `ceil((110 + max_elev_m + ~100 headroom)/32)·32`
+      (provisional **1024**; expect ~Y437 Council Crest / ~Y710–810 max).
+- [ ] **Origin** = `(512000 − width/2, 512000 − height/2)` ≈ (488500, 487750).
+- [ ] **searchRadius** ≈ `⌈max(width,height)/2⌉ + margin` ≈ 25000
+      (confirm against the startup `RequiredSearchRadius()` log).
+- [ ] **DefaultSpawn** on land (e.g. central Portland) → `(originX+col,
+      110+elev, originZ+row)` from the UTM pixel offset.
+
+## Phase 4 — create the world dir + configs
+
+- [ ] `mkdir -p /home/dev/.config/vs-worlds/portland2/{Heightmaps,Mods,ModConfig/IWantRealisticWorlds}`
+- [ ] Heightmap → `portland2/Heightmaps/`. **Rebuilt** mod zips (Topo *with
+      the mmap change*, IWRWCore, TopoHorizon) → `portland2/Mods/`; clear
+      any `portland2/Cache/unpack/*`.
+- [ ] `topo.json`: `name:"portland2"`, `worldOriginXOverride`/`ZOverride`,
+      `seaLevelBlockOverride:110`, `verticalMetersPerBlockOverride:1`.
+- [ ] `core.json`: `searchRadius` (Phase 3).
+- [ ] `topohorizon.json`: `name:"portland2"`, `DataSource:"voxel"`, matching
+      `seaLevelBlockOverride:110`/`verticalMetersPerBlockOverride:1`/origin,
+      `lodPeekPass:"Terrain"`, `lodNearCutoffBlocks:400`,
+      `lodChunkRadius:256`, `lodMaxPendingPerPlayer:30000`.
+- [ ] `serverconfig.json`: `MapSizeY` (Phase 3), `DefaultSpawn`, fresh
+      `Seed`/`WorldName`; **leave `MapSizeX/Z` default** (keeps console
+      `/wgen pregen` centered on the core).
+
+## Phase 5 — launch + verify
+
+- [ ] `VintagestoryServer --dataPath /home/dev/.config/vs-worlds/portland2`.
+- [ ] Log: `[IWRWTopo] Loaded portland2.bin: W×H …`, anchor-plate,
+      `Spawned heightmap feature … covering …`; `[TopoHorizon] LOD peek
+      pass = Terrain`. Heed any `RequiredSearchRadius` warning.
+- [ ] Confirm resident RAM stays modest (mmap paging working, not a 4.6 GB
+      spike).
+
+## Phase 6 — client + pre-gen + LOD
+
+- [ ] Join; **`.topohorizon cache clear`** first (global client cache —
+      don't let portland's cached LOD bleed in).
+- [ ] Sanity: terrain matches the metro, water at **Y110**, no flat nodata
+      over land (especially the WA side).
+- [ ] **Pre-gen** from the server console: **`/wgen pregen 758`**
+      (`⌈48500/64⌉`; centers on world center = the core). Real-gen → trees,
+      `Done`, no NRE; self-throttled. Monitor `/debug chunk queue`.
+      Budget **~27 h**.
+- [ ] `/topohorizon repeek <radius>` → rescan re-peeks the now-treed
+      `Done` chunks → treed detail-0.
+
+## Phase 7 — acceptance
+
+- [ ] Sea at Y110; **Council Crest ≈ Y437**; foothills plausible.
+- [ ] **No** `ForestFloorSystem` NREs in `server-worldgen.log`.
+- [ ] LOD treed across the pre-genned area; `.topohorizon vstat` healthy.
+- [ ] No `Server overloaded` spam in normal play.
+
+## Flags
+
+1. **mmap correctness** — parity-test against portland before trusting it
+   on portland2 (Phase 0). This is new code on the critical path.
+2. **Build RAM** — ~4.6 GB array; tile the pipeline if needed (Phase 2).
+3. **WA / Clark County 3DEP gap** — supplement with WA DNR lidar (Phase 1).
+4. **Disk** — ~2.23 M pre-genned columns + LOD store; tens of GB+.
+5. **MapSizeY** — finalize from the build's reported max elevation; 1200 is
+   **not** ÷32 (use 1216 if you want ~1200; 1024 recommended).

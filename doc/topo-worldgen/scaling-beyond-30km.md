@@ -104,6 +104,9 @@ extent stresses the **worldgen/heightmap** side, not the LOD side.
 
 ## See also
 
+- `../portland2/` — the first planned world that **requires** the mmap
+  change (~47×48.5 km @ 1 m ≈ 2.28 B cells, past even the int32 cap); its
+  build-checklist makes mmap "Phase 0".
 - [limits-and-sizing.md](limits-and-sizing.md) — the cap + sizing/time formulas.
 - `../plan.sf-bay-world.md` — the fine-core + coarse-wide hybrid (case 1).
 - `../notes.pregen-and-trees.md` — why real chunks (pre-gen) are needed for trees.
