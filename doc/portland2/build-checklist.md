@@ -21,10 +21,17 @@ prerequisite** — the world can't load without it.
 ## Phase 1 — acquire DEM
 
 - [ ] 3DEP 1 m for the bbox (S 45.407 / W −122.927 / N 45.843 / E −122.324)
-      via `build_heightmap.py --source 3dep` (TNM API).
-- [ ] **Clark County, WA (Camas, Battle Ground) — fill the 3DEP gap** with
-      WA DNR Lidar Portal (`lidarportal.dnr.wa.gov`) tiles dropped into the
-      pipeline cache (or extend the fetcher). Verify no large land nodata.
+      via `build_heightmap.py --source 3dep` (TNM API). **Verified:** this
+      bbox returns **67 tiles / 3 projects** — `OR_OLCMetro_2019_A19`,
+      `OR_PortlandMetro_B24` (2024), `WA_FEMAHQ_2018_D18` (WA QL2). So we
+      **stitch ≥3 collections** (all UTM/NAVD88 → align cleanly).
+- [ ] **Audit for nodata over land** (esp. Clark County, WA — the WA QL2
+      project is partial there). nodata = 0 = flat sea level: inspect the
+      output `portland2.png` for flat bands. If holes:
+- [ ] Fill WA gaps from the **WA DNR Lidar Portal**
+      (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs) — drop tiles into the
+      pipeline cache (or extend the fetcher) — or evaluate the seamless
+      **S1M** product. See `../topo-worldgen/dem-data-sources.md`.
 
 ## Phase 2 — build the heightmap
 

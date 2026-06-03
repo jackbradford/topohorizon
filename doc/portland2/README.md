@@ -92,12 +92,21 @@ is data + config.
 | Pre-gen real chunks | ~2.23 M chunk columns ÷ ~23/s ≈ **~27 h** |
 | Disk (pre-genned + LOD store) | large — ~5× Portland's footprint; budget tens of GB+ |
 
-## Data-coverage caveat (Clark County, WA)
+## Data coverage (verified 2026-06)
 
-This box includes **Camas + Battle Ground (Clark County, WA)** north of
-the Columbia, where **USGS 3DEP 1 m coverage is sparse** (per
-`project-topo-in-game-testing`: ~30 % nodata on a Columbia-crossing bbox).
-Nodata → flat at-sea-level ground. Mitigation: supplement 3DEP with the
-**WA DNR Lidar Portal** (`lidarportal.dnr.wa.gov`, statewide 1 m) for the
-WA portion — drop those tiles into the pipeline cache, or extend the
-fetcher. See `../topo-worldgen/dem-data-sources.md`.
+A TNM Access API query for this bbox returns **67 GeoTIFF 1 m tiles from 3
+projects** (all UTM/NAVD88) — so 1 m coverage exists across the whole metro,
+**but we will stitch ≥3 collections** (different years):
+
+- `OR_OLCMetro_2019_A19` (2019) — OR metro.
+- `OR_PortlandMetro_B24` (2024) — OR metro, recent.
+- `WA_FEMAHQ_2018_D18` (2018–19, WA FEMA **QL2**) — covers Clark County
+  (Camas/Battle Ground), **but partial** there (~30 % nodata on a
+  Columbia-crossing bbox, per `project-topo-in-game-testing`).
+
+So **Camas/Battle Ground does have 1 m data** (via the WA QL2 project),
+just with likely holes. `build_heightmap.py --source 3dep` fetches all 3.
+**Plan:** audit the build for nodata over land (it encodes to 0 = flat
+sea level — visible in the `.png`); fill WA gaps from the **WA DNR Lidar
+Portal** (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs) or the seamless
+**S1M** product. Details + sources: `../topo-worldgen/dem-data-sources.md`.

@@ -16,7 +16,8 @@ plus the national/portal sources that cover all of them.
 
 | Source | What | Access |
 |---|---|---|
-| **USGS 3DEP** (3D Elevation Program) | The authoritative US program. 1 m DEMs where lidar exists; seamless 1/3 arc-sec (~10 m) everywhere. | The National Map downloader (`apps.nationalmap.gov/downloader`); **TNM Access API** (`tnmaccess.nationalmap.gov/api/v1/products`); AWS Open Data (`s3://prd-tnm/StagedProducts/Elevation/1m/Projects/<project>/`). |
+| **USGS 3DEP** (3D Elevation Program) | The authoritative US program. **Project-based** 1 m DEMs where lidar exists (gaps between projects); seamless 1/3 arc-sec (~10 m) everywhere. | The National Map downloader (`apps.nationalmap.gov/downloader`); **TNM Access API** (`tnmaccess.nationalmap.gov/api/v1/products`, dataset `"Digital Elevation Model (DEM) 1 meter"`); AWS Open Data (`s3://prd-tnm/StagedProducts/Elevation/1m/Projects/<project>/`). |
+| **USGS Seamless 1 m DEM (S1M)** | **New (production began 2025)**: a *gap-free*, pre-merged nationwide 1 m surface in 10 km COG tiles — avoids project-seam stitching. Best 1 m source going forward where published. | USGS Science Data Catalog / TNM (dataset `"Seamless 1 meter"`); not yet wired into `build_heightmap.py` (uses the project-based 1 m dataset). |
 | **OpenTopography** | Portal + API over lidar point clouds and DEMs (hosts 3DEP + many state/academic collections); can generate custom-extent DEMs. | `opentopography.org` (API key). |
 | **NOAA Digital Coast** | Coastal lidar/DEMs (often 1 m), great for shorelines/bays — relevant to SF Bay and the MA coast. | `coast.noaa.gov/dataviewer`. |
 
@@ -55,6 +56,40 @@ into the pipeline's tile cache so the mosaic step picks them up, or
 `project-topo-in-game-testing` memory documents a real 3DEP coverage gap
 (Clark County, WA) and the mitigation (shift the bbox, or fall back to
 Copernicus to fill nodata).
+
+## Worked example — Portland/Vancouver metro (verified 2026-06)
+
+A TNM Access API query for the portland2 bbox
+(`bbox=-122.927,45.407,-122.324,45.843`, dataset "DEM 1 meter") returns
+**67 GeoTIFF 1 m tiles from 3 projects** (all UTM, NAVD88):
+
+- **`OR_OLCMetro_2019_A19`** (2019) — Oregon OpenLidar Consortium, metro.
+- **`OR_PortlandMetro_B24`** (2024) — Oregon Portland metro (recent).
+- **`WA_FEMAHQ_2018_D18`** (2018–19, WA FEMA **QL2**) — covers Clark County
+  (Camas/Battle Ground) + Cowlitz/Skamania/Klickitat/Whitman.
+
+So 1 m coverage **does** exist for Camas/Battle Ground (via the WA FEMA QL2
+project) — but that project is known to be **partial over Clark County**
+(see `project-topo-in-game-testing`: ~30 % nodata on a Columbia-crossing
+bbox). Implications for portland2: you **will** mosaic ≥3 projects across
+the Columbia, and should **audit for nodata over land** and fill WA gaps
+from the WA DNR portal (QL2 → 1 m DTMs) or switch to the seamless **S1M**
+product. `build_heightmap.py --source 3dep` already fetches the 3 projects
+above; the WA-gap fill is the manual/extension step.
+
+## Plan: checking for missing data
+
+1. **Pre-build (which tiles exist):** the TNM API query above *is* the
+   coverage check — `build_heightmap.py`'s `fetch_3dep_tiles_for_bbox`
+   runs it. Few/no WA tiles → expect gaps.
+2. **Post-build (where the holes are):** **audit the output for nodata.**
+   nodata encodes to **0 = flat sea level**, so it's visible in the
+   `{name}.png` (a flat band) and detectable in the `.bin` (cells == 0
+   over expected land). *Worth adding to the pipeline:* a `--coverage-report`
+   that prints nodata % and a coverage mask PNG, so gaps are caught before
+   a 27 h pre-gen rather than in-game.
+3. **Fill:** add WA DNR / S1M tiles to the pipeline cache for the gap
+   regions, or fall back to Copernicus 30 m to at least avoid flat-at-sea.
 
 ## Practical checklist before building a 1 m world
 
