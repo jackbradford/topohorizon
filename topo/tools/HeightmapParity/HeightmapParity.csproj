@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Standalone parity harness for the mmap Heightmap change. Compiles the
+    REAL topo Heightmap.cs (which is pure .NET — no Vintage Story deps) plus
+    a reference whole-array reader, and diffs GetMetersAtPixel cell-by-cell
+    over a VTOP v2 .bin. Runs no server and only READS the heightmap, so it
+    cannot affect any world. Run on a small map (e.g. portland.bin) where the
+    array read still fits; that proves the mmap math matches before we trust
+    it on maps too large to array-load. See the Program.cs header for the
+    exact run command (it takes the bin path and meta path as args).
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>HeightmapParity</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\src\Heightmap.cs" />
+  </ItemGroup>
+
+</Project>

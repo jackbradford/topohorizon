@@ -50,7 +50,9 @@ namespace RealisticWorlds.Topo
             if (px < 0 || px >= map.Width || pz < 0 || pz >= map.Height) return null;
 
             // Signed meters from sea level. Negative = water bed.
-            int meters = map.Data[pz * map.Width + px];
+            // (px,pz are already in-range from the bounds check above;
+            // GetMetersAtPixel reads the mmap'd grid at a long offset.)
+            int meters = map.GetMetersAtPixel(px, pz);
 
             // Single conversion: divide by vertical resolution, rounded.
             // Math.DivRem-style integer rounding that handles negatives correctly.

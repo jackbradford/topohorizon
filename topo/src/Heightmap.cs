@@ -1,6 +1,6 @@
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
+using System.IO.MemoryMappedFiles;
 using System.Text.Json;
 
 namespace RealisticWorlds.Topo
@@ -9,6 +9,16 @@ namespace RealisticWorlds.Topo
     /// A loaded real-world elevation grid: signed int16 meters-from-sea-level
     /// in row-major NW→SE order, plus the metadata required to map between
     /// world (X,Z) and pixel (col,row).
+    ///
+    /// **Memory-mapped (M2.9):** the grid is NOT read into a single
+    /// <c>short[]</c> — it is memory-mapped read-only and accessed per cell
+    /// via <see cref="GetMetersAtPixel"/>. The OS pages in only the cells
+    /// worldgen touches (and worldgen access is spatially local), so resident
+    /// RAM stays small regardless of the map's total size. This sidesteps the
+    /// 2 GiB single-object cap and the int32 element-count cap that the
+    /// whole-array load hit (offsets here are <c>long</c>), so 1 m maps far
+    /// larger than ~32 km/side are supported — bounded only by disk. See
+    /// doc/topo-worldgen/scaling-beyond-30km.md.
     ///
     /// Binary format v2, produced by pipeline/build_heightmap.py:
     ///   offset 0:  "VTOP"  4 byte magic
@@ -21,10 +31,13 @@ namespace RealisticWorlds.Topo
     ///             pass in the encoder).
     ///
     /// The sidecar .meta.json carries scale + anchor metadata.
+    ///
+    /// Holds the mmap open for its lifetime; <see cref="Dispose"/> releases it
+    /// (the topo mod loads one map for the server's lifetime, so it normally
+    /// lives until process exit).
     /// </summary>
-    public class Heightmap
+    public sealed class Heightmap : IDisposable
     {
-        public readonly short[] Data;
         public readonly int Width;
         public readonly int Height;
 
@@ -39,10 +52,16 @@ namespace RealisticWorlds.Topo
         public readonly int VerticalMetersPerBlock;
         public readonly int SeaLevelBlock;
 
-        private Heightmap(short[] data, int width, int height, int blockSize,
+        private const int HeaderBytes = 16;
+        private readonly MemoryMappedFile mmf;
+        private readonly MemoryMappedViewAccessor view;
+
+        private Heightmap(MemoryMappedFile mmf, MemoryMappedViewAccessor view,
+                          int width, int height, int blockSize,
                           int worldX, int worldZ, int vertM, int seaLevel)
         {
-            Data = data;
+            this.mmf = mmf;
+            this.view = view;
             Width = width;
             Height = height;
             BlockSizeMeters = blockSize;
@@ -59,31 +78,33 @@ namespace RealisticWorlds.Topo
             if (!File.Exists(metaPath))
                 throw new FileNotFoundException($"Heightmap metadata not found: {metaPath}");
 
-            // Stream-read the body straight into a short[] — avoids holding a
-            // duplicate byte[] in memory, which matters at 1 m/block scales
-            // where the body can be hundreds of megabytes.
-            using var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read);
-            Span<byte> header = stackalloc byte[16];
-            fs.ReadExactly(header);
-            if (header[0] != (byte)'V' || header[1] != (byte)'T'
-             || header[2] != (byte)'O' || header[3] != (byte)'P')
-                throw new InvalidDataException($"{binPath}: missing VTOP magic header");
+            // Read + validate the 16-byte header without touching the body —
+            // the body is never read into managed memory; it's mmap'd below.
+            int width, height;
+            long fileLen;
+            using (var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read))
+            {
+                fileLen = fs.Length;
+                Span<byte> header = stackalloc byte[HeaderBytes];
+                fs.ReadExactly(header);
+                if (header[0] != (byte)'V' || header[1] != (byte)'T'
+                 || header[2] != (byte)'O' || header[3] != (byte)'P')
+                    throw new InvalidDataException($"{binPath}: missing VTOP magic header");
 
-            uint version = BitConverter.ToUInt32(header.Slice(4, 4));
-            if (version != 2)
-                throw new InvalidDataException(
-                    $"{binPath}: format version {version} not supported (expected 2). " +
-                    "Re-run pipeline/build_heightmap.py to regenerate.");
+                uint version = BitConverter.ToUInt32(header.Slice(4, 4));
+                if (version != 2)
+                    throw new InvalidDataException(
+                        $"{binPath}: format version {version} not supported (expected 2). " +
+                        "Re-run pipeline/build_heightmap.py to regenerate.");
 
-            int width = (int)BitConverter.ToUInt32(header.Slice(8, 4));
-            int height = (int)BitConverter.ToUInt32(header.Slice(12, 4));
+                width = (int)BitConverter.ToUInt32(header.Slice(8, 4));
+                height = (int)BitConverter.ToUInt32(header.Slice(12, 4));
+            }
+
             long expectedBody = (long)width * height * 2;
-            if (fs.Length - 16 != expectedBody)
+            if (fileLen - HeaderBytes != expectedBody)
                 throw new InvalidDataException(
-                    $"{binPath}: body size {fs.Length - 16} != expected {expectedBody} ({width}×{height} px)");
-
-            var data = new short[width * height];
-            fs.ReadExactly(MemoryMarshal.AsBytes(data.AsSpan()));
+                    $"{binPath}: body size {fileLen - HeaderBytes} != expected {expectedBody} ({width}×{height} px)");
 
             using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
             var root = doc.RootElement;
@@ -96,14 +117,41 @@ namespace RealisticWorlds.Topo
             int vertM = vert.GetProperty("meters_per_block").GetInt32();
             int seaLevel = vert.GetProperty("sea_level_block").GetInt32();
 
-            return new Heightmap(data, width, height, blockSize, worldX, worldZ, vertM, seaLevel);
+            // Map the whole file read-only. On 64-bit the view + its accessor
+            // can span >2 GiB (offsets are long); the OS backs it with paged
+            // virtual memory, so only touched cells become resident.
+            var mmf = MemoryMappedFile.CreateFromFile(
+                binPath, FileMode.Open, mapName: null, capacity: 0,
+                MemoryMappedFileAccess.Read);
+            MemoryMappedViewAccessor view;
+            try
+            {
+                view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            }
+            catch
+            {
+                mmf.Dispose();
+                throw;
+            }
+
+            return new Heightmap(mmf, view, width, height, blockSize,
+                                 worldX, worldZ, vertM, seaLevel);
         }
 
         /// <summary>Signed meters at integer pixel coords, or 0 if out of range.</summary>
         public short GetMetersAtPixel(int px, int pz)
         {
             if (px < 0 || px >= Width || pz < 0 || pz >= Height) return 0;
-            return Data[pz * Width + px];
+            // long offset: (pz*Width + px) can exceed int.MaxValue for large
+            // maps, so the multiply must be done in long, not int.
+            long offset = HeaderBytes + 2L * ((long)pz * Width + px);
+            return view.ReadInt16(offset);
+        }
+
+        public void Dispose()
+        {
+            view?.Dispose();
+            mmf?.Dispose();
         }
     }
 }
