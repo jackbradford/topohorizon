@@ -30,8 +30,9 @@ prerequisite** — the world can't load without it.
       output `portland2.png` for flat bands. If holes:
 - [ ] Fill WA gaps from the **WA DNR Lidar Portal**
       (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs) — drop tiles into the
-      pipeline cache (or extend the fetcher) — or evaluate the seamless
-      **S1M** product. See `../topo-worldgen/dem-data-sources.md`.
+      pipeline cache (or extend the fetcher). (Seamless **S1M** does **not**
+      cover this bbox yet — 0 tiles, verified 2026-06 — so it's not a fill
+      option here.) See `../topo-worldgen/dem-data-sources.md`.
 
 ## Phase 2 — build the heightmap
 

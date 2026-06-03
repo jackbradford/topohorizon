@@ -108,5 +108,7 @@ So **Camas/Battle Ground does have 1 m data** (via the WA QL2 project),
 just with likely holes. `build_heightmap.py --source 3dep` fetches all 3.
 **Plan:** audit the build for nodata over land (it encodes to 0 = flat
 sea level — visible in the `.png`); fill WA gaps from the **WA DNR Lidar
-Portal** (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs) or the seamless
-**S1M** product. Details + sources: `../topo-worldgen/dem-data-sources.md`.
+Portal** (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs). **The seamless S1M
+product does NOT cover this bbox yet** (TNM query → 0 tiles, verified
+2026-06), so it's not an option for portland2 — we stitch the 3 projects.
+Details + sources: `../topo-worldgen/dem-data-sources.md`.

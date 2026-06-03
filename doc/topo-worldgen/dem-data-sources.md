@@ -73,9 +73,16 @@ project) — but that project is known to be **partial over Clark County**
 (see `project-topo-in-game-testing`: ~30 % nodata on a Columbia-crossing
 bbox). Implications for portland2: you **will** mosaic ≥3 projects across
 the Columbia, and should **audit for nodata over land** and fill WA gaps
-from the WA DNR portal (QL2 → 1 m DTMs) or switch to the seamless **S1M**
-product. `build_heightmap.py --source 3dep` already fetches the 3 projects
-above; the WA-gap fill is the manual/extension step.
+from the WA DNR portal (QL2 → 1 m DTMs). `build_heightmap.py --source 3dep`
+already fetches the 3 projects above; the WA-gap fill is the
+manual/extension step.
+
+> **S1M is NOT an option for this bbox (verified 2026-06):** a TNM query
+> for `"Seamless 1-meter DEM (Limited Availability)"` over this bbox
+> returns **0 tiles** — the 2025+ S1M rollout hasn't reached the Portland
+> metro. So you **must** stitch the 3 project DEMs. S1M is the cleaner
+> single-source option *only where it's published*, and even then it's
+> derived from the same lidar — it won't create 1 m where none was flown.
 
 ## Plan: checking for missing data
 
