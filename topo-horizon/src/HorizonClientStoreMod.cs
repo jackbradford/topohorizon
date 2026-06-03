@@ -54,6 +54,11 @@ namespace TopoHorizon
         // chunk receive — avoids redundant flushes when the dirty bucket
         // is empty.
         private bool hasDirty;
+        // M2.9: guard so the 30 s tick listener never spawns a second
+        // flush while one is still running on the threadpool. Volatile
+        // because the Task.Run continuation clears it from a different
+        // thread than the tick listener that reads it.
+        private volatile bool flushInProgress;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
 
@@ -85,21 +90,61 @@ namespace TopoHorizon
             // nearest-first mesh budget can prioritize relevant chunks.
             api.Event.LevelFinalize += () => LoadCacheIntoStore(api);
 
-            // Periodic flush: write buffered chunks every 30 seconds.
-            // Flush also runs on LeaveWorld for clean disconnect.
+            // M2.9: periodic flush, OFF THE MAIN THREAD. The flush iterates
+            // dirty regions and does ~5 MB read + merge + ~5 MB write per
+            // region. With 100-200 dirty regions accumulating per 30 s
+            // (e.g. during walking), the previous inline flush was 1-2 s
+            // of synchronous disk I/O on the game thread -- visible to the
+            // user as "game stops responding for a second or two."
+            // Task.Run + flushInProgress guard keeps it parallel-safe:
+            // ClientLodCache.Flush takes a snapshot under its internal lock,
+            // releases the lock, then does file I/O outside. EnqueueWrite
+            // calls during the flush land in the next dirty bucket and get
+            // picked up by the next flush tick. Crash before flush
+            // completes: lose chunks written since the last flush -- they
+            // re-stream from server on next session, same as if the user
+            // disconnected mid-session.
             api.Event.RegisterGameTickListener(_ =>
             {
-                if (hasDirty)
+                if (!hasDirty || flushInProgress) return;
+                flushInProgress = true;
+                hasDirty = false;
+                System.Threading.Tasks.Task.Run(() =>
                 {
-                    int n = cache.Flush();
-                    if (n > 0) api.Logger.Notification(
-                        "[TopoHorizon] cache flushed {0} dirty regions", n);
-                    hasDirty = false;
-                }
+                    try
+                    {
+                        int n = cache.Flush();
+                        if (n > 0) api.Logger.Notification(
+                            "[TopoHorizon] cache flushed {0} dirty regions (off-thread)", n);
+                    }
+                    catch (Exception ex)
+                    {
+                        api.Logger.Error(
+                            "[TopoHorizon] cache flush failed: {0}", ex);
+                    }
+                    finally
+                    {
+                        flushInProgress = false;
+                    }
+                });
             }, 30000);
 
+            // LeaveWorld: synchronous final flush. Disconnect already
+            // produces a noticeable stall in VS (chunk unloads, save game
+            // events), so the extra second is acceptable for a clean
+            // disconnect. Also: any in-flight off-thread flush from the
+            // last tick will finish before the process actually exits
+            // because Task.Run uses ThreadPool threads.
             api.Event.LeaveWorld += () =>
             {
+                // Spin briefly if an off-thread flush is mid-write so we
+                // don't lose its work to a concurrent SaveRegion.
+                int spinMs = 0;
+                while (flushInProgress && spinMs < 2000)
+                {
+                    System.Threading.Thread.Sleep(50);
+                    spinMs += 50;
+                }
                 int n = cache?.Flush() ?? 0;
                 if (n > 0) api.Logger.Notification(
                     "[TopoHorizon] cache flushed {0} regions on LeaveWorld", n);
