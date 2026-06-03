@@ -21,8 +21,15 @@ Background: `../plan.sf-bay-world.md`, `../notes.pregen-and-trees.md`,
   central bay.
 - **CRS:** UTM 10N (EPSG:32610). **Horizontal:** 1 block = 1 m.
 - **Grid:** ≈ 35200 × 35600 px (exact from the pipeline after reprojection).
-  ~1.25 B cells → **~2.5 GB BIN**, loaded whole into RAM at server start
-  (within the int32 ~46 km² cap; confirm the box has the RAM headroom).
+  ~1.25 B cells → **~2.5 GB BIN**, loaded whole into one `short[]`.
+  > ⚠️ **OVER the loader cap.** VS's runtime has `gcAllowVeryLargeObjects`
+  > OFF → a `short[]` can't exceed **2 GiB (~1.07 B cells ≈ 32.7 km square
+  > at 1 m)**. 35.6 km (~2.5 GB) would **fail to load**. Pick one before
+  > building: **(a)** shrink the fine core to **≤ ~30 km** (≈900 M cells ≈
+  > 1.8 GB — comfortable; may clip Mt Tam's west flank, so nudge the box
+  > west if you want it), or **(b)** enable `gcAllowVeryLargeObjects` in
+  > `VintagestoryServer.runtimeconfig.json` and keep 35.6 km (test that it
+  > loads; ~2.5 GB resident). See `../topo-worldgen/limits-and-sizing.md`.
 - **Vertical:** sea level **Y110**, 1 block = 1 m. Max real terrain =
   Mt Tam 784 m → **Y894**.
 - **World height (MapSizeY): 1024** (= 32×32). Note: the fine core's real
@@ -195,8 +202,10 @@ Resolved (verified 2026-06-03):
 Still to confirm:
 1. **3DEP 1 m coverage** of the bbox (step 1) — the script queries USGS TNM;
    verify no big *land* nodata holes (water nodata is expected/masked).
-2. **RAM** — the ~2.5 GB fine heightmap loads whole into a `short[]` at
-   server start (plus VS itself); confirm box headroom.
+2. **Heightmap size cap** (blocker) — the locked 35.6 km core (~2.5 GB)
+   **exceeds the 2 GiB `short[]` cap** (≈32.7 km square at 1 m). Resolve
+   first: shrink to ≤ ~30 km, or enable `gcAllowVeryLargeObjects` (+ RAM
+   headroom for the ~2.5 GB array). See `../topo-worldgen/limits-and-sizing.md`.
 3. **Disk** — ~1.2 M pre-genned real-chunk columns (≈3× Portland) = many GB
    under `sfbay/Saves` + the LOD store.
 4. **MapSizeY 1024** assumes the fine core's max real terrain is Mt Tam

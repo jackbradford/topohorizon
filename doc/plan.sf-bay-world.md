@@ -19,13 +19,16 @@ pre-gen (see `notes.pregen-and-trees.md`).
 ## ⚠️ The scale blocker — read this first
 
 The current heightmap loader (`topo/src/Heightmap.cs`) reads the **entire**
-grid into one `short[]`: `new short[width * height]`. That caps a 1 m
-heightmap two ways:
+grid into one `short[]`: `new short[width * height]`. Caps (see
+`topo-worldgen/limits-and-sizing.md` for the full analysis):
 
-- **int32 element count**: `width*height` must be ≤ `int.MaxValue`
-  (2.147e9) or it overflows → **≈ 46 km × 46 km square at 1 m**, hard cap.
-- **RAM at startup**: 2 bytes/cell, loaded whole. Portland (20 km²,
-  20218×20087 = 406 M cells) is a **774 MB** BIN; 40 km² ≈ 3.2 GB.
+- **2 GiB single-object limit** (binding): VS's runtime has
+  `gcAllowVeryLargeObjects` **off**, so a `short[]` can't exceed ~2 GiB →
+  **~1.07 B cells ≈ 32.7 km square at 1 m** (≤ ~30 km comfortable).
+- **int32 element count** (~2.147 B cells ≈ 46 km square) is the *absolute*
+  ceiling, only reachable if very-large-objects were enabled.
+- **RAM at startup**: 2 bytes/cell, held whole. Portland (20 km²,
+  406 M cells) is a **774 MB** BIN; 30 km² ≈ 1.8 GB.
 
 The full Bay box at 1 m is **186000 × 239000 ≈ 44.4 billion cells →
 ~89 GB BIN**, which (a) overflows the int32 array index, (b) can't be
@@ -37,15 +40,16 @@ loader* at once. Pick a path:
 
 | Path | Extent | Res | Fits loader? | Pre-gen (real chunks) | Notes |
 |---|---|---|---|---|---|
-| **P1 — focused 1 m core** (recommended start) | ~30–40 km² of the core Bay | 1 m | yes (30 km ≈ 1.8 GB; 40 km ≈ 3.2 GB, near RAM edge) | ~11 h (30 km) / ~19 h (40 km) | Validates the whole pipeline end-to-end on tractable data. Won't include the far 1400 m peaks (they're at the box edges) or a full-Bay horizon. |
+| **P1 — focused 1 m core** (recommended start) | ~**≤30 km²** of the core Bay | 1 m | yes — but **≤ ~32.7 km square** (2 GiB cap); 30 km ≈ 1.8 GB safe, 40 km ≈ 3.2 GB **over the cap** | ~11 h (30 km) | Validates the whole pipeline end-to-end on tractable data. Won't include the far 1400 m peaks (they're at the box edges) or a full-Bay horizon. |
 | **P2 — coarse-wide** | full box | 8–10 m/block | yes (10 m ≈ 444 M cells, Portland-class) | days | Captures the whole Bay + peaks, **violates strict 1 m** (8–10 m horizontal detail). |
 | **P3 — re-architect loader** | full box | 1 m | needs tiled/streaming loader | ~weeks (or accept treeless LOD beyond a pre-genned core) | The real endgame if 1-m-everywhere is non-negotiable. ~89 GB DEM to acquire/build/store. |
 | **P1 + coarse-wide LOD** | 1 m core + coarse horizon | mixed | needs dual-heightmap support | core only | Fine 1 m playable core + a coarse wide heightmap (cf. the existing `topo.meta.json` @ 30 m Copernicus, 327 km extent) feeding the distant LOD. Verify/build dual-heightmap support. |
 
-**Recommendation:** do **P1** first — a ~40 km × 40 km 1 m crop centered on
-the core Bay — to prove data→heightmap→world→pre-gen→treed-LOD end to end,
-then decide P2/P3/hybrid for full extent. The 1400 m-peak / full-horizon
-goal is really a P3 (or P1+coarse-LOD) follow-up.
+**Recommendation:** do **P1** first — a **~30 km** (≤ ~32.7 km cap) 1 m
+crop centered on the core Bay — to prove
+data→heightmap→world→pre-gen→treed-LOD end to end, then decide P2/P3/hybrid
+for full extent. The 1400 m-peak / full-horizon goal is really a P3 (or
+P1+coarse-LOD) follow-up.
 
 ## Chosen direction (2026-06-03): fine core + coarse-wide horizon (P1 + coarse LOD)
 
@@ -87,6 +91,9 @@ coarse-wide `dem` horizon + the near/far seam.
   sea Y110. Max real terrain = Mt Tam 784 m → Y894, so **MapSizeY = 1024**
   (the 1400 m peaks are coarse-render-only and don't drive world height —
   cheaper than the 1600 the single-world spec implied).
+  > ⚠️ ~35.6 km ≈ 2.5 GB **exceeds the 2 GiB `short[]` cap (~32.7 km)** —
+  > shrink to ≤ ~30 km or enable `gcAllowVeryLargeObjects`. See the
+  > Phase-A checklist + `topo-worldgen/limits-and-sizing.md`.
 - **Coarse horizon** (Phase B): full outer box (S 36.40 / N 38.55 /
   W −123.43 / E −121.33) at **10 m** (~888 MB), via the `dem` path — no
   pre-gen. Shares UTM 10N + world anchor with the fine core.
