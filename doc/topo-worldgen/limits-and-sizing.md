@@ -43,7 +43,8 @@ ceiling.** Bigger needs one of:
 - enabling `gcAllowVeryLargeObjects` in `VintagestoryServer.runtimeconfig.json`
   (buys up to the ~46 km int32 cap + the RAM to back it), or
 - **re-architecting** the loader to tile / memory-map the grid (lazy
-  per-region reads instead of one `short[]`).
+  per-region reads instead of one `short[]`) — the path to 100 km/side;
+  see [scaling-beyond-30km.md](scaling-beyond-30km.md).
 
 > ⚠️ This supersedes earlier notes that cited ~46 km. The **2 GiB object
 > cap (~32.7 km square at 1 m)** is the real limit. In particular the

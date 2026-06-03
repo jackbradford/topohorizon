@@ -16,6 +16,9 @@ derived from 1 m lidar.
 - **[dem-data-sources.md](dem-data-sources.md)** — where to get real-world
   1 m DEM data (national + CA / OR / WA / MA), and how `build_heightmap.py`
   fetches it.
+- **[scaling-beyond-30km.md](scaling-beyond-30km.md)** — how to push past
+  the ~30 km (1 m) cap to e.g. 100 km/side: what's inherent vs. our
+  implementation, the memory-map fix, and the (minimal) LOD-side impact.
 
 Related: `../plan.sf-bay-world.md`, `../sf-bay-world/`,
 `../notes.lod-ring-peek-pipeline.md` (LOD side),
