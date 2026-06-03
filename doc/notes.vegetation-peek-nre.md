@@ -4,8 +4,15 @@
 "lag when traveling far into un-pregenerated terrain" tail of
 `notes.lag-and-close-lod.md` (issue 1). The server-tick lag itself was
 fixed (off-lock store I/O); this is the *remaining* new-terrain cost and
-a correctness bug in the LOD peek path. No fix applied yet — user chose
-to document and decide later.
+a correctness bug in the LOD peek path.
+
+**Update 2026-06-02: Option A implemented** as a reversible config knob.
+`HorizonConfig.LodPeekPass` (default `Terrain`) now controls the peek
+pass; default Terrain eliminates the NRE and ~halves peek cost while
+keeping surface colours (GenBlockLayers is pass 1). The "sky-band"
+trade-off is being evaluated in-game; synthetic canopy (option below)
+remains the follow-up if it's unacceptable. Flip `LodPeekPass=Vegetation`
+to A/B. See *Implemented* section below.
 
 ## Symptom
 
@@ -82,7 +89,27 @@ meant to add.
 
 **Leaning:** A (or A+canopy) is the only option that improves the lag
 *and* removes the NRE; B is purely a correctness/log-spam fix and
-doesn't help (may hurt) performance. Decision deferred.
+doesn't help (may hurt) performance.
+
+## Implemented (2026-06-02): Option A, reversible
+
+`HorizonConfig.LodPeekPass` (string; `Terrain` | `TerrainFeatures` |
+`Vegetation`, default **Terrain**) parsed at server startup
+(`HorizonServerMod`, fallback Terrain + warn) and used as the peek's
+`UntilPass` in `IssuePeek`. Verified pass roles by decompile:
+`GenBlockLayers` (surface soil/grass/sand) = pass 1 (Terrain), so Terrain
+LOD is coloured; `GenVegetationAndPatches` (trees + patches, the NRE) =
+pass 3 (Vegetation). So Terrain keeps colour, drops trees, no NRE.
+
+Caveats:
+- Only **newly-peeked** chunks use the new pass. Existing stored LOD was
+  generated under Vegetation (has trees), so until re-peeked
+  (`/topohorizon repeek <radius>`) there's a height seam at the
+  visited/unvisited boundary.
+- Synthetic canopy (option A+canopy) is the open follow-up *iff* the
+  sky-band proves too visible — and it needs the climate-null question
+  answered (forest density also comes from climate, which is null in the
+  peek), so it isn't a free win.
 
 ## Evidence / repro
 
