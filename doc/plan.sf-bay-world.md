@@ -47,6 +47,42 @@ the core Bay — to prove data→heightmap→world→pre-gen→treed-LOD end to 
 then decide P2/P3/hybrid for full extent. The 1400 m-peak / full-horizon
 goal is really a P3 (or P1+coarse-LOD) follow-up.
 
+## Chosen direction (2026-06-03): fine core + coarse-wide horizon (P1 + coarse LOD)
+
+User specified an inner box for "1 m where it matters":
+N 38.02, S 37.09, W −122.81, E −121.77 ≈ **91 km (E-W) × 104 km (N-S)**.
+That is **still too big** to be a single 1 m heightmap: ~9.5 B cells →
+int32 overflow, ~19 GB BIN, ~4.6 days real-chunk pre-gen. So reframe the
+layers:
+
+- **Coarse-wide = the horizon (what you see).** A coarse heightmap (e.g.
+  10 m) over the inner box is ~9140×10360 ≈ **95 M cells / ~190 MB** —
+  trivial; could even cover the full 186×239 km outer box and still be
+  small (~10 m: ~444 M cells). Renders via the existing **`DataSource=
+  "dem"`** path: a mesh built **straight from the heightmap** — no peek,
+  no real chunks, no pre-gen, **no NRE**. Effectively free, whole-Bay
+  backdrop.
+- **Fine 1 m = the playable core (where you walk).** A smaller ~20–40 km
+  region *inside* the inner box. Fits the loader; voxel LOD + pre-genned
+  real chunks → treed. Pre-gen ~5 h (20 km) … ~19 h (40 km), not days.
+
+**You pre-gen only the small fine core; the coarse horizon needs no
+worldgen at all.** That's the "run faster" win.
+
+**New work this requires** (beyond P1):
+- Run **near-voxel + far-dem simultaneously** with an aligned seam — the
+  mod currently selects a *single* `DataSource`. Need fine-voxel-near +
+  coarse-dem-far co-rendering, both sharing world origin + vertical
+  mapping so the seam lines up.
+- **Dual-heightmap** support (fine + coarse loaded together).
+- A tiled/streaming loader (P3) is only needed if the *fine* core later
+  needs to exceed ~40 km.
+
+**Phasing:** Phase A = fine 1 m core (P1) end-to-end. Phase B = add the
+coarse-wide `dem` horizon + the near/far seam. Open: exact fine-core
+center/size (default ~30 km, central Bay) and coarse extent (inner box vs
+full outer box) + coarse resolution (10 m suggested).
+
 ## Heightmap build (VTOP v2)
 
 Format the loader expects (`Heightmap.cs`): `"VTOP"` magic + uint32
