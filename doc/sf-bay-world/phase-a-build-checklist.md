@@ -61,6 +61,25 @@ Background: `../plan.sf-bay-world.md`, `../notes.pregen-and-trees.md`,
 
 ## 2. Build the fine heightmap (`pipeline/build_heightmap.py`)
 
+**Verified command** (the script supports `--source 3dep` → USGS TNM 1 m,
+reprojects to UTM, runs an OSM water mask by default, and emits
+`{name}.png` + `{name}.bin` (VTOP v2 int16) + `{name}.meta.json`):
+```
+pipeline/.venv/bin/python pipeline/build_heightmap.py \
+    --bbox 37.69,-122.62,38.01,-122.22 \   # south,west,north,east (WGS84)
+    --source 3dep \
+    --block-size 1 \                       # horizontal m/block
+    --vertical-block-size 1 \              # vertical m/block (meta meters_per_block)
+    --sea-level-block 110 \
+    --utm-zone 10 \
+    --name sfbay \
+    --output-dir /home/dev/.config/vs-worlds/sfbay/Heightmaps
+```
+Do **not** pass `--skip-water-mask` (we want the bay as water). Leave
+`--anchor-world-x/z` at 0 — the world origin is applied via the mod
+config override (step 3), matching how Portland works (its meta origin is
+(0,0); `topo.json worldOriginXOverride` carries the real value).
+
 - [ ] Reproject tiles → UTM 10N, mosaic, resample to **1 m**, crop to bbox.
 - [ ] **Water mask:** set bay/ocean cells **negative** (below-sea bed) so
       they read as water, not flat land at Y110.
@@ -125,11 +144,26 @@ the heightmap so its **center** lands there:
 
 ## 7. Pre-gen real chunks (the treed core)
 
-- [ ] Pre-generate real chunks over the fine core with VS `/wgen`
-      (full-context worldgen → real trees, `Done`, saved; **no NRE**).
-      ⚠️ Confirm the exact `/wgen` area/region subcommand + syntax first
-      (e.g. `genr <radius>` around a position, or a chunk-range form).
-- [ ] Budget: ~1.2 M chunk columns ÷ ~23/s ≈ **~14 h** — run unattended.
+**Verified command — from the SERVER CONSOLE:**
+```
+/wgen pregen 557
+```
+- `/wgen pregen <chunk_range>` (`OptionalInt`, **no 50-cap** unlike the
+  `regen*` subcommands) pre-generates a `(2·range+1)²` chunk square. **From
+  the console** it centers on **world center = `MapSizeX/32/2`** — which is
+  chunk (16000,16000) = block (512000,512000) at the default `MapSizeX`
+  (1024000) = our fine-core center. So keep `MapSizeX/Z` at default (step 4)
+  or the pregen center drifts off the core.
+- `range = ceil(max(width_px,height_px) / 2 / 32)`. For ~35600 px →
+  ⌈35600/64⌉ = **557** (covers the core; the few edge chunks beyond the
+  heightmap are nodata=sea, harmless).
+- It uses real `LoadChunkColumn` → full-context gen → **trees, `Done`,
+  saved, no NRE**, and **self-throttles** (`LoadColumnsSlow`: ~200 columns
+  per wave, waits while `CurrentGeneratingChunkCount ≥ 10`). Monitor with
+  **`/debug chunk queue`**.
+- [ ] Budget: ~1.2 M chunk columns ÷ ~20–25/s ≈ **~14 h** — run unattended.
+      Note the **disk** cost: ~1.2 M saved real-chunk columns (≈3× Portland's
+      store) — many GB.
 
 ## 8. Build treed LOD over the core
 
@@ -152,12 +186,20 @@ the heightmap so its **center** lands there:
 
 ## Flags / confirm-before-running
 
-1. **`/wgen` area-pregen syntax** — confirm the exact command for a bounded
-   region (step 7).
-2. **RAM** — the ~2.5 GB fine heightmap loads whole at startup; confirm headroom.
-3. **3DEP 1 m coverage** of the bbox (step 1) — no big land nodata holes.
-4. **`pipeline/build_heightmap.py`** — confirm it's present and runs (it
-   built Portland); adjust bbox/CRS args for sfbay.
-5. **MapSizeY 1024** assumes the fine core's max real terrain is Mt Tam
-   (784 m → Y894). If the core is ever moved to include higher real
-   terrain, raise it (multiple of 32).
+Resolved (verified 2026-06-03):
+- ✓ **`pipeline/build_heightmap.py`** present; `--source 3dep` path + exact
+  command confirmed (step 2). Emits `.png` + `.bin` (VTOP v2) + `.meta.json`.
+- ✓ **`/wgen pregen <range>`** confirmed; console-centers on world center,
+  uncapped range, self-throttling, real-gen (trees, no NRE) (step 7).
+
+Still to confirm:
+1. **3DEP 1 m coverage** of the bbox (step 1) — the script queries USGS TNM;
+   verify no big *land* nodata holes (water nodata is expected/masked).
+2. **RAM** — the ~2.5 GB fine heightmap loads whole into a `short[]` at
+   server start (plus VS itself); confirm box headroom.
+3. **Disk** — ~1.2 M pre-genned real-chunk columns (≈3× Portland) = many GB
+   under `sfbay/Saves` + the LOD store.
+4. **MapSizeY 1024** assumes the fine core's max real terrain is Mt Tam
+   (784 m → Y894). If the core ever moves to include higher real terrain,
+   raise it (multiple of 32). And **keep `MapSizeX/Z` default** so console
+   `/wgen pregen` centers on the core (step 7).
