@@ -265,6 +265,9 @@ have to re-derive:
   (dead end — see the postscript for why).
 - `doc/notes.missing-terrain.md` — the structural cuboid-vs-continuous
   problem behind the visible "vertical cliff" at the LOD seam.
+- `doc/notes.lag-and-close-lod.md` — heap-K O(N) lag on long walks +
+  LOD-on-top-of-real artifact at close range; option matrices and
+  combined recommendation for the M2.9 round.
 - `doc/pregen-throughput.md` — why pregen runs at ~3 c/s and the levers
   to push it higher.
 - `doc/lod-overlap-plan.md` — deferred fix for the disc-edge fog gap;
