@@ -9,10 +9,14 @@ What constrains how large a world `topo` can generate (especially at
   grid in one `short[]`, and VS's runtime does **not** enable
   `gcAllowVeryLargeObjects` → the 2 GiB single-object limit applies →
   **≈ 1.07 billion cells ≈ 32.7 km × 32.7 km at 1 m.** Stay meaningfully
-  under it (≤ ~30 km square ≈ 900 M cells ≈ 1.8 GB) for safety.
+  under it (≤ ~30 km × 30 km ≈ 900 M cells ≈ 1.8 GB) for safety.
+  > **Convention:** "**N km square**" / "**N × N km**" means N km *on each
+  > side* (area N² km²). The cap is on **total cells = width × height**
+  > (≈1.07 B at 1 m), independent of shape — so a rectangle like 20 km ×
+  > 50 km (1.0 B cells) is equally valid.
 - **Generation time** (pre-genning real chunks) ≈ `chunk_columns / R`,
-  with `R ≈ 20–25 columns/s` (worldgen-bound on this box). A 30 km² 1 m
-  world ≈ **~11 h**.
+  with `R ≈ 20–25 columns/s` (worldgen-bound on this box). A 30 km × 30 km
+  1 m world ≈ **~11 h**.
 - **World height** must exceed the tallest column or peaks clamp flat.
 - **`searchRadius`** must grow with the map (≈ half the larger dimension).
 
@@ -108,8 +112,8 @@ analysis; real `/wgen` gen is in the same ballpark.)
 | 46 × 46 km | 2.1 B | 4.2 GB | 2.07 M | ~25 h | ✗ (int32 edge; needs VLO) |
 
 Notes:
-- **Disk:** each pre-genned column is `MapSizeY/32` sub-chunks; a 30 km²
-  core ≈ 879 k columns ≈ ~2× Portland's stored set → many GB under
+- **Disk:** each pre-genned column is `MapSizeY/32` sub-chunks; a
+  30 km × 30 km core ≈ 879 k columns ≈ ~2× Portland's stored set → many GB under
   `Saves/` + the LOD store. Budget disk accordingly.
 - **You only pre-gen where you want real chunks** (treed terrain you walk
   in). Distant terrain can be coarse LOD via the `dem` path with **no**

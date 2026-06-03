@@ -27,8 +27,8 @@ grid into one `short[]`: `new short[width * height]`. Caps (see
   **~1.07 B cells ≈ 32.7 km square at 1 m** (≤ ~30 km comfortable).
 - **int32 element count** (~2.147 B cells ≈ 46 km square) is the *absolute*
   ceiling, only reachable if very-large-objects were enabled.
-- **RAM at startup**: 2 bytes/cell, held whole. Portland (20 km²,
-  406 M cells) is a **774 MB** BIN; 30 km² ≈ 1.8 GB.
+- **RAM at startup**: 2 bytes/cell, held whole. Portland (20 km × 20 km,
+  406 M cells) is a **774 MB** BIN; 30 km × 30 km ≈ 1.8 GB.
 
 The full Bay box at 1 m is **186000 × 239000 ≈ 44.4 billion cells →
 ~89 GB BIN**, which (a) overflows the int32 array index, (b) can't be
@@ -40,7 +40,7 @@ loader* at once. Pick a path:
 
 | Path | Extent | Res | Fits loader? | Pre-gen (real chunks) | Notes |
 |---|---|---|---|---|---|
-| **P1 — focused 1 m core** (recommended start) | ~**≤30 km²** of the core Bay | 1 m | yes — but **≤ ~32.7 km square** (2 GiB cap); 30 km ≈ 1.8 GB safe, 40 km ≈ 3.2 GB **over the cap** | ~11 h (30 km) | Validates the whole pipeline end-to-end on tractable data. Won't include the far 1400 m peaks (they're at the box edges) or a full-Bay horizon. |
+| **P1 — focused 1 m core** (recommended start) | ~**≤30 × 30 km** of the core Bay | 1 m | yes — but **≤ ~32.7 km square** (2 GiB cap); 30 km ≈ 1.8 GB safe, 40 km ≈ 3.2 GB **over the cap** | ~11 h (30 km) | Validates the whole pipeline end-to-end on tractable data. Won't include the far 1400 m peaks (they're at the box edges) or a full-Bay horizon. |
 | **P2 — coarse-wide** | full box | 8–10 m/block | yes (10 m ≈ 444 M cells, Portland-class) | days | Captures the whole Bay + peaks, **violates strict 1 m** (8–10 m horizontal detail). |
 | **P3 — re-architect loader** | full box | 1 m | needs tiled/streaming loader | ~weeks (or accept treeless LOD beyond a pre-genned core) | The real endgame if 1-m-everywhere is non-negotiable. ~89 GB DEM to acquire/build/store. |
 | **P1 + coarse-wide LOD** | 1 m core + coarse horizon | mixed | needs dual-heightmap support | core only | Fine 1 m playable core + a coarse wide heightmap (cf. the existing `topo.meta.json` @ 30 m Copernicus, 327 km extent) feeding the distant LOD. Verify/build dual-heightmap support. |
