@@ -104,11 +104,19 @@ projects** (all UTM/NAVD88) — so 1 m coverage exists across the whole metro,
   (Camas/Battle Ground), **but partial** there (~30 % nodata on a
   Columbia-crossing bbox, per `project-topo-in-game-testing`).
 
-So **Camas/Battle Ground does have 1 m data** (via the WA QL2 project),
-just with likely holes. `build_heightmap.py --source 3dep` fetches all 3.
-**Plan:** audit the build for nodata over land (it encodes to 0 = flat
-sea level — visible in the `.png`); fill WA gaps from the **WA DNR Lidar
-Portal** (`lidarportal.dnr.wa.gov`, QL2 → 1 m DTMs). **The seamless S1M
-product does NOT cover this bbox yet** (TNM query → 0 tiles, verified
-2026-06), so it's not an option for portland2 — we stitch the 3 projects.
+So **Camas/Battle Ground does have 1 m data**. In fact a WA-only (north-of-
+Columbia) TNM query returns **37 tiles from 3–4 projects** — the WA FEMA
+QL2 *plus* the OR metro collections spilling across the Columbia — so the
+WA side is better-covered than "partial QL2" implies; the most plausible
+residual gap is the far-northern edge (Battle Ground / rural N Clark Co.).
+`build_heightmap.py --source 3dep` fetches all of these.
+
+**Fill hierarchy for any holes** (there is no *true* no-data — the 10 m
+1/3 arc-second DEM blankets CONUS; a 1 m gap only renders *flat* if left
+as nodata=0):
+1. **WA DNR Lidar Portal** — a **separate, 4th source** (WA Geological
+   Survey; *not* fetched by `--source 3dep`), Clark County ~**1 m** QL2.
+2. **10 m fallback** for genuine gaps (smooth, not flat).
+
+**S1M is NOT an option** (TNM → 0 tiles for this bbox, verified 2026-06).
 Details + sources: `../topo-worldgen/dem-data-sources.md`.

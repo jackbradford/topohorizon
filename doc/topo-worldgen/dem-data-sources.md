@@ -95,8 +95,22 @@ manual/extension step.
    over expected land). *Worth adding to the pipeline:* a `--coverage-report`
    that prints nodata % and a coverage mask PNG, so gaps are caught before
    a 27 h pre-gen rather than in-game.
-3. **Fill:** add WA DNR / S1M tiles to the pipeline cache for the gap
-   regions, or fall back to Copernicus 30 m to at least avoid flat-at-sea.
+3. **Fill (hierarchy):** there is no *true* no-data — the seamless **1/3
+   arc-second (~10 m) DEM covers 100 % of CONUS**, so a 1 m gap only renders
+   **flat** if left as nodata=0. Backfill order:
+   a. **WA DNR portal** 1 m DTMs — a **separate source** from 3DEP (WA
+      Geological Survey; not fetched by `--source 3dep`). Clark County is
+      ~1 m QL2. Adds coverage only where WA DNR has a collection TNM
+      doesn't (it largely mirrors the same FEMA QL2 lidar).
+   b. **10 m 1/3 arc-second DEM** (or Copernicus 30 m) for *genuine* gaps
+      where no 1 m lidar was flown — smooth/coarse, **not** flat.
+
+> **Coverage note (portland2 bbox, verified 2026-06):** the WA (north-of-
+> Columbia) strip returns **37 1 m tiles from 3–4 projects** — the WA FEMA
+> QL2 *plus* the Oregon metro collections spilling across the Columbia
+> (Portland-metro lidar is bi-state) — so it's better-covered than "partial
+> QL2" implies. Most plausible residual 1 m gap: the far-northern edge
+> (Battle Ground / rural N Clark County). Confirm with the post-build audit.
 
 ## Practical checklist before building a 1 m world
 
