@@ -4,19 +4,18 @@ Executable steps to stand up portland2 (params + rationale in
 [README.md](README.md)). Order matters: **Phase 0 (mmap) is a hard
 prerequisite** — the world can't load without it.
 
-## Phase 0 — memory-map the heightmap loader (REQUIRED)
+## Phase 0 — memory-map the heightmap loader (REQUIRED) — ✅ DONE (2026-06, commit 1e6fa8c)
 
-- [ ] Implement mmap in `topo/src/Heightmap.cs`: replace the whole-grid
-      `new short[width*height]` read with a `MemoryMappedFile` +
-      `MemoryMappedViewAccessor`; expose `short GetMetersAtPixel(int px,
-      int pz)` reading int16 at byte offset `16 + 2*((long)pz*Width + px)`.
-      Use **`long`** throughout (the index overflows int at this size).
-- [ ] Update `topo/src/TopoFeature.cs` (~line 53) to call
-      `map.GetMetersAtPixel(px,pz)` instead of `map.Data[pz*Width+px]`.
-- [ ] **Parity test on existing `portland`** (array-loadable): same terrain
-      via mmap as before. Then `dotnet build` the topo mod.
+- [x] mmap in `topo/src/Heightmap.cs`: `MemoryMappedFile` +
+      `MemoryMappedViewAccessor`; `GetMetersAtPixel` reads int16 at
+      `16 + 2*((long)pz*Width + px)` (long throughout). No more `short[]`.
+- [x] `topo/src/TopoFeature.cs` reads via `GetMetersAtPixel` (Data[] removed).
+- [x] **Parity verified** with the standalone, VS-free harness
+      `topo/tools/HeightmapParity` (diffs mmap vs whole-array read
+      cell-by-cell): **PARITY OK on portland.bin** — all 406,118,966 cells
+      match, checksums equal, out-of-range returns 0. Topo mod builds clean.
 - [ ] (Defer unless needed) tile `TopoFeature` if `searchRadius ~25000`
-      hurts IWRW spawn-find.
+      hurts IWRW spawn-find — evaluate when portland2 first runs.
 
 ## Phase 1 — acquire DEM
 

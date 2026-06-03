@@ -47,7 +47,14 @@ for most of the area.
 
 Most "I want a huge map" goals are case 1.
 
-## The fix (for case 2): memory-map the heightmap
+## The fix (for case 2): memory-map the heightmap — ✅ IMPLEMENTED (2026-06, commit 1e6fa8c)
+
+`topo/src/Heightmap.cs` now memory-maps the `.bin` read-only and reads each
+cell via `GetMetersAtPixel` at a long byte offset (no more whole-grid
+`short[]`); `TopoFeature` reads through it. Parity-verified against the old
+whole-array read on portland.bin (all 406 M cells match) via the
+standalone `topo/tools/HeightmapParity` harness. So the 2 GiB / int32 / RAM
+caps are gone — the 1 m extent ceiling is now **disk**. Original plan below.
 
 The clean, contained change — not a rewrite:
 

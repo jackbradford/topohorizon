@@ -58,7 +58,14 @@ Columbia.
   `lodNearCutoffBlocks:400`, `lodMaxPendingPerPlayer:30000`,
   `lodChunkRadius:256`. **No coarse-wide / dem layer** in portland2.
 
-## ⚠️ Phase 0 prerequisite: memory-map the heightmap (REQUIRED)
+## Phase 0 prerequisite: memory-map the heightmap — ✅ DONE (2026-06, commit 1e6fa8c)
+
+**Implemented and parity-verified.** `topo/src/Heightmap.cs` now memory-maps
+the `.bin` (long-offset `GetMetersAtPixel`); `TopoFeature` reads through it.
+The standalone `topo/tools/HeightmapParity` harness confirmed the mmap reader
+matches the old whole-array read for every cell of portland.bin
+(406,118,966 cells, checksums equal). So the loader can now handle
+portland2-scale maps. Original rationale below.
 
 At ~2.28 B cells, portland2 **exceeds the int32 array cap (2.147 B)** —
 the current `Heightmap.Load` (`new short[width*height]`) would int-overflow
