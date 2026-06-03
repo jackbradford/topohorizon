@@ -463,6 +463,44 @@ def _to_int16(array: np.ndarray, nodata: int = 0) -> np.ndarray:
     return np.clip(arr, -32768, 32767).astype(np.int16)
 
 
+def report_and_preview(array: np.ndarray, out_dir: Path, name: str,
+                       preview_px: int = 2000):
+    """
+    Coverage report + a small downsampled RGB preview so the map can be
+    eyeballed BEFORE the long pre-gen. nodata (NaN / out-of-Earth sentinels)
+    encodes to 0 = flat sea level, so it's worth knowing how much there is
+    and where. Preview: land = grayscale by elevation, water (negative bed)
+    = blue, nodata = red (coverage holes jump out).
+    """
+    h, w = array.shape
+    total = h * w
+    nodata = np.isnan(array) | (array < -500) | (array > 10000)
+    nd = int(nodata.sum())
+    print(f"coverage: {total - nd:,}/{total:,} cells have data "
+          f"({100.0 * (total - nd) / total:.2f}%);  "
+          f"nodata->flat-sea-level: {nd:,} ({100.0 * nd / total:.2f}%)",
+          flush=True)
+
+    step = max(1, max(h, w) // preview_px)
+    sub = array[::step, ::step]
+    sh, sw = sub.shape
+    nd_s = np.isnan(sub) | (sub < -500) | (sub > 10000)
+    water_s = (~nd_s) & (sub < 0)
+    land_s = (~nd_s) & (sub >= 0)
+
+    rgb = np.zeros((sh, sw, 3), dtype=np.uint8)
+    if land_s.any():
+        lmax = max(1.0, float(sub[land_s].max()))
+        vals = np.clip(40 + 215 * (sub[land_s] / lmax), 40, 255).astype(np.uint8)
+        rgb[land_s] = np.stack([vals] * 3, axis=-1)
+    rgb[water_s] = (40, 90, 200)   # blue water
+    rgb[nd_s] = (220, 40, 40)      # red = nodata / coverage holes
+    prev = out_dir / f"{name}_preview.png"
+    Image.fromarray(rgb).save(prev, "PNG", optimize=True)
+    print(f"wrote preview: {prev}  ({sw}x{sh}px, 1px~{step} m; "
+          f"land=grey water=blue nodata=red)", flush=True)
+
+
 def encode_png(array: np.ndarray, dst_path: Path, nodata: int = 0):
     """
     Encode meters → uint16 PNG for human inspection (QGIS, GIMP). The PNG is
@@ -636,6 +674,9 @@ def main(argv=None):
 
     if not args.skip_water_mask:
         apply_water_mask(array, dst_transform, dst_crs, args.bbox)
+
+    # Coverage report + downsampled preview (eyeball before the long pre-gen).
+    report_and_preview(array, out_dir, args.name)
 
     png_path = out_dir / f"{args.name}.png"
     bin_path = out_dir / f"{args.name}.bin"

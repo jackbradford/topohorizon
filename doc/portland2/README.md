@@ -97,12 +97,28 @@ What the topo mod does vs. what's VS-config (decide at world creation,
 Phase 3+ — none of it blocks the heightmap build):
 
 - **Water — handled by topo, no new code.** `build_heightmap.py`'s OSM
-  water mask carves water bodies as *negative* elevation (below-sea beds);
-  `TopoFeature.GetColumnLayers` floods water up to `floodLevelBlock =
-  seaLevelBlock + FloodLevelBlockOffset` (110 + 5 = **Y115**) on low
-  columns. Real 0 m → **Y110**; the +5 captures lidar river/lake surfaces
-  (which sit a few m above datum). Inland map (no ocean). Set
-  `FloodLevelBlockOffset: 0` for water exactly at Y110.
+  water mask overrides water cells with an *absolute negative* bed
+  (below-sea, < Y110); `TopoFeature.GetColumnLayers` floods **any** column
+  whose top is `< floodLevelBlock = seaLevelBlock + FloodLevelBlockOffset`
+  (110 + 5 = **Y115**) up to that level. Real 0 m → **Y110**.
+  - **Why +5, and the trade-off:** the margin floods water the OSM mask
+    *missed* and water whose **lidar surface** sits a few m above the 0 m
+    datum (lidar returns the water *surface*, ~+2–3 m) — without it those
+    render as dry flat "humps." **Cost:** it also floods genuinely-dry land
+    between 0–5 m (Y110–115). So it's a trade, not an accuracy win:
+    - offset **0** → water exactly at the datum, low dry land preserved, but
+      un-masked/surface-above-datum water shows as dry patches (best for a
+      *coastal/true-sea-level* world);
+    - offset **+5** → catches more water, but submerges a thin 0–5 m dry band.
+    The genuinely-accurate fix is per-water-body hydro-flattening (flood each
+    body to *its own* surface) — a future pipeline refinement.
+  - **For portland2:** the big rivers (Columbia/Willamette) are well-mapped
+    in OSM → carved negative → correct at any offset; the offset only swings
+    minor stuff. **Tune `FloodLevelBlockOffset` from the build preview**
+    (the `{name}_preview.png` shows water vs. dry land) and **settle it
+    before the ~27 h pre-gen** — it's applied at worldgen time, so changing
+    it later needs regen. Default 5 errs toward "no dry water patches";
+    drop to ~2 (or 0) to preserve more low dry land.
 - **⚠️ VS's own sea level scales with height:** `TerraGenConfig.seaLevel =
   (int)(0.431 × MapSizeY)` (verified in VS GenMaps). So VS sea level is
   ~441 at MapSizeY 1024, ~359 at 832 — **never 110**. The topo feature
