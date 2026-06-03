@@ -79,9 +79,19 @@ worldgen at all.** That's the "run faster" win.
   needs to exceed ~40 km.
 
 **Phasing:** Phase A = fine 1 m core (P1) end-to-end. Phase B = add the
-coarse-wide `dem` horizon + the near/far seam. Open: exact fine-core
-center/size (default ~30 km, central Bay) and coarse extent (inner box vs
-full outer box) + coarse resolution (10 m suggested).
+coarse-wide `dem` horizon + the near/far seam.
+
+**Locked (2026-06-03):**
+- **Fine core** (Phase A): WGS84 S 37.69 / N 38.01 / W −122.62 / E −122.22
+  (~35.6 × 35.2 km; SF + Golden Gate + Marin/Mt Tam + East Bay). 1 m,
+  sea Y110. Max real terrain = Mt Tam 784 m → Y894, so **MapSizeY = 1024**
+  (the 1400 m peaks are coarse-render-only and don't drive world height —
+  cheaper than the 1600 the single-world spec implied).
+- **Coarse horizon** (Phase B): full outer box (S 36.40 / N 38.55 /
+  W −123.43 / E −121.33) at **10 m** (~888 MB), via the `dem` path — no
+  pre-gen. Shares UTM 10N + world anchor with the fine core.
+
+Full Phase-A build steps: **`doc/sf-bay-world/phase-a-build-checklist.md`**.
 
 ## Heightmap build (VTOP v2)
 
