@@ -46,6 +46,17 @@ namespace RealisticWorlds.Topo
                 config.WorldOriginXOverride ?? map.WorldOriginX,
                 config.WorldOriginZOverride ?? map.WorldOriginZ);
 
+            // Force VS's internal sea level to our real sea level. VS derives
+            // seaLevel = 0.431*MapSizeY (~427 at MapSizeY 992), but our terrain
+            // sits at sea Y110 — so without this, climate/altitude-temp, block
+            // layers, deposits and vegetation all reference the wrong datum and
+            // the map reads ~10C too warm with mis-placed flora/deposits. The
+            // core applies this in CustomGenTerra.InitWorldGen (before the later
+            // passes read seaLevel).
+            int topoSea = config.SeaLevelBlockOverride ?? map.SeaLevelBlock;
+            RealisticWorlds.CustomGenTerra.SeaLevelOverride = topoSea;
+            api.Logger.Notification("[IWRWTopo] requesting sea-level override -> {0}", topoSea);
+
             var factory = new TopoFactory(api, config, map);
 
             FeatureSpawnRegistry.Register("topo", factory,
