@@ -589,6 +589,166 @@ def write_meta(meta_path: Path, *, name: str, width: int, height: int,
     print(f"wrote meta: {meta_path}", flush=True)
 
 
+# --- Streaming (out-of-core) build --------------------------------------
+
+def build_vrt(paths, vrt_path: Path) -> Path:
+    """
+    Build a GDAL VRT over the source tiles — a virtual mosaic, no array in
+    RAM (vs rio_merge, which materializes the whole mosaic). Reproject then
+    reads tiles lazily through it. Tiles arrive newest-first; we list them
+    oldest-first so the newest ends up on top and its nodata lets older tiles
+    fill gaps — matching rio_merge(method='first', newest-first).
+    """
+    import subprocess
+    ordered = list(reversed(list(paths)))
+    listfile = vrt_path.with_suffix(".vrt.txt")
+    listfile.write_text("\n".join(str(p) for p in ordered))
+    print(f"building VRT over {len(ordered)} tiles -> {vrt_path.name}", flush=True)
+    subprocess.run(
+        ["gdalbuildvrt", "-overwrite",
+         "-input_file_list", str(listfile), str(vrt_path)],
+        check=True, capture_output=True, text=True,
+    )
+    listfile.unlink(missing_ok=True)
+    return vrt_path
+
+
+def compute_dst_grid(bbox_latlon, block_size_m: int, utm_zone: int):
+    """Destination grid geometry only (no allocation). Mirrors reproject_to_blocks."""
+    south, west, north, east = bbox_latlon
+    dst_crs = f"EPSG:{32600 + utm_zone}"
+    utm_w, utm_s, utm_e, utm_n = transform_bounds(
+        "EPSG:4326", dst_crs, west, south, east, north, densify_pts=21)
+    utm_w = math.floor(utm_w / block_size_m) * block_size_m
+    utm_s = math.floor(utm_s / block_size_m) * block_size_m
+    utm_e = math.ceil(utm_e / block_size_m) * block_size_m
+    utm_n = math.ceil(utm_n / block_size_m) * block_size_m
+    width = int((utm_e - utm_w) / block_size_m)
+    height = int((utm_n - utm_s) / block_size_m)
+    dst_transform = Affine(block_size_m, 0, utm_w, 0, -block_size_m, utm_n)
+    return width, height, (utm_w, utm_s, utm_e, utm_n), dst_transform, dst_crs
+
+
+def prepare_water_by_depth(bbox_latlon, dst_crs):
+    """Fetch OSM water once + project to UTM, grouped by bed depth."""
+    from rasterio.warp import transform_geom
+    from shapely.geometry import shape as shp_from_geo
+    south, west, north, east = bbox_latlon
+    features = fetch_water_features(south, west, north, east)
+    if not features:
+        print("  no water features found; mask skipped", flush=True)
+        return {}
+    by_depth: dict[int, list] = {}
+    for depth, geom, tags in features:
+        utm_geom = transform_geom("EPSG:4326", dst_crs, geom.__geo_interface__)
+        if utm_geom["type"] == "LineString":
+            line = shp_from_geo(utm_geom)
+            utm_geom = line.buffer(_width_for_tags(tags) / 2.0).__geo_interface__
+        by_depth.setdefault(depth, []).append(utm_geom)
+    return by_depth
+
+
+def apply_water_to_band(band, band_transform, by_depth) -> int:
+    """Rasterize the prepared water geoms into one band (deep last). In place."""
+    from rasterio.features import rasterize
+    h, w = band.shape
+    masked = 0
+    for depth in sorted(by_depth.keys(), reverse=True):
+        mask = rasterize(by_depth[depth], out_shape=(h, w), transform=band_transform,
+                         fill=0, default_value=1, dtype=np.uint8)
+        sel = mask == 1
+        n = int(sel.sum())
+        if n:
+            band[sel] = depth
+            masked += n
+    return masked
+
+
+def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
+                    bin_path: Path, preview_path: Path, band_rows: int,
+                    preview_px: int = 2000):
+    """
+    Out-of-core build: process the grid in horizontal row-bands — reproject
+    (lazily from the VRT) + water-mask + int16, appending each band's rows to
+    the .bin. RAM is bounded by one band (~band_rows x width), independent of
+    total map size. Each band reprojects with the global dst_transform shifted
+    down by r0 rows, so bands stitch seamlessly (reproject samples the source
+    per dst pixel — no dst-neighbor dependency, no halo needed). Returns
+    (width, height, utm_bounds).
+    """
+    width, height, utm_bounds, _dt, dst_crs = compute_dst_grid(
+        bbox_latlon, block_size_m, utm_zone)
+    utm_w, utm_s, utm_e, utm_n = utm_bounds
+    print(f"output: {width} x {height} blocks @ {block_size_m} m/block "
+          f"(~{width*block_size_m/1000:.0f} x {height*block_size_m/1000:.0f} km); "
+          f"streaming in {band_rows}-row bands", flush=True)
+
+    step = max(1, max(height, width) // preview_px)
+    prev_w = (width + step - 1) // step
+    prev_h = (height + step - 1) // step
+    prev_elev = np.full((prev_h, prev_w), np.nan, dtype=np.float32)
+    nodata_total = 0
+    water_total = 0
+
+    with rasterio.open(vrt_path) as src, open(bin_path, "wb") as out:
+        out.write(b"VTOP")
+        out.write(np.uint32(2).tobytes())
+        out.write(np.uint32(width).tobytes())
+        out.write(np.uint32(height).tobytes())
+
+        for r0 in range(0, height, band_rows):
+            nrows = min(band_rows, height - r0)
+            band_tf = Affine(block_size_m, 0, utm_w,
+                             0, -block_size_m, utm_n - r0 * block_size_m)
+            dst = np.zeros((nrows, width), dtype=np.float32)
+            reproject(
+                source=rasterio.band(src, 1), destination=dst,
+                src_transform=src.transform, src_crs=src.crs,
+                dst_transform=band_tf, dst_crs=dst_crs,
+                resampling=Resampling.bilinear,
+                num_threads=os.cpu_count() or 4,
+            )
+            if by_depth:
+                water_total += apply_water_to_band(dst, band_tf, by_depth)
+
+            nodata_total += int((np.isnan(dst) | (dst < -500) | (dst > 10000)).sum())
+
+            g = ((r0 + step - 1) // step) * step   # first preview row in this band
+            while g < r0 + nrows:
+                prev_elev[g // step] = dst[g - r0, ::step]
+                g += step
+
+            out.write(_to_int16(dst).astype("<i2", copy=False).tobytes())
+            print(f"\r  band rows {r0 + nrows}/{height}    ", end="", flush=True)
+    print()
+
+    total = width * height
+    print(f"coverage: {total - nodata_total:,}/{total:,} cells have data "
+          f"({100.0 * (total - nodata_total) / total:.2f}%);  "
+          f"nodata->flat-sea-level: {nodata_total:,} "
+          f"({100.0 * nodata_total / total:.2f}%)", flush=True)
+    if by_depth:
+        print(f"water cells: {water_total:,} ({100.0 * water_total / total:.2f}%)", flush=True)
+
+    # colorize the downsampled preview once, with the global elevation max
+    nd = np.isnan(prev_elev) | (prev_elev < -500) | (prev_elev > 10000)
+    water = (~nd) & (prev_elev < 0)
+    land = (~nd) & (prev_elev >= 0)
+    rgb = np.zeros((prev_h, prev_w, 3), dtype=np.uint8)
+    if land.any():
+        lmax = max(1.0, float(prev_elev[land].max()))
+        vals = np.clip(40 + 215 * (prev_elev[land] / lmax), 40, 255).astype(np.uint8)
+        rgb[land] = np.stack([vals] * 3, axis=-1)
+    rgb[water] = (40, 90, 200)
+    rgb[nd] = (220, 40, 40)
+    Image.fromarray(rgb).save(preview_path, "PNG", optimize=True)
+    sz = bin_path.stat().st_size / (1024 * 1024)
+    print(f"wrote BIN: {bin_path}  ({sz:.1f} MB)", flush=True)
+    print(f"wrote preview: {preview_path}  ({prev_w}x{prev_h}px, 1px~{step} m; "
+          f"land=grey water=blue nodata=red)", flush=True)
+    return width, height, utm_bounds
+
+
 # --- CLI -----------------------------------------------------------------
 
 def parse_bbox(s: str):
@@ -642,6 +802,9 @@ def main(argv=None):
     p.add_argument("--source", choices=["copernicus", "3dep"], default="copernicus",
                    help="DEM source. 'copernicus' = global GLO-30 (30 m). "
                         "'3dep' = USGS 3D Elevation Program 1 m DEM (US only).")
+    p.add_argument("--band-rows", type=int, default=2048,
+                   help="Streaming band height in rows. RAM ~= band-rows * width "
+                        "* 4 bytes; lower it if the build OOMs, raise for speed.")
     args = p.parse_args(argv)
 
     south, west, north, east = args.bbox
@@ -664,25 +827,24 @@ def main(argv=None):
     if not paths:
         sys.exit("ERROR: no tiles fetched — check the bbox and your network")
 
-    mosaic_path = args.cache_dir / f"_mosaic_{args.name}.tif"
-    mosaic_tiles(paths, mosaic_path)
+    # Out-of-core build: VRT (virtual mosaic, no array in RAM) + streamed
+    # row-bands. RAM is bounded by one band, independent of map size.
+    vrt_path = args.cache_dir / f"_mosaic_{args.name}.vrt"
+    build_vrt(paths, vrt_path)
 
-    array, utm_bounds, dst_transform, dst_crs = reproject_to_blocks(
-        mosaic_path, args.bbox, args.block_size, args.utm_zone
-    )
-    height, width = array.shape
+    # Grid geometry up front (for the water-mask CRS + the meta).
+    width, height, utm_bounds, _dt, dst_crs = compute_dst_grid(
+        args.bbox, args.block_size, args.utm_zone)
 
-    if not args.skip_water_mask:
-        apply_water_mask(array, dst_transform, dst_crs, args.bbox)
+    by_depth = {} if args.skip_water_mask else prepare_water_by_depth(args.bbox, dst_crs)
 
-    # Coverage report + downsampled preview (eyeball before the long pre-gen).
-    report_and_preview(array, out_dir, args.name)
-
-    png_path = out_dir / f"{args.name}.png"
     bin_path = out_dir / f"{args.name}.bin"
     meta_path = out_dir / f"{args.name}.meta.json"
-    encode_png(array, png_path)
-    encode_bin(array, bin_path)
+    preview_path = out_dir / f"{args.name}_preview.png"
+
+    build_streaming(vrt_path, args.bbox, args.block_size, args.utm_zone, by_depth,
+                    bin_path, preview_path, args.band_rows)
+
     write_meta(
         meta_path,
         name=args.name, width=width, height=height,
@@ -697,10 +859,7 @@ def main(argv=None):
     )
 
     if not args.keep_mosaic:
-        try:
-            mosaic_path.unlink()
-        except OSError:
-            pass
+        vrt_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
