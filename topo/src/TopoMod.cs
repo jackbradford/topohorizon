@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Vintagestory.API.Common;
 using Vintagestory.API.Server;
+using Vintagestory.ServerMods;
 using RealisticWorlds.Features;
 
 namespace RealisticWorlds.Topo
@@ -11,13 +12,45 @@ namespace RealisticWorlds.Topo
     /// <summary>
     /// Topo addon entry point.
     /// Loads config, loads the heightmap binary, builds a singleton factory,
-    /// registers it with the core's spawn registry. Runs at ExecuteOrder 0.2
-    /// — after IWRW core (0.05) so the spawn registry is ready.
+    /// registers it with the core's spawn registry. Runs at ExecuteOrder 0.06
+    /// — after IWRW core (0.05, spawn registry ready) but before GenDeposits
+    /// (0.2), so the AssetsFinalize sea-level set lands before deposits bake it.
     /// </summary>
     public class TopoMod : ModSystem
     {
-        public override double ExecuteOrder() => 0.2;
+        public override double ExecuteOrder() => 0.06;
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Server;
+
+        /// <summary>
+        /// Force VS's sea level to our real datum HERE — early. VS's GenMaps
+        /// sets seaLevel = 0.431*MapSizeY at ExecuteOrder 0.0; GenDeposits then
+        /// BAKES that seaLevel into each deposit generator (deposit Y =
+        /// YPosRel * TerraGenConfig.seaLevel, cached in Init()) during its own
+        /// AssetsFinalize at ExecuteOrder 0.2. Overriding at worldgen-init was
+        /// too late, so sea-level-relative deposits (saltpeter, coal, iron…)
+        /// kept the 427 datum and surfaced. Running at 0.06 (between 0.0 and
+        /// 0.2) fixes them. Temperature/fertility read seaLevel live, so they
+        /// were already correct from the later override.
+        /// </summary>
+        public override void AssetsFinalize(ICoreAPI coreApi)
+        {
+            if (coreApi.Side != EnumAppSide.Server) return;
+            var api = (ICoreServerAPI)coreApi;
+            TopoConfig config = LoadConfig(api);
+            if (!config.SeaLevelBlockOverride.HasValue)
+            {
+                api.Logger.Warning("[IWRWTopo] topo.json has no seaLevelBlockOverride; "
+                    + "skipping early sea-level set — sea-level-baked deposits may surface.");
+                return;
+            }
+            int sl = config.SeaLevelBlockOverride.Value;
+            api.Logger.Notification(
+                "[IWRWTopo] AssetsFinalize: sea level {0} -> {1} (before deposits bake it)",
+                TerraGenConfig.seaLevel, sl);
+            TerraGenConfig.seaLevel = sl;
+            api.WorldManager.SetSeaLevel(sl);
+            CustomGenTerra.SeaLevelOverride = sl;
+        }
 
         public override void StartServerSide(ICoreServerAPI api)
         {
