@@ -26,6 +26,8 @@ namespace RealisticWorlds.Topo
         private readonly int floodLevelBlock;
         private readonly bool isV3;
         private readonly int waterDepthBlocks;
+        private readonly int maxWaterDepthBlocks;
+        private readonly float waterDepthShoreSlope;
         private readonly BlockPos boundsMin;
         private readonly BlockPos boundsMax;
 
@@ -39,6 +41,8 @@ namespace RealisticWorlds.Topo
             floodLevelBlock = seaLevelBlock + config.FloodLevelBlockOffset;
             isV3 = map.Version >= 3;                       // per-cell water surface
             waterDepthBlocks = Math.Max(0, config.WaterDepthBlocks);
+            maxWaterDepthBlocks = Math.Max(waterDepthBlocks, config.MaxWaterDepthBlocks);
+            waterDepthShoreSlope = config.WaterDepthShoreSlope > 0f ? config.WaterDepthShoreSlope : 1f;
 
             boundsMin = new BlockPos(worldOriginX, 0, worldOriginZ);
             boundsMax = new BlockPos(
@@ -52,6 +56,55 @@ namespace RealisticWorlds.Topo
         private int MetersToY(int meters) => seaLevelBlock + (meters >= 0
             ? (meters + vertM / 2) / vertM
             : -((-meters + vertM / 2) / vertM));
+
+        /// <summary>
+        /// Synthetic water depth (blocks below surface) for a v3 water cell.
+        /// Topographic lidar carries no bathymetry, so we fabricate a natural
+        /// profile: depth grows with distance from the nearest shore, capped, so
+        /// wide rivers get deep mid-channels while narrow streams and banks stay
+        /// shallow. Clamped to [WaterDepthBlocks, MaxWaterDepthBlocks].
+        /// </summary>
+        private int WaterDepthAt(int px, int pz)
+        {
+            if (maxWaterDepthBlocks <= waterDepthBlocks) return waterDepthBlocks;
+            // Scan far enough that the slope can actually reach the max depth:
+            // depth = slope*dist maxes out at dist = max/slope. With slope < 1
+            // that distance is BEYOND max, so capping the scan at max would
+            // flatten the beach short of full depth. waterDepthBlocks is the
+            // depth floor at the very waterline (1 = true taper from the shore).
+            int maxR = (int)Math.Ceiling(maxWaterDepthBlocks / Math.Max(0.05f, waterDepthShoreSlope));
+            int dist = DistanceToShore(px, pz, maxR);
+            int d = (int)Math.Round(waterDepthShoreSlope * dist, MidpointRounding.AwayFromZero);
+            if (d < waterDepthBlocks) d = waterDepthBlocks;
+            if (d > maxWaterDepthBlocks) d = maxWaterDepthBlocks;
+            return d;
+        }
+
+        /// <summary>Chebyshev distance (cells) from (px,pz) to the nearest
+        /// non-water cell, scanning rings outward and capped at maxR. Reads the
+        /// mmap'd grid; out-of-bounds reads as land (shore), so the map edge
+        /// bounds depth. Early-exits at the first ring touching shore, so only
+        /// deep mid-channel cells pay the full O(maxR²) scan.</summary>
+        private int DistanceToShore(int px, int pz, int maxR)
+        {
+            for (int r = 1; r <= maxR; r++)
+            {
+                for (int dx = -r; dx <= r; dx++)
+                {
+                    if (!IsWater(px + dx, pz - r)) return r;   // top edge of ring
+                    if (!IsWater(px + dx, pz + r)) return r;   // bottom edge
+                }
+                for (int dz = -r + 1; dz < r; dz++)
+                {
+                    if (!IsWater(px - r, pz + dz)) return r;    // left edge (no corners)
+                    if (!IsWater(px + r, pz + dz)) return r;    // right edge
+                }
+            }
+            return maxR;
+        }
+
+        private bool IsWater(int px, int pz)
+            => map.GetMetersAtPixel(px, pz) <= -Heightmap.WaterLevelOffset;
 
         public HeightOutput? GetDirectHeight(double worldX, double worldZ, int baseHeight, int peakHeight)
         {
@@ -67,10 +120,12 @@ namespace RealisticWorlds.Topo
             if (isV3 && raw <= -Heightmap.WaterLevelOffset)
             {
                 // v3 water cell: raw encodes the water SURFACE; the rock bed
-                // sits waterDepthBlocks below it (the water layer is added in
-                // GetColumnLayers up to the surface).
+                // sits a SYNTHETIC depth below it (topo lidar has no bathymetry),
+                // scaling with distance-to-shore so wide rivers are deep
+                // mid-channel and narrow streams stay shallow. The water layer
+                // is added in GetColumnLayers up to the surface.
                 int surfaceMeters = -raw - Heightmap.WaterLevelOffset;
-                y = MetersToY(surfaceMeters) - waterDepthBlocks;
+                y = MetersToY(surfaceMeters) - WaterDepthAt(px, pz);
             }
             else
             {

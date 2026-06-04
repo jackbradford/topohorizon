@@ -44,12 +44,30 @@ namespace RealisticWorlds.Topo
         public int FloodLevelBlockOffset { get; set; } = 5;
 
         /// <summary>
-        /// v3 (hydro-flatten) only: blocks of water depth carved below each
-        /// mapped water cell's surface. Rock bed sits at (surface -
-        /// waterDepthBlocks); water fills up to the surface, so rivers/lakes
-        /// have a visible bed instead of a paper-thin sheet.
+        /// v3 (hydro-flatten) only: the MINIMUM underwater depth (blocks) — the
+        /// bed depth at the water's edge. Synthetic bathymetry ramps deeper than
+        /// this toward mid-channel (see <see cref="MaxWaterDepthBlocks"/>). Water
+        /// fills from the rock bed up to the surface. (Gentle DRY-land beaches
+        /// are shaped separately by the pipeline's beach-grading pass, not here.)
         /// </summary>
         public int WaterDepthBlocks { get; set; } = 4;
+
+        /// <summary>
+        /// v3 synthetic bathymetry cap: the DEEPEST a mapped water cell's bed is
+        /// carved below its surface, reached at the center of wide bodies. Depth
+        /// grows with distance-to-shore (× <see cref="WaterDepthShoreSlope"/>)
+        /// from <see cref="WaterDepthBlocks"/> at the bank up to this cap.
+        /// Topographic lidar carries no bathymetry, so this is fabricated to look
+        /// natural — deep rivers, shallow streams. Set == WaterDepthBlocks for a
+        /// flat carve (legacy behavior).
+        /// </summary>
+        public int MaxWaterDepthBlocks { get; set; } = 12;
+
+        /// <summary>Blocks of depth gained per block of distance from shore — the
+        /// underwater bed slope from the waterline toward mid-channel. 1.0 ≈ 45°;
+        /// lower is gentler but the depth scan reaches farther (a little more
+        /// worldgen time).</summary>
+        public float WaterDepthShoreSlope { get; set; } = 1.0f;
 
         /// <summary>
         /// Harmony override for VS's altitude-temperature lapse. Vanilla cools
