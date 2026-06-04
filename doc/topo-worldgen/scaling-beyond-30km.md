@@ -69,20 +69,20 @@ The clean, contained change — not a rewrite:
   and the one direct index in `TopoFeature.GetDirectHeight`
   (`map.Data[pz*Width+px]` — which itself int-overflows at 100 km, so it
   must route through the accessor and use `long`). Roughly a day + testing.
-- **Pipeline tiling (the build-side counterpart — now the binding ceiling).**
-  With the loader mmap'd, `build_heightmap.py` is the new size limit: it
-  holds the whole reprojected grid in one numpy array (float32 dst ≈ 9 GB
-  for portland2, ~40 GB for 100 km/side), so build RAM still scales with
-  map size. The symmetric fix is to **stream the build by horizontal
-  row-bands** (simplest for the row-major `.bin` — append strips
-  sequentially) *or* write the output as a numpy **`memmap`** and reproject
-  source into windows of it; either bounds RAM to one strip regardless of
-  total size. Reproject each strip with a small **halo** for seamless
-  edges; accumulate coverage/preview across strips; **parity-test
-  tiled-vs-whole on a small map** (like the mmap loader was validated).
-  Moderate, ~½–1 day, separable. portland2 itself fits in RAM with the
-  portland server stopped, so this is the larger-maps / consistency
-  investment, not a portland2 blocker.
+- **Pipeline tiling (the build-side counterpart) — ✅ IMPLEMENTED
+  (2026-06, commit acc183c).** The old `build_heightmap.py` held the whole
+  reprojected grid in one numpy array (float32 dst ≈ 9 GB for portland2,
+  ~40 GB for 100 km/side). Now it builds a **GDAL VRT** over the tiles (a
+  virtual mosaic — no array in RAM) and streams the grid in **horizontal
+  row-bands** (`--band-rows`, default 2048): reproject lazily from the VRT,
+  water-mask, int16, append to the `.bin`. RAM is bounded by one band
+  (~band·width·4 B), independent of total map size. Bands stitch seamlessly
+  (each reprojects with the global `dst_transform` shifted by `r0`;
+  reproject samples the source per dst pixel — no halo needed). **Parity-
+  verified:** 1-band == many-band == the old whole-array build, all
+  byte-identical (md5 c1c1a03e). So portland2 (and 100 km+ maps) build
+  without OOM and without freeing RAM. Coverage stats + a downsampled
+  `{name}_preview.png` accumulate across bands.
 - **`searchRadius` / single feature:** if a ~50000 searchRadius hurts IWRW
   spawn-find, tile the `TopoFeature` (one per region). Test first; likely
   deferrable.

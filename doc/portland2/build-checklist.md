@@ -46,10 +46,12 @@ pipeline/.venv/bin/python pipeline/build_heightmap.py \
     --name portland2 \
     --output-dir /home/dev/.config/vs-worlds/portland2/Heightmaps
 ```
-- [ ] Watch build RAM (~4.6 GB array + reproject buffers, ~10–15 GB peak);
-      **tile the pipeline** if the build box can't hold it.
+- [x] Build is **streamed/out-of-core** (VRT + row-bands, commit acc183c) →
+      RAM bounded ~1 GB; no need to free RAM. `--band-rows` (default 2048)
+      tunes it. Writes `portland2.{bin,meta.json}` + `portland2_preview.png`
+      (no full `.png`; the preview replaces it).
 - [ ] Record exact **`width_px` / `height_px`** and the reported **max
-      elevation** from the output.
+      elevation** (printed `BIN ... max=`) — finalizes the tight MapSizeY.
 
 ## Phase 3 — finalize world placement + height
 

@@ -145,9 +145,9 @@ Phase 3+ — none of it blocks the heightmap build):
 
 | Item | portland2 (~47×48.5 km @ 1 m) |
 |---|---|
-| Heightmap `.bin` | ~4.56 GB (mmap'd; small resident RAM) |
-| Loadable by current loader? | **No** — needs the mmap change |
-| Build RAM (numpy) | ~4.6 GB array + reproject buffers (~10–15 GB peak); **tile the pipeline if the build box lacks RAM** |
+| Heightmap `.bin` | ~4.56 GB (mmap'd loader → small resident RAM) ✅ |
+| Loadable by the loader? | **Yes** — mmap loader done (commit 1e6fa8c), parity-verified |
+| Build RAM | **Bounded ~1 GB** — streaming/VRT build done (commit acc183c), parity-verified; no need to free RAM |
 | Pre-gen real chunks | ~2.23 M chunk columns ÷ ~23/s ≈ **~27 h** |
 | Disk (pre-genned + LOD store) | large — ~5× Portland's footprint; budget tens of GB+ |
 
