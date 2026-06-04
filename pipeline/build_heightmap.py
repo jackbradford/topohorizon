@@ -31,6 +31,7 @@ import rasterio
 import requests
 from affine import Affine
 from PIL import Image
+from rasterio.fill import fillnodata
 from rasterio.merge import merge as rio_merge
 from rasterio.warp import Resampling, reproject, transform_bounds
 from tqdm import tqdm
@@ -785,7 +786,8 @@ def apply_water_to_band(band, band_transform, by_depth) -> int:
 
 def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
                     bin_path: Path, preview_path: Path, band_rows: int,
-                    preview_px: int = 2000):
+                    preview_px: int = 2000, fill_voids: bool = True,
+                    fill_search: int = 200, fill_halo: int = 64):
     """
     Out-of-core build: process the grid in horizontal row-bands — reproject
     (lazily from the VRT) + water-mask + int16, appending each band's rows to
@@ -808,6 +810,7 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
     prev_elev = np.full((prev_h, prev_w), np.nan, dtype=np.float32)
     nodata_total = 0
     water_total = 0
+    filled_total = 0
 
     with rasterio.open(vrt_path) as src, open(bin_path, "wb") as out:
         out.write(b"VTOP")
@@ -819,18 +822,48 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
             nrows = min(band_rows, height - r0)
             band_tf = Affine(block_size_m, 0, utm_w,
                              0, -block_size_m, utm_n - r0 * block_size_m)
-            dst = np.zeros((nrows, width), dtype=np.float32)
-            reproject(
-                source=rasterio.band(src, 1), destination=dst,
-                src_transform=src.transform, src_crs=src.crs,
-                dst_transform=band_tf, dst_crs=dst_crs,
-                resampling=Resampling.bilinear,
-                num_threads=os.cpu_count() or 4,
-            )
+            if fill_voids:
+                # Reproject with a vertical halo, then inpaint nodata holes
+                # from surrounding terrain so DEM voids become smooth slope
+                # (not a flat-sea-level cell that later floods to a water pit).
+                # The halo lets voids straddling a band edge fill seamlessly;
+                # any void wider than the search distance keeps its residual
+                # nodata and falls back to sea-level fill as before.
+                h0 = min(fill_halo, r0)
+                h1 = min(fill_halo, height - (r0 + nrows))
+                halo_tf = Affine(block_size_m, 0, utm_w,
+                                 0, -block_size_m, utm_n - (r0 - h0) * block_size_m)
+                dstH = np.zeros((h0 + nrows + h1, width), dtype=np.float32)
+                reproject(
+                    source=rasterio.band(src, 1), destination=dstH,
+                    src_transform=src.transform, src_crs=src.crs,
+                    dst_transform=halo_tf, dst_crs=dst_crs,
+                    resampling=Resampling.bilinear,
+                    num_threads=os.cpu_count() or 4,
+                )
+                voids = np.isnan(dstH) | (dstH < -500) | (dstH > 10000)
+                band_pre = int(voids[h0:h0 + nrows].sum())   # core holes pre-fill
+                if voids.any():
+                    dstH = fillnodata(dstH, mask=(~voids).astype("uint8"),
+                                      max_search_distance=fill_search,
+                                      smoothing_iterations=0)
+                dst = np.ascontiguousarray(dstH[h0:h0 + nrows])
+            else:
+                band_pre = 0
+                dst = np.zeros((nrows, width), dtype=np.float32)
+                reproject(
+                    source=rasterio.band(src, 1), destination=dst,
+                    src_transform=src.transform, src_crs=src.crs,
+                    dst_transform=band_tf, dst_crs=dst_crs,
+                    resampling=Resampling.bilinear,
+                    num_threads=os.cpu_count() or 4,
+                )
             if by_depth:
                 water_total += apply_water_to_band(dst, band_tf, by_depth)
 
-            nodata_total += int((np.isnan(dst) | (dst < -500) | (dst > 10000)).sum())
+            band_nd = int((np.isnan(dst) | (dst < -500) | (dst > 10000)).sum())
+            nodata_total += band_nd
+            filled_total += max(0, band_pre - band_nd)
 
             g = ((r0 + step - 1) // step) * step   # first preview row in this band
             while g < r0 + nrows:
@@ -846,6 +879,10 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
           f"({100.0 * (total - nodata_total) / total:.2f}%);  "
           f"nodata->flat-sea-level: {nodata_total:,} "
           f"({100.0 * nodata_total / total:.2f}%)", flush=True)
+    if fill_voids:
+        print(f"void-fill: interpolated {filled_total:,} nodata cells from "
+              f"surrounding terrain ({nodata_total:,} too large to fill remain)",
+              flush=True)
     if by_depth:
         print(f"water cells: {water_total:,} ({100.0 * water_total / total:.2f}%)", flush=True)
 
@@ -927,6 +964,10 @@ def main(argv=None):
     p.add_argument("--fill-dogami", action="store_true",
                    help="Fill nodata gaps with DOGAMI's Oregon bare-earth DTM "
                         "(3 ft lidar -> 1 m, feet->m), listed under 3DEP. Oregon only.")
+    p.add_argument("--no-fill-voids", dest="fill_voids", action="store_false",
+                   default=True,
+                   help="Disable nodata void interpolation; leave holes as flat "
+                        "sea-level (which then flood to water pits on slopes).")
     args = p.parse_args(argv)
 
     south, west, north, east = args.bbox
@@ -976,7 +1017,8 @@ def main(argv=None):
     preview_path = out_dir / f"{args.name}_preview.png"
 
     build_streaming(vrt_path, args.bbox, args.block_size, args.utm_zone, by_depth,
-                    bin_path, preview_path, args.band_rows)
+                    bin_path, preview_path, args.band_rows,
+                    fill_voids=args.fill_voids)
 
     write_meta(
         meta_path,
