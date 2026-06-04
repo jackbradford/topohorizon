@@ -24,6 +24,8 @@ namespace RealisticWorlds.Topo
         private readonly int vertM;
         private readonly int seaLevelBlock;
         private readonly int floodLevelBlock;
+        private readonly bool isV3;
+        private readonly int waterDepthBlocks;
         private readonly BlockPos boundsMin;
         private readonly BlockPos boundsMax;
 
@@ -35,6 +37,8 @@ namespace RealisticWorlds.Topo
             vertM = config.VerticalMetersPerBlockOverride ?? map.VerticalMetersPerBlock;
             seaLevelBlock = config.SeaLevelBlockOverride ?? map.SeaLevelBlock;
             floodLevelBlock = seaLevelBlock + config.FloodLevelBlockOffset;
+            isV3 = map.Version >= 3;                       // per-cell water surface
+            waterDepthBlocks = Math.Max(0, config.WaterDepthBlocks);
 
             boundsMin = new BlockPos(worldOriginX, 0, worldOriginZ);
             boundsMax = new BlockPos(
@@ -43,22 +47,36 @@ namespace RealisticWorlds.Topo
                 worldOriginZ + map.Height);
         }
 
+        /// <summary>Convert signed meters-from-sea to a VS block Y (rounded,
+        /// sign-correct) at this map's vertical resolution.</summary>
+        private int MetersToY(int meters) => seaLevelBlock + (meters >= 0
+            ? (meters + vertM / 2) / vertM
+            : -((-meters + vertM / 2) / vertM));
+
         public HeightOutput? GetDirectHeight(double worldX, double worldZ, int baseHeight, int peakHeight)
         {
             int px = (int)Math.Floor(worldX) - worldOriginX;
             int pz = (int)Math.Floor(worldZ) - worldOriginZ;
             if (px < 0 || px >= map.Width || pz < 0 || pz >= map.Height) return null;
 
-            // Signed meters from sea level. Negative = water bed.
-            // (px,pz are already in-range from the bounds check above;
-            // GetMetersAtPixel reads the mmap'd grid at a long offset.)
-            int meters = map.GetMetersAtPixel(px, pz);
+            // (px,pz are in-range; GetMetersAtPixel reads the mmap'd grid at a
+            // long offset.) raw is the stored int16 — see the encoding below.
+            int raw = map.GetMetersAtPixel(px, pz);
 
-            // Single conversion: divide by vertical resolution, rounded.
-            // Math.DivRem-style integer rounding that handles negatives correctly.
-            int y = seaLevelBlock + (meters >= 0
-                ? (meters + vertM / 2) / vertM
-                : -((-meters + vertM / 2) / vertM));
+            int y;
+            if (isV3 && raw <= -Heightmap.WaterLevelOffset)
+            {
+                // v3 water cell: raw encodes the water SURFACE; the rock bed
+                // sits waterDepthBlocks below it (the water layer is added in
+                // GetColumnLayers up to the surface).
+                int surfaceMeters = -raw - Heightmap.WaterLevelOffset;
+                y = MetersToY(surfaceMeters) - waterDepthBlocks;
+            }
+            else
+            {
+                // land (v3), or any cell (v2 — incl. legacy carved beds).
+                y = MetersToY(raw);
+            }
 
             if (y > peakHeight) y = peakHeight;
             if (y < 1) y = 1;
@@ -67,17 +85,33 @@ namespace RealisticWorlds.Topo
         }
 
         /// <summary>
-        /// Place water above the rock surface up to <c>floodLevelBlock</c> on
-        /// any column lower than that level. Captures rivers/lakes by their
-        /// natural topography rather than OSM polygon shape — lidar already
-        /// records water surfaces at ~2-3 m above sea level, so a flood
-        /// level slightly above that floods them correctly. The same pass
-        /// produces accurate shoreline shape for the Columbia/Willamette and
-        /// any low-lying floodable land.
+        /// Water placement. v3 (hydro-flatten): a mapped water cell fills with
+        /// water from its rock bed up to its OWN surface elevation, so each
+        /// body sits flat at its altitude with a visible bed — no trenches. For
+        /// land cells (and all v2 cells) this falls back to the global flood:
+        /// any column below <c>floodLevelBlock</c> gets water to that level,
+        /// catching low water the OSM mask missed.
         /// </summary>
         public ColumnLayer[] GetColumnLayers(double worldX, double worldZ, int baseHeight, int peakHeight)
         {
-            if (baseHeight >= floodLevelBlock) return null;
+            if (isV3)
+            {
+                int px = (int)Math.Floor(worldX) - worldOriginX;
+                int pz = (int)Math.Floor(worldZ) - worldOriginZ;
+                if (px >= 0 && px < map.Width && pz >= 0 && pz < map.Height)
+                {
+                    int raw = map.GetMetersAtPixel(px, pz);
+                    if (raw <= -Heightmap.WaterLevelOffset)
+                    {
+                        int top = MetersToY(-raw - Heightmap.WaterLevelOffset);
+                        if (top > peakHeight) top = peakHeight;
+                        if (top <= baseHeight) return null;   // bed already at/above surface
+                        return new[] { new ColumnLayer(ColumnBlockType.Water, top) };
+                    }
+                }
+            }
+
+            if (baseHeight >= floodLevelBlock) return null;   // global flood catch-all
             return new[] { new ColumnLayer(ColumnBlockType.Water, floodLevelBlock) };
         }
 

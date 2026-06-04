@@ -36,7 +36,19 @@ namespace RealisticWorlds.Topo
         ///
         /// Set to 0 to disable flooding (behavior reverts to IWRW's default
         /// auto-fill below VS sea level only).
+        ///
+        /// In v3 (hydro-flatten) heightmaps this still applies to LAND cells
+        /// the OSM water mask missed (catch-all for low un-mapped water);
+        /// mapped water cells use their own per-cell surface instead.
         /// </summary>
         public int FloodLevelBlockOffset { get; set; } = 5;
+
+        /// <summary>
+        /// v3 (hydro-flatten) only: blocks of water depth carved below each
+        /// mapped water cell's surface. Rock bed sits at (surface -
+        /// waterDepthBlocks); water fills up to the surface, so rivers/lakes
+        /// have a visible bed instead of a paper-thin sheet.
+        /// </summary>
+        public int WaterDepthBlocks { get; set; } = 4;
     }
 }

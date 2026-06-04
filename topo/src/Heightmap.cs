@@ -20,15 +20,20 @@ namespace RealisticWorlds.Topo
     /// larger than ~32 km/side are supported — bounded only by disk. See
     /// doc/topo-worldgen/scaling-beyond-30km.md.
     ///
-    /// Binary format v2, produced by pipeline/build_heightmap.py:
+    /// Binary format v2/v3, produced by pipeline/build_heightmap.py:
     ///   offset 0:  "VTOP"  4 byte magic
-    ///   offset 4:  uint32  format version (2)
+    ///   offset 4:  uint32  format version (2 or 3)
     ///   offset 8:  uint32  width  (pixels)
     ///   offset 12: uint32  height (pixels)
     ///   offset 16: width*height int16 little-endian meters from sea level.
-    ///             Positive = land elevation above sea level.
-    ///             Negative = water bed below sea level (set by water-mask
-    ///             pass in the encoder).
+    ///             v2: positive = land; negative = carved water bed below sea
+    ///                 (filled to a global flood level by the mod).
+    ///             v3 (hydro-flatten): value > -WaterLevelOffset = land
+    ///                 elevation; value &lt;= -WaterLevelOffset = a water cell
+    ///                 whose SURFACE (meters from sea) is
+    ///                 -value - WaterLevelOffset. The mod places rock to
+    ///                 (surface - waterDepth) and water up to the surface, so
+    ///                 each body sits flat at its own altitude (no trenches).
     ///
     /// The sidecar .meta.json carries scale + anchor metadata.
     ///
@@ -52,13 +57,22 @@ namespace RealisticWorlds.Topo
         public readonly int VerticalMetersPerBlock;
         public readonly int SeaLevelBlock;
 
+        /// <summary>Binary format version (2 = legacy carved beds; 3 = per-cell
+        /// hydro-flattened water surface).</summary>
+        public readonly int Version;
+
+        /// <summary>v3 water encoding offset. A stored value &lt;= -WaterLevelOffset
+        /// is a water cell whose surface (meters from sea) = -value - WaterLevelOffset.
+        /// Must match WATER_LEVEL_OFFSET in pipeline/build_heightmap.py.</summary>
+        public const int WaterLevelOffset = 1000;
+
         private const int HeaderBytes = 16;
         private readonly MemoryMappedFile mmf;
         private readonly MemoryMappedViewAccessor view;
 
         private Heightmap(MemoryMappedFile mmf, MemoryMappedViewAccessor view,
                           int width, int height, int blockSize,
-                          int worldX, int worldZ, int vertM, int seaLevel)
+                          int worldX, int worldZ, int vertM, int seaLevel, int version)
         {
             this.mmf = mmf;
             this.view = view;
@@ -69,6 +83,7 @@ namespace RealisticWorlds.Topo
             WorldOriginZ = worldZ;
             VerticalMetersPerBlock = vertM;
             SeaLevelBlock = seaLevel;
+            Version = version;
         }
 
         public static Heightmap Load(string binPath, string metaPath)
@@ -80,7 +95,7 @@ namespace RealisticWorlds.Topo
 
             // Read + validate the 16-byte header without touching the body —
             // the body is never read into managed memory; it's mmap'd below.
-            int width, height;
+            int width, height, fmtVersion;
             long fileLen;
             using (var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read))
             {
@@ -92,10 +107,11 @@ namespace RealisticWorlds.Topo
                     throw new InvalidDataException($"{binPath}: missing VTOP magic header");
 
                 uint version = BitConverter.ToUInt32(header.Slice(4, 4));
-                if (version != 2)
+                if (version != 2 && version != 3)
                     throw new InvalidDataException(
-                        $"{binPath}: format version {version} not supported (expected 2). " +
+                        $"{binPath}: format version {version} not supported (expected 2 or 3). " +
                         "Re-run pipeline/build_heightmap.py to regenerate.");
+                fmtVersion = (int)version;
 
                 width = (int)BitConverter.ToUInt32(header.Slice(8, 4));
                 height = (int)BitConverter.ToUInt32(header.Slice(12, 4));
@@ -135,7 +151,7 @@ namespace RealisticWorlds.Topo
             }
 
             return new Heightmap(mmf, view, width, height, blockSize,
-                                 worldX, worldZ, vertM, seaLevel);
+                                 worldX, worldZ, vertM, seaLevel, fmtVersion);
         }
 
         /// <summary>Signed meters at integer pixel coords, or 0 if out of range.</summary>
