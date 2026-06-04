@@ -287,6 +287,48 @@ def reproject_to_blocks(src_path: Path, bbox_latlon, block_size_m: int,
 # --- OSM water mask -----------------------------------------------------
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# Mirrors tried in round-robin on failure — the main instance 504s/429s often.
+OVERPASS_MIRRORS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
+]
+
+
+def _overpass_elements(query, south, west, north, east):
+    """
+    Run an Overpass query, caching the raw JSON by bbox and retrying across
+    mirrors — the water data is deterministic per bbox, so rebuilds should
+    never re-hit the (flaky) API. Use --skip-water-mask to bypass entirely.
+    """
+    import time
+    cache_dir = Path.home() / ".cache" / "vs-topo-tiles" / "overpass"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = f"water_{south:.5f}_{west:.5f}_{north:.5f}_{east:.5f}.json".replace("-", "m")
+    cache = cache_dir / key
+    if cache.exists() and cache.stat().st_size > 0:
+        print(f"  (using cached overpass response {cache.name})", flush=True)
+        return json.loads(cache.read_text()).get("elements", [])
+    headers = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "User-Agent": "vs-topo-pipeline/0.1 (Vintage Story mod toolchain)",
+    }
+    last = None
+    for attempt in range(6):
+        url = OVERPASS_MIRRORS[attempt % len(OVERPASS_MIRRORS)]
+        try:
+            r = requests.post(url, data=query.encode("utf-8"),
+                              headers=headers, timeout=240)
+            r.raise_for_status()
+            data = r.json()
+            cache.write_text(json.dumps(data))
+            return data.get("elements", [])
+        except Exception as ex:
+            last = ex
+            print(f"  overpass {url} attempt {attempt + 1}/6 failed: {ex}", flush=True)
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(
+        f"all overpass mirrors failed ({last}); rerun, or use --skip-water-mask")
 
 # Bed depth (meters below sea level) by OSM tag. Negative values encode
 # water-bed elevation in our int16 format. These are visual choices, not
@@ -350,17 +392,7 @@ def fetch_water_features(south, west, north, east):
     out geom;
     """
     print(f"querying overpass for water in bbox...", flush=True)
-    r = requests.post(
-        OVERPASS_URL,
-        data=query.encode("utf-8"),
-        headers={
-            "Content-Type": "text/plain; charset=utf-8",
-            "User-Agent": "vs-topo-pipeline/0.1 (Vintage Story mod toolchain)",
-        },
-        timeout=180,
-    )
-    r.raise_for_status()
-    elements = r.json().get("elements", [])
+    elements = _overpass_elements(query, south, west, north, east)
     print(f"  overpass returned {len(elements)} elements", flush=True)
 
     features = []
