@@ -781,45 +781,100 @@ def compute_dst_grid(bbox_latlon, block_size_m: int, utm_zone: int):
     return width, height, (utm_w, utm_s, utm_e, utm_n), dst_transform, dst_crs
 
 
-def prepare_water_by_depth(bbox_latlon, dst_crs):
-    """Fetch OSM water once + project to UTM, grouped by bed depth."""
+# Hydro-flatten: water cells carry their OWN surface elevation (not one global
+# flood level), encoded in the int16 .bin (format v3) as -(surface_m + OFFSET),
+# always <= -OFFSET so it can't collide with land (>= 0 here). The topo mod
+# decodes it: rock up to (surface - waterDepthBlocks), water up to surface — so
+# a stream sits flat at its altitude with a shallow bed, no absolute-carve trench.
+WATER_LEVEL_OFFSET = 1000
+
+
+def prepare_water_geoms(bbox_latlon, dst_crs):
+    """Fetch OSM water once + project to UTM (lines buffered to a width). Returns
+    a flat list of UTM geoms = the water FOOTPRINT. Each cell's water surface
+    comes from the drainage surface (hydro-flatten), not a per-feature depth."""
     from rasterio.warp import transform_geom
     from shapely.geometry import shape as shp_from_geo
     south, west, north, east = bbox_latlon
     features = fetch_water_features(south, west, north, east)
     if not features:
         print("  no water features found; mask skipped", flush=True)
-        return {}
-    by_depth: dict[int, list] = {}
-    for depth, geom, tags in features:
+        return []
+    geoms = []
+    for _depth, geom, tags in features:
         utm_geom = transform_geom("EPSG:4326", dst_crs, geom.__geo_interface__)
         if utm_geom["type"] == "LineString":
             line = shp_from_geo(utm_geom)
             utm_geom = line.buffer(_width_for_tags(tags) / 2.0).__geo_interface__
-        by_depth.setdefault(depth, []).append(utm_geom)
-    return by_depth
+        geoms.append(utm_geom)
+    return geoms
 
 
-def apply_water_to_band(band, band_transform, by_depth) -> int:
-    """Rasterize the prepared water geoms into one band (deep last). In place."""
+def rasterize_water_mask(geoms, shape, band_transform):
+    """Boolean water-footprint mask for one band."""
     from rasterio.features import rasterize
-    h, w = band.shape
-    masked = 0
-    for depth in sorted(by_depth.keys(), reverse=True):
-        mask = rasterize(by_depth[depth], out_shape=(h, w), transform=band_transform,
-                         fill=0, default_value=1, dtype=np.uint8)
-        sel = mask == 1
-        n = int(sel.sum())
-        if n:
-            band[sel] = depth
-            masked += n
-    return masked
+    if not geoms:
+        return np.zeros(shape, dtype=bool)
+    m = rasterize(geoms, out_shape=shape, transform=band_transform,
+                  fill=0, default_value=1, dtype=np.uint8)
+    return m == 1
 
 
-def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
+def compute_drainage_surface(vrt_path, width, height, utm_bounds,
+                             block_size_m, dst_crs, coarsen=32):
+    """
+    Coarse 'valley-floor' surface (meters from sea) = each water cell's flat
+    water level (the hydro-flatten core). Reproject the DEM to a coarse grid
+    taking the MIN per cell (the local low ground ~= the water surface; robust
+    to lidar nodata-over-water, which falls back to the lowest bank), then fill
+    coarse gaps. Bilinear-sampled per water cell at build time. Small
+    (~width/coarsen x height/coarsen) so it stays in RAM.
+    """
+    utm_w, utm_s, utm_e, utm_n = utm_bounds
+    cstep = block_size_m * coarsen
+    cw = (width + coarsen - 1) // coarsen
+    ch = (height + coarsen - 1) // coarsen
+    ctf = Affine(cstep, 0, utm_w, 0, -cstep, utm_n)
+    coarse = np.full((ch, cw), np.nan, dtype=np.float32)
+    with rasterio.open(vrt_path) as src:
+        reproject(source=rasterio.band(src, 1), destination=coarse,
+                  src_transform=src.transform, src_crs=src.crs,
+                  dst_transform=ctf, dst_crs=dst_crs,
+                  resampling=Resampling.min, num_threads=os.cpu_count() or 4)
+    bad = np.isnan(coarse) | (coarse < -500) | (coarse > 10000)
+    if bad.any():
+        coarse = fillnodata(coarse, mask=(~bad).astype("uint8"),
+                            max_search_distance=max(cw, ch), smoothing_iterations=0)
+        coarse = np.where(np.isnan(coarse) | (coarse < -500) | (coarse > 10000),
+                          0.0, coarse).astype(np.float32)
+    print(f"  drainage surface: {cw}x{ch} coarse cells @ {cstep} m "
+          f"(min={float(coarse.min()):.0f} max={float(coarse.max()):.0f} m)", flush=True)
+    return coarse
+
+
+def sample_drainage_band(coarse, coarsen, r0, nrows, width):
+    """Bilinear-upsample the coarse drainage surface to a (nrows x width) band."""
+    ch, cw = coarse.shape
+    if ch < 2 or cw < 2:
+        return np.full((nrows, width), float(coarse.reshape(-1)[0]), dtype=np.float32)
+    fr = (np.arange(r0, r0 + nrows, dtype=np.float32) + 0.5) / coarsen - 0.5
+    fc = (np.arange(width, dtype=np.float32) + 0.5) / coarsen - 0.5
+    ri = np.clip(np.floor(fr).astype(np.int32), 0, ch - 2)
+    ci = np.clip(np.floor(fc).astype(np.int32), 0, cw - 2)
+    wr = (fr - ri).reshape(-1, 1)
+    wc = (fc - ci).reshape(1, -1)
+    c00 = coarse[np.ix_(ri, ci)]; c01 = coarse[np.ix_(ri, ci + 1)]
+    c10 = coarse[np.ix_(ri + 1, ci)]; c11 = coarse[np.ix_(ri + 1, ci + 1)]
+    top = c00 * (1 - wc) + c01 * wc
+    bot = c10 * (1 - wc) + c11 * wc
+    return (top * (1 - wr) + bot * wr).astype(np.float32)
+
+
+def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, water_geoms,
                     bin_path: Path, preview_path: Path, band_rows: int,
                     preview_px: int = 2000, fill_voids: bool = True,
-                    fill_search: int = 200, fill_halo: int = 64):
+                    fill_search: int = 200, fill_halo: int = 64,
+                    drain_coarsen: int = 32):
     """
     Out-of-core build: process the grid in horizontal row-bands — reproject
     (lazily from the VRT) + water-mask + int16, appending each band's rows to
@@ -836,17 +891,24 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
           f"(~{width*block_size_m/1000:.0f} x {height*block_size_m/1000:.0f} km); "
           f"streaming in {band_rows}-row bands", flush=True)
 
+    # Hydro-flatten: precompute the coarse valley-floor surface once (water
+    # cells get their flat level from it, bilinear-sampled per band).
+    drainage = (compute_drainage_surface(vrt_path, width, height, utm_bounds,
+                                         block_size_m, dst_crs, drain_coarsen)
+                if water_geoms else None)
+
     step = max(1, max(height, width) // preview_px)
     prev_w = (width + step - 1) // step
     prev_h = (height + step - 1) // step
     prev_elev = np.full((prev_h, prev_w), np.nan, dtype=np.float32)
+    prev_water = np.zeros((prev_h, prev_w), dtype=bool)
     nodata_total = 0
     water_total = 0
     filled_total = 0
 
     with rasterio.open(vrt_path) as src, open(bin_path, "wb") as out:
         out.write(b"VTOP")
-        out.write(np.uint32(2).tobytes())
+        out.write(np.uint32(3).tobytes())   # v3: water cells = -(surface+OFFSET)
         out.write(np.uint32(width).tobytes())
         out.write(np.uint32(height).tobytes())
 
@@ -890,19 +952,32 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
                     resampling=Resampling.bilinear,
                     num_threads=os.cpu_count() or 4,
                 )
-            if by_depth:
-                water_total += apply_water_to_band(dst, band_tf, by_depth)
-
+            # nodata accounting on the land DEM (before water encoding)
             band_nd = int((np.isnan(dst) | (dst < -500) | (dst > 10000)).sum())
             nodata_total += band_nd
             filled_total += max(0, band_pre - band_nd)
 
+            # encode int16: land = elevation (nodata->0); water cells =
+            # -(hydro-flattened surface + OFFSET) so the mod floods each to its level
+            i16 = _to_int16(dst)
+            is_water = (rasterize_water_mask(water_geoms, (nrows, width), band_tf)
+                        if water_geoms else None)
+            if is_water is not None and is_water.any():
+                surf = sample_drainage_band(drainage, drain_coarsen, r0, nrows, width)
+                surf = np.clip(np.nan_to_num(surf, nan=0.0), 0, 12000)
+                wenc = np.clip(-(np.rint(surf).astype(np.int32) + WATER_LEVEL_OFFSET),
+                               -32768, 32767).astype(np.int16)
+                i16[is_water] = wenc[is_water]
+                water_total += int(is_water.sum())
+
             g = ((r0 + step - 1) // step) * step   # first preview row in this band
             while g < r0 + nrows:
                 prev_elev[g // step] = dst[g - r0, ::step]
+                if is_water is not None:
+                    prev_water[g // step] = is_water[g - r0, ::step]
                 g += step
 
-            out.write(_to_int16(dst).astype("<i2", copy=False).tobytes())
+            out.write(i16.astype("<i2", copy=False).tobytes())
             print(f"\r  band rows {r0 + nrows}/{height}    ", end="", flush=True)
     print()
 
@@ -915,13 +990,14 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, by_depth,
         print(f"void-fill: interpolated {filled_total:,} nodata cells from "
               f"surrounding terrain ({nodata_total:,} too large to fill remain)",
               flush=True)
-    if by_depth:
-        print(f"water cells: {water_total:,} ({100.0 * water_total / total:.2f}%)", flush=True)
+    if water_geoms:
+        print(f"water cells (hydro-flattened): {water_total:,} "
+              f"({100.0 * water_total / total:.2f}%)", flush=True)
 
     # colorize the downsampled preview once, with the global elevation max
     nd = np.isnan(prev_elev) | (prev_elev < -500) | (prev_elev > 10000)
-    water = (~nd) & (prev_elev < 0)
-    land = (~nd) & (prev_elev >= 0)
+    water = (~nd) & prev_water
+    land = (~nd) & (~prev_water)
     rgb = np.zeros((prev_h, prev_w, 3), dtype=np.uint8)
     if land.any():
         lmax = max(1.0, float(prev_elev[land].max()))
@@ -1042,13 +1118,13 @@ def main(argv=None):
     width, height, utm_bounds, _dt, dst_crs = compute_dst_grid(
         args.bbox, args.block_size, args.utm_zone)
 
-    by_depth = {} if args.skip_water_mask else prepare_water_by_depth(args.bbox, dst_crs)
+    water_geoms = [] if args.skip_water_mask else prepare_water_geoms(args.bbox, dst_crs)
 
     bin_path = out_dir / f"{args.name}.bin"
     meta_path = out_dir / f"{args.name}.meta.json"
     preview_path = out_dir / f"{args.name}_preview.png"
 
-    build_streaming(vrt_path, args.bbox, args.block_size, args.utm_zone, by_depth,
+    build_streaming(vrt_path, args.bbox, args.block_size, args.utm_zone, water_geoms,
                     bin_path, preview_path, args.band_rows,
                     fill_voids=args.fill_voids)
 
