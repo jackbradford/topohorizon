@@ -597,7 +597,8 @@ def write_meta(meta_path: Path, *, name: str, width: int, height: int,
 
 # --- DOGAMI gap fill (Oregon 3 ft DTM) ----------------------------------
 
-def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048):
+def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048,
+                      ref_vrt=None, covered_thresh=0.98, delay=0.25):
     """
     Fill OR gaps with DOGAMI's statewide bare-earth DTM (3 ft lidar) via its
     ArcGIS ImageServer exportImage API — requested directly in UTM (server
@@ -617,10 +618,13 @@ def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048):
         bbox_latlon[1], bbox_latlon[0], bbox_latlon[3], bbox_latlon[2], densify_pts=21)
     w0, s0, e0, n0 = math.floor(w0), math.floor(s0), math.ceil(e0), math.ceil(n0)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    # Gap-aware: only fetch where the 3DEP reference VRT has no data, so we
+    # don't re-pull the covered core (or empty WA) from DOGAMI's public server.
+    refsrc = rasterio.open(ref_vrt) if ref_vrt else None
     xs = list(range(int(w0), int(e0), tile_px))
     ys = list(range(int(s0), int(n0), tile_px))
-    print(f"fetching DOGAMI DTM fill (OR 3ft->1m, feet->m): up to {len(xs)*len(ys)} tiles...", flush=True)
-    paths, empty, failed = [], 0, 0
+    print(f"fetching DOGAMI DTM fill (OR 3ft->1m, feet->m), gap-aware: up to {len(xs)*len(ys)} tiles...", flush=True)
+    paths, empty, failed, covered = [], 0, 0, 0
     for x in xs:
         x1 = min(x + tile_px, int(e0))
         for y in ys:
@@ -629,6 +633,17 @@ def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048):
             if out.exists() and out.stat().st_size > 0:
                 paths.append(out)
                 continue
+            if refsrc is not None:
+                SN = 32   # cheap 32x32 probe of the 3DEP VRT over this tile
+                tf = Affine((x1 - x) / SN, 0, x, 0, -(y1 - y) / SN, y1)
+                samp = np.full((SN, SN), -1e9, dtype="float32")
+                reproject(source=rasterio.band(refsrc, 1), destination=samp,
+                          src_transform=refsrc.transform, src_crs=refsrc.crs,
+                          dst_transform=tf, dst_crs=dst_crs,
+                          resampling=Resampling.nearest)
+                if float(((samp > -500) & (samp < 10000)).mean()) >= covered_thresh:
+                    covered += 1                # 3DEP already has this tile
+                    continue
             params = dict(bbox=f"{x},{y},{x1},{y1}", bboxSR=epsg, imageSR=epsg,
                           size=f"{x1 - x},{y1 - y}", format="tiff", pixelType="F32",
                           f="image", noData=-9999)
@@ -660,7 +675,11 @@ def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048):
             with rasterio.open(out, "w", **prof) as dst:
                 dst.write(m, 1)
             paths.append(out)
-    print(f"  DOGAMI fill: {len(paths)} tiles with data ({empty} empty, {failed} failed)", flush=True)
+            time.sleep(delay)                   # be polite to the public server
+    if refsrc is not None:
+        refsrc.close()
+    print(f"  DOGAMI fill: {len(paths)} tiles with data "
+          f"({covered} already-covered/skipped, {empty} empty, {failed} failed)", flush=True)
     return paths
 
 
@@ -916,16 +935,21 @@ def main(argv=None):
     if not paths:
         sys.exit("ERROR: no tiles fetched — check the bbox and your network")
 
-    # Optional: fill gaps with DOGAMI OR DTM, listed AFTER 3DEP (newest-first)
-    # so 3DEP ends up on top in the VRT and DOGAMI only fills the holes.
-    if args.fill_dogami:
-        paths = list(paths) + fetch_dogami_fill(
-            args.bbox, args.utm_zone, args.cache_dir / "dogami")
-
     # Out-of-core build: VRT (virtual mosaic, no array in RAM) + streamed
     # row-bands. RAM is bounded by one band, independent of map size.
     vrt_path = args.cache_dir / f"_mosaic_{args.name}.vrt"
     build_vrt(paths, vrt_path)
+
+    # Optional: fill the holes 3DEP leaves with DOGAMI OR DTM. Gap-aware —
+    # pass the 3DEP VRT as the reference so DOGAMI is only pulled where 3DEP
+    # is nodata; the DOGAMI tiles are listed AFTER 3DEP (newest-first) so
+    # 3DEP stays on top and DOGAMI only fills the holes. Then rebuild the VRT.
+    if args.fill_dogami:
+        dogami = fetch_dogami_fill(
+            args.bbox, args.utm_zone, args.cache_dir / "dogami", ref_vrt=vrt_path)
+        if dogami:
+            paths = list(paths) + dogami
+            build_vrt(paths, vrt_path)
 
     # Grid geometry up front (for the water-mask CRS + the meta).
     width, height, utm_bounds, _dt, dst_crs = compute_dst_grid(
