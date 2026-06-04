@@ -600,7 +600,18 @@ def build_vrt(paths, vrt_path: Path) -> Path:
     fill gaps — matching rio_merge(method='first', newest-first).
     """
     import subprocess
-    ordered = list(reversed(list(paths)))
+    # Drop tiles that downloaded empty (TNM sometimes lists 0-byte products,
+    # e.g. duplicate "WA Western South 2016" records) — they'd break the VRT.
+    good = []
+    for p in paths:
+        try:
+            if Path(p).stat().st_size > 0:
+                good.append(p)
+            else:
+                print(f"  skipping empty tile: {Path(p).name}", flush=True)
+        except OSError:
+            pass
+    ordered = list(reversed(good))
     listfile = vrt_path.with_suffix(".vrt.txt")
     listfile.write_text("\n".join(str(p) for p in ordered))
     print(f"building VRT over {len(ordered)} tiles -> {vrt_path.name}", flush=True)
