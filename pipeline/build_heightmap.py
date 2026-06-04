@@ -611,16 +611,21 @@ def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048,
     import time
     import requests
     import rasterio
-    epsg = 32600 + utm_zone
-    dst_crs = f"EPSG:{epsg}"
+    # Gap-aware: only fetch where the 3DEP reference VRT has no data, so we
+    # don't re-pull the covered core (or empty WA) from DOGAMI's public server.
+    refsrc = rasterio.open(ref_vrt) if ref_vrt else None
+    # Request DOGAMI in the SAME CRS as 3DEP (read from the ref VRT). CRITICAL:
+    # gdalbuildvrt SKIPS any tile whose CRS differs from the first tile's, so
+    # mixing WGS84/UTM (32610) DOGAMI with NAD83/UTM (26910) 3DEP silently
+    # drops a whole set. Matching the ref CRS keeps the mosaic homogeneous.
+    auth = refsrc.crs.to_authority() if (refsrc is not None and refsrc.crs) else None
+    fill_epsg = int(auth[1]) if (auth and auth[0] == "EPSG") else (32600 + utm_zone)
+    dst_crs = f"EPSG:{fill_epsg}"
     w0, s0, e0, n0 = transform_bounds(
         "EPSG:4326", dst_crs,
         bbox_latlon[1], bbox_latlon[0], bbox_latlon[3], bbox_latlon[2], densify_pts=21)
     w0, s0, e0, n0 = math.floor(w0), math.floor(s0), math.ceil(e0), math.ceil(n0)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Gap-aware: only fetch where the 3DEP reference VRT has no data, so we
-    # don't re-pull the covered core (or empty WA) from DOGAMI's public server.
-    refsrc = rasterio.open(ref_vrt) if ref_vrt else None
     xs = list(range(int(w0), int(e0), tile_px))
     ys = list(range(int(s0), int(n0), tile_px))
     print(f"fetching DOGAMI DTM fill (OR 3ft->1m, feet->m), gap-aware: up to {len(xs)*len(ys)} tiles...", flush=True)
@@ -644,7 +649,7 @@ def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048,
                 if float(((samp > -500) & (samp < 10000)).mean()) >= covered_thresh:
                     covered += 1                # 3DEP already has this tile
                     continue
-            params = dict(bbox=f"{x},{y},{x1},{y1}", bboxSR=epsg, imageSR=epsg,
+            params = dict(bbox=f"{x},{y},{x1},{y1}", bboxSR=fill_epsg, imageSR=fill_epsg,
                           size=f"{x1 - x},{y1 - y}", format="tiff", pixelType="F32",
                           f="image", noData=-9999)
             data = None
@@ -709,12 +714,21 @@ def build_vrt(paths, vrt_path: Path) -> Path:
     listfile = vrt_path.with_suffix(".vrt.txt")
     listfile.write_text("\n".join(str(p) for p in ordered))
     print(f"building VRT over {len(ordered)} tiles -> {vrt_path.name}", flush=True)
-    subprocess.run(
+    res = subprocess.run(
         ["gdalbuildvrt", "-overwrite",
          "-input_file_list", str(listfile), str(vrt_path)],
         check=True, capture_output=True, text=True,
     )
     listfile.unlink(missing_ok=True)
+    # gdalbuildvrt SILENTLY skips tiles whose CRS differs from the first
+    # tile's (only a warning, exit 0) — that once dropped all 67 3DEP tiles
+    # when DOGAMI (32610) was mixed with 3DEP (26910). Make it fatal.
+    skipped = [ln for ln in (res.stderr + res.stdout).splitlines()
+               if "heterogeneous projection" in ln or "Skipping" in ln]
+    if skipped:
+        raise RuntimeError(
+            f"gdalbuildvrt skipped {len(skipped)} tile(s) — the mosaic would be "
+            f"incomplete (CRS mismatch?):\n  " + "\n  ".join(skipped[:5]))
     return vrt_path
 
 
