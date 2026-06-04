@@ -381,6 +381,7 @@ def fetch_water_features(south, west, north, east):
     are returned as LineString for later buffering.
     """
     from shapely.geometry import Polygon, LineString  # local import keeps cold-start fast
+    from shapely.ops import polygonize, unary_union
 
     query = f"""
     [out:json][timeout:90];
@@ -396,9 +397,38 @@ def fetch_water_features(south, west, north, east):
     print(f"  overpass returned {len(elements)} elements", flush=True)
 
     features = []
-    n_poly = n_line = n_skip = 0
+    n_poly = n_line = n_skip = n_rel = 0
     for el in elements:
         tags = el.get("tags", {})
+
+        # natural=water on big rivers (Willamette, Columbia) + many lakes is
+        # mapped as a multipolygon RELATION, not a closed way. Overpass
+        # `out geom` carries each member's geometry; stitch the outer member
+        # ways into ring(s) (polygonize) and subtract inner rings (islands) to
+        # recover the REAL water footprint. Without this we fell back to the
+        # buffered river centerline — ~60 m vs the Willamette's true ~420 m.
+        if el["type"] == "relation":
+            outers, inners = [], []
+            for mb in el.get("members", []):
+                g = mb.get("geometry") or []
+                if len(g) >= 2:
+                    ln = LineString([(p["lon"], p["lat"]) for p in g])
+                    (inners if mb.get("role") == "inner" else outers).append(ln)
+            rings = list(polygonize(outers))
+            if not rings:
+                n_skip += 1
+                continue
+            poly = unary_union(rings)
+            holes = list(polygonize(inners))
+            if holes:
+                poly = poly.difference(unary_union(holes))
+            if poly.is_valid and not poly.is_empty:
+                features.append((_depth_for_tags(tags), poly, tags))
+                n_rel += 1
+            else:
+                n_skip += 1
+            continue
+
         geom = el.get("geometry")
         if not geom:
             n_skip += 1
@@ -426,10 +456,9 @@ def fetch_water_features(south, west, north, east):
                 n_line += 1
             except Exception:
                 n_skip += 1
-        # relations are complex (multipolygons w/ inner holes); skipped for
-        # this first cut. Major rivers + lakes in our region are 'way' typed.
 
-    print(f"  parsed {n_poly} polygons, {n_line} lines (skipped {n_skip})", flush=True)
+    print(f"  parsed {n_poly} way-polygons, {n_rel} relation-multipolygons, "
+          f"{n_line} lines (skipped {n_skip})", flush=True)
     return features
 
 
@@ -870,11 +899,45 @@ def sample_drainage_band(coarse, coarsen, r0, nrows, width):
     return (top * (1 - wr) + bot * wr).astype(np.float32)
 
 
+def grade_beaches(elev, is_water, surf, width, slope):
+    """
+    Soften steep DRY banks into beaches. Topographic lidar leaves real banks
+    as honest terrain (often a steep cut bank / seawall once the wide river
+    submerges the gentle toe), which reads as a cliff at the shore. This caps
+    each land cell's height at a gentle ramp rising from the nearest water
+    surface: height = min(natural, water_surface + dist_to_water * slope), for
+    cells within `width` of water. Already-gentle shores (below the ramp) are
+    untouched; only banks steeper than the ramp get pulled down.
+
+    dist_to_water + nearest water surface come from a bounded grassfire: seed
+    `cap` = surface at water cells, +inf at land, then propagate outward one
+    cell per iteration (Jacobi, so the reach is exactly `width` cells), adding
+    `slope` of height each step. cap[cell] then equals the lowest
+    surface+dist*slope over all water within `width`.
+    """
+    INF = np.float32(1e9)
+    s = np.float32(slope)
+    a = np.where(is_water, surf.astype(np.float32), INF)
+    b = np.empty_like(a)
+    for _ in range(int(width)):
+        np.copyto(b, a)
+        np.minimum(b[1:, :],  a[:-1, :] + s, out=b[1:, :])
+        np.minimum(b[:-1, :], a[1:, :]  + s, out=b[:-1, :])
+        np.minimum(b[:, 1:],  a[:, :-1] + s, out=b[:, 1:])
+        np.minimum(b[:, :-1], a[:, 1:]  + s, out=b[:, :-1])
+        a, b = b, a
+    out = elev.copy()
+    land = ~is_water
+    np.minimum(out, a, out=out, where=land)   # cap only dry land; +inf elsewhere = no-op
+    return out
+
+
 def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, water_geoms,
                     bin_path: Path, preview_path: Path, band_rows: int,
                     preview_px: int = 2000, fill_voids: bool = True,
                     fill_search: int = 200, fill_halo: int = 64,
-                    drain_coarsen: int = 32):
+                    drain_coarsen: int = 32, beach_width: int = 0,
+                    beach_slope: float = 0.5):
     """
     Out-of-core build: process the grid in horizontal row-bands — reproject
     (lazily from the VRT) + water-mask + int16, appending each band's rows to
@@ -941,6 +1004,16 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, water_geoms,
                     dstH = fillnodata(dstH, mask=(~voids).astype("uint8"),
                                       max_search_distance=fill_search,
                                       smoothing_iterations=0)
+                # Beach-grading: cap steep dry banks near water into gentle
+                # ramps. Done on the HALO'd band so water just outside the core
+                # rows still pulls banks down seamlessly (fill_halo >= beach_width).
+                if beach_width > 0 and water_geoms and drainage is not None:
+                    iswH = rasterize_water_mask(water_geoms, dstH.shape, halo_tf)
+                    if iswH.any():
+                        surfH = sample_drainage_band(
+                            drainage, drain_coarsen, r0 - h0, dstH.shape[0], width)
+                        surfH = np.clip(np.nan_to_num(surfH, nan=0.0), 0, 12000)
+                        dstH = grade_beaches(dstH, iswH, surfH, beach_width, beach_slope)
                 dst = np.ascontiguousarray(dstH[h0:h0 + nrows])
             else:
                 band_pre = 0
@@ -1015,6 +1088,27 @@ def build_streaming(vrt_path, bbox_latlon, block_size_m, utm_zone, water_geoms,
 
 # --- CLI -----------------------------------------------------------------
 
+def _cached_tile_paths(cache_dir: Path, newest_first: bool = True):
+    """All cached .tif tiles in a dir, for an offline (--use-cached-tiles)
+    rebuild. 3DEP tiles are returned newest acquisition first so the VRT (which
+    reverses the list) draws the newest on top and older fills the gaps;
+    DOGAMI fill order is irrelevant. Year is parsed from the USGS filename
+    (e.g. PortlandMetro_B24 -> 2024, OLCMetro_2019 -> 2019)."""
+    import re
+    tiles = sorted(Path(cache_dir).glob("*.tif"))
+    if not newest_first:
+        return tiles
+
+    def year(p):
+        m = re.search(r"_B(\d\d)\b", p.name)        # batch code, e.g. _B24
+        if m:
+            return 2000 + int(m.group(1))
+        m = re.search(r"(20\d\d)", p.name)
+        return int(m.group(1)) if m else 0
+
+    return sorted(tiles, key=lambda p: (-year(p), p.name))
+
+
 def parse_bbox(s: str):
     parts = [float(x) for x in s.split(",")]
     if len(parts) != 4:
@@ -1059,6 +1153,19 @@ def main(argv=None):
                    help="Where to cache downloaded Copernicus tiles")
     p.add_argument("--keep-mosaic", action="store_true",
                    help="Keep the intermediate stitched GeoTIFF (debug)")
+    p.add_argument("--use-cached-tiles", action="store_true",
+                   help="Offline rebuild: skip the TNM/DOGAMI discovery APIs "
+                        "(which re-query every run and are flaky) and build the "
+                        "VRT straight from the tiles already in --cache-dir. "
+                        "Use when all tiles are cached from a prior run.")
+    p.add_argument("--beach-width", type=int, default=0,
+                   help="Beach-grading: cap dry-land height within this many "
+                        "blocks of water to a gentle ramp from the waterline, "
+                        "softening steep banks into beaches. 0 = off. Needs "
+                        "void-fill on (default).")
+    p.add_argument("--beach-slope", type=float, default=0.5,
+                   help="Beach ramp slope (blocks of rise per block from water). "
+                        "Lower = gentler/flatter beach. Only with --beach-width.")
     p.add_argument("--anchor-world-x", type=int, default=0)
     p.add_argument("--anchor-world-z", type=int, default=0)
     p.add_argument("--skip-water-mask", action="store_true",
@@ -1087,32 +1194,47 @@ def main(argv=None):
     print(f"cache:   {args.cache_dir}")
     print()
 
-    if args.source == "3dep":
-        paths = fetch_3dep_tiles_for_bbox(
-            south, west, north, east, args.cache_dir / "3dep"
-        )
-    else:
-        names = tiles_for_bbox(south, west, north, east)
-        print(f"tiles needed: {len(names)}")
-        paths = download_tiles(names, args.cache_dir / "copernicus")
-    if not paths:
-        sys.exit("ERROR: no tiles fetched — check the bbox and your network")
-
     # Out-of-core build: VRT (virtual mosaic, no array in RAM) + streamed
     # row-bands. RAM is bounded by one band, independent of map size.
     vrt_path = args.cache_dir / f"_mosaic_{args.name}.vrt"
-    build_vrt(paths, vrt_path)
 
-    # Optional: fill the holes 3DEP leaves with DOGAMI OR DTM. Gap-aware —
-    # pass the 3DEP VRT as the reference so DOGAMI is only pulled where 3DEP
-    # is nodata; the DOGAMI tiles are listed AFTER 3DEP (newest-first) so
-    # 3DEP stays on top and DOGAMI only fills the holes. Then rebuild the VRT.
-    if args.fill_dogami:
-        dogami = fetch_dogami_fill(
-            args.bbox, args.utm_zone, args.cache_dir / "dogami", ref_vrt=vrt_path)
-        if dogami:
-            paths = list(paths) + dogami
-            build_vrt(paths, vrt_path)
+    if args.use_cached_tiles:
+        # Offline rebuild: the discovery APIs (TNM, DOGAMI ArcGIS) are flaky and
+        # re-query every run. With all tiles already cached, assemble the VRT
+        # straight from the cache — 3DEP newest-first (build_vrt reverses so the
+        # newest draws on top), then DOGAMI to fill the gaps — and skip discovery.
+        paths = _cached_tile_paths(args.cache_dir / "3dep")
+        if args.fill_dogami:
+            paths = paths + _cached_tile_paths(args.cache_dir / "dogami",
+                                               newest_first=False)
+        if not paths:
+            sys.exit("ERROR: --use-cached-tiles but no .tif tiles in the cache")
+        print(f"offline: {len(paths)} cached tiles (3DEP + DOGAMI) -> VRT", flush=True)
+        build_vrt(paths, vrt_path)
+    else:
+        if args.source == "3dep":
+            paths = fetch_3dep_tiles_for_bbox(
+                south, west, north, east, args.cache_dir / "3dep"
+            )
+        else:
+            names = tiles_for_bbox(south, west, north, east)
+            print(f"tiles needed: {len(names)}")
+            paths = download_tiles(names, args.cache_dir / "copernicus")
+        if not paths:
+            sys.exit("ERROR: no tiles fetched — check the bbox and your network")
+
+        build_vrt(paths, vrt_path)
+
+        # Optional: fill the holes 3DEP leaves with DOGAMI OR DTM. Gap-aware —
+        # pass the 3DEP VRT as the reference so DOGAMI is only pulled where 3DEP
+        # is nodata; the DOGAMI tiles are listed AFTER 3DEP (newest-first) so
+        # 3DEP stays on top and DOGAMI only fills the holes. Then rebuild the VRT.
+        if args.fill_dogami:
+            dogami = fetch_dogami_fill(
+                args.bbox, args.utm_zone, args.cache_dir / "dogami", ref_vrt=vrt_path)
+            if dogami:
+                paths = list(paths) + dogami
+                build_vrt(paths, vrt_path)
 
     # Grid geometry up front (for the water-mask CRS + the meta).
     width, height, utm_bounds, _dt, dst_crs = compute_dst_grid(
@@ -1126,7 +1248,8 @@ def main(argv=None):
 
     build_streaming(vrt_path, args.bbox, args.block_size, args.utm_zone, water_geoms,
                     bin_path, preview_path, args.band_rows,
-                    fill_voids=args.fill_voids)
+                    fill_voids=args.fill_voids,
+                    beach_width=args.beach_width, beach_slope=args.beach_slope)
 
     write_meta(
         meta_path,
