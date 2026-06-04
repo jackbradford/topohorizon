@@ -50,5 +50,15 @@ namespace RealisticWorlds.Topo
         /// have a visible bed instead of a paper-thin sheet.
         /// </summary>
         public int WaterDepthBlocks { get; set; } = 4;
+
+        /// <summary>
+        /// Harmony override for VS's altitude-temperature lapse. Vanilla cools
+        /// temperature by (Y - seaLevel)/1.5 (~157 C/km) — tuned for compressed
+        /// worlds; on real 1 m terrain it freezes everything above ~150 m
+        /// (snow/gravel hills). This replaces the 1.5 divisor: bigger = gentler
+        /// lapse. 15 ≈ 16 C/km → forested foothills, snow only on high peaks.
+        /// Set 1.5 for vanilla behavior. Applied by ClimateLapsePatch (server).
+        /// </summary>
+        public float AltitudeTempLapseDivisor { get; set; } = 15f;
     }
 }

@@ -37,6 +37,7 @@ namespace RealisticWorlds.Topo
             if (coreApi.Side != EnumAppSide.Server) return;
             var api = (ICoreServerAPI)coreApi;
             TopoConfig config = LoadConfig(api);
+            ClimateLapsePatch.LapseDivisor = config.AltitudeTempLapseDivisor;   // gentle altitude lapse
             if (!config.SeaLevelBlockOverride.HasValue)
             {
                 api.Logger.Warning("[IWRWTopo] topo.json has no seaLevelBlockOverride; "
