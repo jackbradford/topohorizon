@@ -27,7 +27,7 @@ using (var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read))
     if (hdr[0] != (byte)'V' || hdr[1] != (byte)'T' || hdr[2] != (byte)'O' || hdr[3] != (byte)'P')
         throw new InvalidDataException("missing VTOP magic");
     uint ver = BitConverter.ToUInt32(hdr.Slice(4, 4));
-    if (ver != 2) throw new InvalidDataException($"version {ver} != 2");
+    if (ver != 2 && ver != 3) throw new InvalidDataException($"version {ver} != 2 or 3");
     width = (int)BitConverter.ToUInt32(hdr.Slice(8, 4));
     height = (int)BitConverter.ToUInt32(hdr.Slice(12, 4));
 
