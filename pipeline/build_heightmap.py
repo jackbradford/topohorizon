@@ -39,6 +39,12 @@ from tqdm import tqdm
 COPERNICUS_BASE = "https://copernicus-dem-30m.s3.amazonaws.com"
 TNM_API = "https://tnmaccess.nationalmap.gov/api/v1/products"
 TNM_DATASET_1M = "Digital Elevation Model (DEM) 1 meter"
+# DOGAMI Oregon statewide bare-earth DTM (3 ft lidar; elevation in
+# International FEET; native Oregon Lambert). ArcGIS ImageServer exportImage
+# reprojects to any SR server-side. Used to fill OR gaps under 3DEP 1 m.
+DOGAMI_DTM_URL = ("https://gis.dogami.oregon.gov/arcgis/rest/services/lidar/"
+                  "DIGITAL_TERRAIN_MODEL_MOSAIC/ImageServer/exportImage")
+FEET_TO_M = 0.3048
 
 
 # --- Tile naming + URLs --------------------------------------------------
@@ -589,6 +595,75 @@ def write_meta(meta_path: Path, *, name: str, width: int, height: int,
     print(f"wrote meta: {meta_path}", flush=True)
 
 
+# --- DOGAMI gap fill (Oregon 3 ft DTM) ----------------------------------
+
+def fetch_dogami_fill(bbox_latlon, utm_zone, cache_dir, tile_px=2048):
+    """
+    Fill OR gaps with DOGAMI's statewide bare-earth DTM (3 ft lidar) via its
+    ArcGIS ImageServer exportImage API — requested directly in UTM (server
+    reprojects from Oregon Lambert) at 1 m, tiled, elevation converted
+    FEET->METERS. Returns local GeoTIFF paths to list UNDER the 3DEP tiles
+    (3DEP wins where it exists; DOGAMI fills the holes). Oregon only — tiles
+    that come back all-nodata (outside OR coverage) are skipped.
+    """
+    import io
+    import time
+    import requests
+    import rasterio
+    epsg = 32600 + utm_zone
+    dst_crs = f"EPSG:{epsg}"
+    w0, s0, e0, n0 = transform_bounds(
+        "EPSG:4326", dst_crs,
+        bbox_latlon[1], bbox_latlon[0], bbox_latlon[3], bbox_latlon[2], densify_pts=21)
+    w0, s0, e0, n0 = math.floor(w0), math.floor(s0), math.ceil(e0), math.ceil(n0)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    xs = list(range(int(w0), int(e0), tile_px))
+    ys = list(range(int(s0), int(n0), tile_px))
+    print(f"fetching DOGAMI DTM fill (OR 3ft->1m, feet->m): up to {len(xs)*len(ys)} tiles...", flush=True)
+    paths, empty, failed = [], 0, 0
+    for x in xs:
+        x1 = min(x + tile_px, int(e0))
+        for y in ys:
+            y1 = min(y + tile_px, int(n0))
+            out = cache_dir / f"dogami_{x}_{y}.tif"
+            if out.exists() and out.stat().st_size > 0:
+                paths.append(out)
+                continue
+            params = dict(bbox=f"{x},{y},{x1},{y1}", bboxSR=epsg, imageSR=epsg,
+                          size=f"{x1 - x},{y1 - y}", format="tiff", pixelType="F32",
+                          f="image", noData=-9999)
+            data = None
+            for attempt in range(4):   # ImageServer 500s intermittently under load
+                try:
+                    r = requests.get(DOGAMI_DTM_URL, params=params, timeout=180)
+                    r.raise_for_status()
+                    if not r.headers.get("content-type", "").startswith("image"):
+                        raise RuntimeError(f"non-image response: {r.text[:120]}")
+                    data = r.content
+                    break
+                except Exception as ex:
+                    if attempt == 3:
+                        print(f"  DOGAMI tile ({x},{y}) failed: {ex}", flush=True)
+                        failed += 1
+                    else:
+                        time.sleep(1.0 * (attempt + 1))
+            if data is None:
+                continue
+            with rasterio.open(io.BytesIO(data)) as ds:
+                a = ds.read(1)
+                prof = ds.profile
+            m = np.where(a == -9999.0, -9999.0, a * FEET_TO_M).astype("float32")
+            if not np.any(m != -9999.0):
+                empty += 1                      # outside OR coverage
+                continue
+            prof.update(dtype="float32", nodata=-9999.0, compress="deflate", tiled=True)
+            with rasterio.open(out, "w", **prof) as dst:
+                dst.write(m, 1)
+            paths.append(out)
+    print(f"  DOGAMI fill: {len(paths)} tiles with data ({empty} empty, {failed} failed)", flush=True)
+    return paths
+
+
 # --- Streaming (out-of-core) build --------------------------------------
 
 def build_vrt(paths, vrt_path: Path) -> Path:
@@ -816,6 +891,9 @@ def main(argv=None):
     p.add_argument("--band-rows", type=int, default=2048,
                    help="Streaming band height in rows. RAM ~= band-rows * width "
                         "* 4 bytes; lower it if the build OOMs, raise for speed.")
+    p.add_argument("--fill-dogami", action="store_true",
+                   help="Fill nodata gaps with DOGAMI's Oregon bare-earth DTM "
+                        "(3 ft lidar -> 1 m, feet->m), listed under 3DEP. Oregon only.")
     args = p.parse_args(argv)
 
     south, west, north, east = args.bbox
@@ -837,6 +915,12 @@ def main(argv=None):
         paths = download_tiles(names, args.cache_dir / "copernicus")
     if not paths:
         sys.exit("ERROR: no tiles fetched — check the bbox and your network")
+
+    # Optional: fill gaps with DOGAMI OR DTM, listed AFTER 3DEP (newest-first)
+    # so 3DEP ends up on top in the VRT and DOGAMI only fills the holes.
+    if args.fill_dogami:
+        paths = list(paths) + fetch_dogami_fill(
+            args.bbox, args.utm_zone, args.cache_dir / "dogami")
 
     # Out-of-core build: VRT (virtual mosaic, no array in RAM) + streamed
     # row-bands. RAM is bounded by one band, independent of map size.
