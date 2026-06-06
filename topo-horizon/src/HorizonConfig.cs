@@ -126,6 +126,17 @@ namespace TopoHorizon
         public int[] LodDetailRingChunks { get; set; } = new[] { 8, 16, 32, 64 };
 
         /// <summary>
+        /// M3: top level of the clipmap node pyramid. A level-ℓ node covers
+        /// 2^ℓ × 2^ℓ chunks (32·2^ℓ m), so level 8 ≈ 8.2 km/node and the whole
+        /// portland2 world (~48 km) is a handful of level-8 nodes. The
+        /// `/buildpyramid` sweep folds levels 1..this, and edits re-fold the
+        /// ancestor chain up to this. 8 covers ~64 km radius render reach; raise
+        /// only if targeting a larger world. Level 0 (per-block detail-0) is the
+        /// LodColumnStore base and isn't counted here.
+        /// </summary>
+        public int LodMaxNodeLevel { get; set; } = 8;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

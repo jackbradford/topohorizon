@@ -326,14 +326,44 @@ the read primitives are:
 - **Never `GetChunk` without loading first** — it's a resident-only
   dictionary lookup (null for saved-but-unloaded).
 
-The sweep extracts detail-0 (Done-pass, with trees) per column, writes
-level 0, and folds ancestors when a node's four children are present.
-Recommended: a dedicated pre-RunGame build launch using
-`BlockingLoadChunkColumn` for the one-time full build; the in-game
-async command as the convenient fallback. (An offline tool reading the
-SQLite DB directly would be fastest, but `GameDatabase`/`ServerChunk.FromBytes`
-are not public, so it would mean re-implementing the protobuf+ZSTD+palette
-decode — defer.)
+**IMPLEMENTED (P3) — two commands + edit propagation, split so the pure
+fold is isolated from the engine-bound fill:**
+
+- **`/topohorizon fillbase <radius>`** — extends level-0 (detail-0 in
+  `LodColumnStore`) world-wide from the savegame. A tick-driven driver
+  (`OnFillTick`, idle unless active): pre-filters with
+  `BlockingTestMapChunkExists` (skips never-generated columns so it can't
+  worldgen/extend the world), issues `LoadChunkColumnPriority`
+  (`KeepLoaded=false`, never peek) up to `FillMaxInFlight=32`, and on each
+  tick extracts a budget (`FillProcessBudget=16`) of freshly-loaded columns
+  on the main thread → `columnStore.SchedulePut`. `OnLoaded` only hands the
+  coord back via a `ConcurrentQueue`, so all `WorldManager`/`GetChunk` calls
+  stay on the tick. **Caveat:** run as the sole activity (extracts from
+  freshly-loaded live chunks; auto-unload ~12 s gives the window). Uses the
+  in-game (`LoadChunkColumnPriority`) path, not the faster pre-RunGame
+  `BlockingLoadChunkColumn` — a dedicated pre-RunGame launcher is a later
+  optimization if the in-game sweep is too slow.
+- **`/topohorizon buildpyramid <radius>`** — folds levels 1..`LodMaxNodeLevel`
+  bottom-up via `LodPyramidBuilder.FoldRange` on a background `Task`
+  (reads level-0 via `LodColumnStore.TryGet`, folds with
+  `LodNodeAggregator`, `pyramid.Put`, then `SaveAll`). Per-level progress
+  logged. Run `fillbase` first; an empty base just writes 0 nodes.
+- **`/topohorizon m2fold`** — in-game test: folds the 4 loaded chunks of the
+  caller's level-1 node and reports the node (validates stitch+fold against
+  real terrain).
+- **Edit propagation** — `DrainDetailDirty` now calls
+  `RefoldEditedAncestors` → off-thread `LodPyramidBuilder.RefoldAncestors`
+  (commits the edited detail-0 to the pyramid base, then re-folds the
+  ancestor chain to `LodMaxNodeLevel`). Goal #1 satisfied for the node
+  pyramid. Small edits naturally vanish at coarse levels (majority vote).
+- **Verified offline** (`/tmp/p3test`): `FoldRange` level0→1 and 4×4→level2,
+  `RefoldAncestors` (edit visible at L1, voted away at L2), empty-region.
+  **Not yet verifiable:** the `fillbase` load sweep + command engine glue —
+  needs a live server (deploy after pregen).
+- A dedicated pre-RunGame offline builder (`BlockingLoadChunkColumn`, or
+  reading the SQLite DB directly — `GameDatabase`/`ServerChunk.FromBytes`
+  aren't public, so that means re-implementing protobuf+ZSTD+palette decode)
+  stays deferred; the in-game `fillbase`+`buildpyramid` is the v1.
 
 **Incremental update** (during pregen, and forever after for edits):
 
@@ -449,12 +479,16 @@ using a custom projection**:
   `LodNodePyramid` router/geometry; offline-tested (round-trip, per-level
   isolation, 300-region evict→reload, routing, fold→store→reload). Not yet
   wired into the server (that's P3).
-- **P3 — Build (next).** Wire `LodNodeStore`/`LodNodePyramid` into
-  `HorizonServerMod` (Init under the per-world dir). Incremental
-  ancestor-dirty + fold into the extract & edit paths; `/buildpyramid`
-  world sweep using the load path (`BlockingLoadChunkColumn` pre-RunGame
-  or `LoadChunkColumnPriority`+`TestChunkExists` in-game — never peek;
-  §8.4). Run on portland2 after pregen → produces the on-disk pyramid.
+- **P3 — Build. ✅ CODE DONE (run pending pregen).** Wired
+  `LodNodeStore`/`LodNodePyramid` into `HorizonServerMod` (Init under
+  `nodes/`, SaveAll on world save, `LodMaxNodeLevel` config). Commands
+  `/topohorizon fillbase` (load-path detail-0 fill, never peek),
+  `/buildpyramid` (`LodPyramidBuilder.FoldRange` background fold), `m2fold`
+  (in-game fold test); edit propagation via `RefoldEditedAncestors`. Fold
+  orchestration offline-tested (`/tmp/p3test`); the fillbase load sweep +
+  command glue need a live server. **Not deployed** (don't restart
+  mid-pregen); run `fillbase` then `buildpyramid` on portland2 once pregen
+  completes.
 - **P4 — Clipmap renderer.** Fork the M1 tile machinery to node/level
   rings + the perceptual level ramp (§8.5) + skirts; stream nodes; drop
   the `MaxColumns` chunk cap. *This alone breaks the 2 km ceiling.*

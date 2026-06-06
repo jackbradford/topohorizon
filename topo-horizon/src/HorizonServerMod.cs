@@ -85,6 +85,13 @@ namespace TopoHorizon
         // with a per-world directory under columns/. Survives restart so the
         // pregen output is reusable across sessions — no recompute on join.
         private readonly LodCoarseStore coarseCache = new LodCoarseStore();
+        // M3/P3: clipmap node pyramid (levels >= 1) + unified accessor over it
+        // and the detail-0 columnStore (level 0). Folded by /buildpyramid and
+        // by edits; read by the (P4) clipmap renderer. Initialized in
+        // OnSaveGameLoaded (null until a world is loaded).
+        private readonly LodNodeStore nodeStore = new LodNodeStore();
+        private LodNodePyramid pyramid;
+        private int maxNodeLevel;
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
         // M2.10: columns whose blocks were EDITED in-session -> value is the last
@@ -102,6 +109,24 @@ namespace TopoHorizon
         private long lastRescanMs;
         private int genBudgetPerTick;
         private long rescanIntervalMs;
+
+        // M3/P3 fillbase: load-path sweep that extends detail-0 (columnStore)
+        // world-wide from the savegame so /buildpyramid has a complete base.
+        // Uses LoadChunkColumnPriority — NOT peek (peek regenerates and ignores
+        // the save; see doc Q1). All WorldManager/GetChunk calls run on the fill
+        // tick (main thread); OnLoaded only hands the coord back via a
+        // thread-safe queue. Run as the SOLE activity (no other players
+        // exploring) — the tick extracts from freshly-loaded live chunks.
+        private const int FillTickIntervalMs = 100;
+        private const int FillMaxInFlight = 32;       // loads issued but not yet processed
+        private const int FillProcessBudget = 16;     // chunks extracted per tick
+        private readonly Queue<(int X, int Z)> fillQueue = new();
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(int X, int Z)> fillReady = new();
+        private int fillInFlight;                      // touched only on the fill tick (main thread)
+        private bool fillActive;
+        private int fillTotal, fillDone, fillSkipped;
+        private long fillLastLogMs;
+        private IServerPlayer fillCaller;
 
         // Initial-sync jobs: the full store can be tens of MB serialized,
         // which exceeds VS's non-creative 1 MB packet cap. Each joining player
@@ -193,6 +218,7 @@ namespace TopoHorizon
             detailRingChunks = (config.LodDetailRingChunks != null && config.LodDetailRingChunks.Length > 0)
                 ? config.LodDetailRingChunks
                 : new[] { 8, 16, 32, 64 };
+            maxNodeLevel = Math.Max(1, config.LodMaxNodeLevel);
             api.Logger.Notification(
                 "[TopoHorizon] LOD detail ramp (seam-relative, chunks/band): [{0}] + detail{1} tail",
                 string.Join(", ", detailRingChunks), LodDetailLevels.MaxDetail);
@@ -230,6 +256,7 @@ namespace TopoHorizon
             api.Event.PlayerDisconnect += OnPlayerDisconnect;
             api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
             api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
+            api.Event.RegisterGameTickListener(OnFillTick, FillTickIntervalMs);  // M3/P3 fillbase driver (idle unless a fill is active)
 
             api.Logger.Notification(
                 "[TopoHorizon] LOD gen: ring={0} chunks, MaxChunkRadius={1}, budget={2} chunks/sec ({3}/tick), rescan every {4}s",
@@ -289,6 +316,20 @@ namespace TopoHorizon
                 .WithDescription("M2.8 experiment: emit LOD chunks for every chunk within <chunks> Chebyshev radius regardless of the real-chunk disc. 0 = restore normal disc-cull behavior. Use with `.topohorizon dbg realover on` on the client to make real chunks render over LOD.")
                 .WithArgs(api.ChatCommands.Parsers.Int("chunks"))
                 .HandleWith(OnEmitAllCommand)
+                .EndSubCommand()
+                .BeginSubCommand("fillbase")
+                .WithDescription("M3/P3: load every pre-generated chunk in <radius> from the savegame (NOT worldgen) and extract its detail-0 into the column store, so /buildpyramid has a complete level-0 base. Run as the sole activity; progress logs every 5s.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .HandleWith(OnFillBaseCommand)
+                .EndSubCommand()
+                .BeginSubCommand("buildpyramid")
+                .WithDescription("M3/P3: fold the clipmap node pyramid (levels 1..LodMaxNodeLevel) from detail-0 within <radius> chunks of caller. Run /fillbase first if the base is sparse. Background; progress in the log.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .HandleWith(OnBuildPyramidCommand)
+                .EndSubCommand()
+                .BeginSubCommand("m2fold")
+                .WithDescription("M3 test: fold the 4 loaded chunks of the caller's level-1 node and report the resulting node (validates stitch+fold in-game).")
+                .HandleWith(OnM2FoldCommand)
                 .EndSubCommand();
         }
 
@@ -315,6 +356,8 @@ namespace TopoHorizon
             lodFilePath = Path.Combine(baseDir, "summary.lod");
             columnStore.Init(Path.Combine(baseDir, "columns"));  // M2.5a region files
             coarseCache.Init(Path.Combine(baseDir, "coarse"));   // M2.7 disk-persistent coarse
+            nodeStore.Init(Path.Combine(baseDir, "nodes"));      // M3/P3 clipmap node pyramid (levels >= 1)
+            pyramid = new LodNodePyramid(columnStore, nodeStore);
 
             try
             {
@@ -340,6 +383,7 @@ namespace TopoHorizon
                 store.Save(lodFilePath);
                 columnStore.SaveAll();  // M2.5a: flush dirty region files
                 coarseCache.SaveAll();  // M2.7: flush coarse cache region files
+                nodeStore.SaveAll();    // M3/P3: flush clipmap node pyramid
                 sapi.Logger.Notification(
                     "[TopoHorizon] Saved {0} chunk summaries to {1}; column store flushed ({2} chunks / {3} regions resident)",
                     store.Count, lodFilePath, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
@@ -458,9 +502,34 @@ namespace TopoHorizon
                 for (int d = 1; d <= LodDetailLevels.MaxDetail; d++)
                     coarseCache.Put(cx, cz, d, LodColumnDownsampler.DownsampleTo(grid, d));
                 EnqueueColumnForAllInRangePlayers(cx, cz);
+                RefoldEditedAncestors(cx, cz, grid);   // M3/P3: propagate the edit up the node pyramid
             }
             if (done != null)
                 foreach (var k in done) detailDirty.Remove(k);
+        }
+
+        // M3/P3: after an edit re-extracts a chunk's detail-0, re-fold its
+        // ancestor node chain (levels 1..maxNodeLevel) so distant LOD reflects
+        // the change. Off-thread — the pyramid's stores are thread-safe and the
+        // fold is pure. Commits the edited detail-0 to the pyramid base first so
+        // the level-1 fold reads the fresh grid (columnStore.SchedulePut above
+        // is async, so we can't rely on it being applied yet).
+        private void RefoldEditedAncestors(int cx, int cz, LodColumnGrid editedGrid)
+        {
+            if (pyramid == null) return;
+            var ng = editedGrid; int ncx = cx, ncz = cz, ml = maxNodeLevel;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    pyramid.Put(ncx, ncz, 0, ng);
+                    LodPyramidBuilder.RefoldAncestors(pyramid, ncx, ncz, ml);
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error("[TopoHorizon] node refold failed ({0},{1}): {2}", ncx, ncz, ex);
+                }
+            });
         }
 
         /// <summary>
@@ -1649,6 +1718,192 @@ namespace TopoHorizon
             });
 
             return TextCommandResult.Success(startMsg);
+        }
+
+        // --- M3/P3: fillbase + buildpyramid + m2fold -------------------------
+
+        /// <summary>
+        /// fillbase driver (idle unless a sweep is active). Each tick: drain a
+        /// budget of freshly-loaded columns (extract detail-0 on the main
+        /// thread, store via columnStore), then issue more savegame loads up to
+        /// the in-flight cap. Never peeks. See the fill-state fields.
+        /// </summary>
+        private void OnFillTick(float dt)
+        {
+            if (!fillActive) return;
+
+            // 1) process freshly-loaded columns (main thread: GetChunk + extract).
+            int processed = 0;
+            while (processed < FillProcessBudget && fillReady.TryDequeue(out var rc))
+            {
+                fillInFlight--;
+                processed++;
+                var column = GetLoadedColumn(rc.X, rc.Z);
+                if (column == null) { fillSkipped++; continue; }   // unloaded before we got to it
+                try
+                {
+                    var grid = LodColumnExtractor.Extract(column, rc.X, rc.Z);
+                    columnStore.SchedulePut(rc.X, rc.Z, grid);
+                    fillDone++;
+                }
+                catch (Exception ex)
+                {
+                    fillSkipped++;
+                    sapi.Logger.Warning("[TopoHorizon] fillbase extract failed ({0},{1}): {2}", rc.X, rc.Z, ex.Message);
+                }
+            }
+
+            // 2) issue more loads up to the in-flight cap.
+            while (fillInFlight < FillMaxInFlight && fillQueue.Count > 0)
+            {
+                var (cx, cz) = fillQueue.Dequeue();
+                if (columnStore.Has(cx, cz)) { fillDone++; continue; }   // already captured
+                fillInFlight++;
+                int ccx = cx, ccz = cz;
+                sapi.WorldManager.LoadChunkColumnPriority(cx, cz, new ChunkLoadOptions
+                {
+                    KeepLoaded = false,
+                    OnLoaded = () => fillReady.Enqueue((ccx, ccz))   // any thread: queue is thread-safe
+                });
+            }
+
+            // 3) periodic progress.
+            long now = sapi.World.ElapsedMilliseconds;
+            if (now - fillLastLogMs > 5000)
+            {
+                fillLastLogMs = now;
+                sapi.Logger.Notification(
+                    "[TopoHorizon] fillbase: {0}/{1} done ({2} skipped, {3} in flight, {4} queued)",
+                    fillDone, fillTotal, fillSkipped, fillInFlight, fillQueue.Count);
+            }
+
+            // 4) completion (fillInFlight counts queued-ready items too, so 0 => drained).
+            if (fillQueue.Count == 0 && fillInFlight == 0 && fillReady.IsEmpty)
+            {
+                fillActive = false;
+                columnStore.SaveAll();
+                string msg = string.Format(
+                    "[TopoHorizon] fillbase complete: detail-0 filled for {0} chunks ({1} skipped) of {2}. Now run /topohorizon buildpyramid.",
+                    fillDone, fillSkipped, fillTotal);
+                sapi.Logger.Notification(msg);
+                fillCaller?.SendMessage(0, msg, EnumChatType.CommandSuccess);
+                fillCaller = null;
+            }
+        }
+
+        private TextCommandResult OnFillBaseCommand(TextCommandCallingArgs args)
+        {
+            if (fillActive) return TextCommandResult.Error("A fillbase sweep is already running.");
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int radius = (int)args[0];
+            if (radius < 1) return TextCommandResult.Error("radius must be >= 1");
+            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+
+            fillQueue.Clear();
+            while (fillReady.TryDequeue(out _)) { }
+            fillInFlight = 0; fillDone = 0; fillSkipped = 0;
+            int existing = 0, missing = 0;
+            for (int dz = -radius; dz <= radius; dz++)
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int cx = pcx + dx, cz = pcz + dz;
+                    if (columnStore.Has(cx, cz)) { existing++; continue; }
+                    if (!sapi.WorldManager.BlockingTestMapChunkExists(cx, cz)) { missing++; continue; }
+                    fillQueue.Enqueue((cx, cz));
+                }
+            fillTotal = fillQueue.Count;
+            fillCaller = args.Caller?.Player as IServerPlayer;
+            fillActive = fillTotal > 0;
+            fillLastLogMs = sapi.World.ElapsedMilliseconds;
+            string msg = string.Format(
+                "[topohorizon fillbase] radius={0}: {1} chunks to load from the savegame "
+                + "({2} already have detail-0, {3} not generated). Loads via the savegame, not worldgen; "
+                + "run as the sole activity. Progress logs every 5s.",
+                radius, fillTotal, existing, missing);
+            sapi.Logger.Notification(msg);
+            return TextCommandResult.Success(msg);
+        }
+
+        private TextCommandResult OnBuildPyramidCommand(TextCommandCallingArgs args)
+        {
+            if (pyramid == null) return TextCommandResult.Error("Pyramid not initialized (no world loaded).");
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int radius = (int)args[0];
+            if (radius < 1) return TextCommandResult.Error("radius must be >= 1");
+            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+            int cx0 = pcx - radius, cz0 = pcz - radius, cx1 = pcx + radius, cz1 = pcz + radius;
+            int ml = maxNodeLevel;
+            var caller = args.Caller?.Player as IServerPlayer;
+
+            string startMsg = string.Format(
+                "[topohorizon buildpyramid] radius={0}, folding levels 1..{1} from detail-0 "
+                + "(run /topohorizon fillbase first if the base is sparse). Background; progress in the log.",
+                radius, ml);
+            sapi.Logger.Notification(startMsg);
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    int total = LodPyramidBuilder.FoldRange(pyramid, cx0, cz0, cx1, cz1, ml,
+                        (level, built, scanned) => sapi.Logger.Notification(
+                            "[topohorizon buildpyramid] level {0}: {1}/{2} nodes built ({3:F1}s)",
+                            level, built, scanned, sw.Elapsed.TotalSeconds));
+                    pyramid.SaveAll();
+                    string doneMsg = string.Format(
+                        "[topohorizon buildpyramid] done: {0} nodes written across levels 1..{1} in {2:F1}s.",
+                        total, ml, sw.Elapsed.TotalSeconds);
+                    sapi.Logger.Notification(doneMsg);
+                    if (caller != null)
+                        sapi.Event.EnqueueMainThreadTask(
+                            () => caller.SendMessage(0, doneMsg, EnumChatType.CommandSuccess),
+                            "topohorizon-buildpyramid-done");
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error("[topohorizon buildpyramid] failed: {0}", ex);
+                }
+            });
+            return TextCommandResult.Success(startMsg);
+        }
+
+        private TextCommandResult OnM2FoldCommand(TextCommandCallingArgs args)
+        {
+            var pos = args.Caller?.Pos;
+            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
+            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+            int nodeX = LodNodePyramid.ChunkToNode(pcx, 1), nodeZ = LodNodePyramid.ChunkToNode(pcz, 1);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var q = new LodColumnGrid[4];
+            int present = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                int qx = i & 1, qz = i >> 1;          // [qz*2 + qx]
+                int cx = LodNodePyramid.ChildNodeCoord(nodeX, qx);
+                int cz = LodNodePyramid.ChildNodeCoord(nodeZ, qz);
+                var column = GetLoadedColumn(cx, cz);
+                if (column != null) { q[i] = LodColumnExtractor.Extract(column, cx, cz); present++; }
+            }
+            var folded = LodNodeAggregator.FoldChildren(q);
+            sw.Stop();
+            if (folded == null)
+                return TextCommandResult.Error(
+                    $"No loaded chunks in level-1 node ({nodeX},{nodeZ}) to fold ({present}/4 present).");
+
+            int nonEmpty = 0;
+            for (int i = 0; i < folded.ColumnCount; i++)
+                if (folded.ColumnStart[i + 1] > folded.ColumnStart[i]) nonEmpty++;
+            string msg = string.Format(
+                "[m2fold] folded {0}/4 chunks -> level-1 node ({1},{2}): detail {3}, {4}x{4} cols, "
+                + "{5} non-empty, {6} segs, {7} ms.",
+                present, nodeX, nodeZ, folded.DetailLevel, folded.ColumnsPerEdge, nonEmpty, folded.Segments.Length,
+                sw.ElapsedMilliseconds);
+            sapi.Logger.Notification("[TopoHorizon] {0}", msg);
+            return TextCommandResult.Success(msg);
         }
 
         private bool TryComputeSummaryFromChunks(int chunkX, int chunkZ, IServerChunk[] column, out LodSummary summary)
