@@ -124,6 +124,28 @@ namespace TopoHorizon
         public int LodMaxPendingPerPlayer { get; set; } = 30000;
 
         /// <summary>
+        /// M2.10: when a player EDITS blocks, the affected column's detail-0 LOD
+        /// is re-extracted from the LIVE chunk this many ms after the last edit
+        /// (re-peeking would regenerate from worldgen and lose the edit). The
+        /// debounce keeps an in-progress build from re-capturing every tick.
+        /// </summary>
+        public int LodChangeSettleMs { get; set; } = 1500;
+
+        /// <summary>
+        /// M2.10: max columns whose detail-0 is re-extracted per drain tick after
+        /// edits. Bounds the main-thread re-extract cost so a bulk edit catches
+        /// up over several ticks instead of stalling one.
+        /// </summary>
+        public int LodChangeRecaptureBudgetPerTick { get; set; } = 2;
+
+        /// <summary>
+        /// M2.10: max columns whose coarse summary is (re)computed per drain
+        /// tick. Caps the previously-unbounded DrainDirty so a bulk change or a
+        /// mass chunk-load can't process thousands of columns in one tick.
+        /// </summary>
+        public int LodChangeSummaryBudgetPerTick { get; set; } = 128;
+
+        /// <summary>
         /// M2.8: how many blocks INSIDE the real-chunk disc the server emits
         /// LOD into. The default disc emit cutoff is `viewBlocks`; with this
         /// set to e.g. 128, the cutoff shrinks to `viewBlocks - 128`, so the

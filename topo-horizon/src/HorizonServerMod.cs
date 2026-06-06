@@ -81,6 +81,11 @@ namespace TopoHorizon
         private readonly LodCoarseStore coarseCache = new LodCoarseStore();
         private HashSet<(int X, int Z)> dirtyColumns;
         private HashSet<(int X, int Z)> dirtyForPush;  // updates needing to go out
+        // M2.10: columns whose blocks were EDITED in-session -> value is the last
+        // edit time (ms); detail-0 is re-extracted from the live chunk once the
+        // edits settle. Separate from dirtyColumns (which only refreshes the
+        // coarse summary) because detail-0 must read the LIVE chunk, not a peek.
+        private Dictionary<(int X, int Z), long> detailDirty;
         private IServerNetworkChannel channel;
         private string lodFilePath;
 
@@ -169,6 +174,7 @@ namespace TopoHorizon
             store = new LodSummaryStore();
             dirtyColumns = new HashSet<(int, int)>();
             dirtyForPush = new HashSet<(int, int)>();
+            detailDirty = new Dictionary<(int, int), long>();
             channel = api.Network.GetChannel(ChannelName);
 
             // Phase 5 state
@@ -337,6 +343,13 @@ namespace TopoHorizon
         private void OnChunkDirty(Vec3i chunkCoord, IWorldChunk chunk, EnumChunkDirtyReason reason)
         {
             dirtyColumns.Add((chunkCoord.X, chunkCoord.Z));
+            // M2.10: a real EDIT (not a load/gen, which the peek/load paths
+            // already cover) makes the column's detail-0 LOD stale. Mark it with
+            // the edit time so DrainDetailDirty re-extracts the live chunk once
+            // edits settle. Gate on a player being online so the headless pregen
+            // (which fires ChunkDirty per generated column) doesn't queue work.
+            if (reason == EnumChunkDirtyReason.MarkedDirty && playerColumnStates.Count > 0)
+                detailDirty[(chunkCoord.X, chunkCoord.Z)] = sapi.World.ElapsedMilliseconds;
         }
 
         // Columns loaded from disk (generated in a prior session) do NOT fire
@@ -356,6 +369,7 @@ namespace TopoHorizon
             var sw = System.Diagnostics.Stopwatch.StartNew();
             long t0 = sw.ElapsedMilliseconds;
             if (dirtyColumns.Count > 0) DrainDirty();
+            if (detailDirty.Count > 0) DrainDetailDirty();   // M2.10: re-extract edited columns' detail-0
             long t1 = sw.ElapsedMilliseconds;
             if (dirtyForPush.Count > 0) PushDirty();
             long t2 = sw.ElapsedMilliseconds;
@@ -382,17 +396,59 @@ namespace TopoHorizon
             }
         }
 
+        // Refresh the coarse summary for dirty columns. M2.10: budgeted per tick
+        // (was unbounded) so a bulk change or a mass chunk-load can't process
+        // thousands of columns in one tick and stall the server; the remainder
+        // carries to the next tick.
         private void DrainDirty()
         {
+            int budget = Math.Max(1, config.LodChangeSummaryBudgetPerTick);
+            List<(int, int)> done = null;
             foreach (var key in dirtyColumns)
             {
+                if (budget-- <= 0) break;
+                (done ??= new List<(int, int)>()).Add(key);
                 if (TryComputeSummary(key.X, key.Z, out var summary))
                 {
                     store.Put(key.X, key.Z, summary);
                     dirtyForPush.Add(key);
                 }
             }
-            dirtyColumns.Clear();
+            if (done != null)
+                foreach (var k in done) dirtyColumns.Remove(k);
+        }
+
+        // M2.10: re-extract detail-0 for columns whose blocks were EDITED, reading
+        // the LIVE chunk (a peek would regenerate from worldgen and drop the
+        // edit). Main-thread for safety — the live chunk is mutated by gameplay,
+        // so unlike the isolated peeked columns it can't be walked off-thread.
+        // Debounced (LodChangeSettleMs, so an in-progress build settles first)
+        // and budgeted (LodChangeRecaptureBudgetPerTick, so bulk edits catch up
+        // over several ticks). Reuses the peek path's store/pyramid/push steps.
+        private void DrainDetailDirty()
+        {
+            long now = sapi.World.ElapsedMilliseconds;
+            long settle = config.LodChangeSettleMs;
+            int budget = Math.Max(1, config.LodChangeRecaptureBudgetPerTick);
+            List<(int, int)> done = null;
+            foreach (var kv in detailDirty)
+            {
+                if (budget <= 0) break;
+                if (now - kv.Value < settle) continue;   // still being edited
+                (done ??= new List<(int, int)>()).Add(kv.Key);
+                budget--;
+                int cx = kv.Key.X, cz = kv.Key.Z;
+                var column = GetLoadedColumn(cx, cz);
+                if (column == null) continue;             // unloaded -> can't read live; drop
+                var grid = LodColumnExtractor.Extract(column, cx, cz);
+                columnStore.SchedulePut(cx, cz, grid);
+                coarseCache.Invalidate(cx, cz);
+                for (int d = 1; d <= LodDetailLevels.MaxDetail; d++)
+                    coarseCache.Put(cx, cz, d, LodColumnDownsampler.DownsampleTo(grid, d));
+                EnqueueColumnForAllInRangePlayers(cx, cz);
+            }
+            if (done != null)
+                foreach (var k in done) detailDirty.Remove(k);
         }
 
         /// <summary>
