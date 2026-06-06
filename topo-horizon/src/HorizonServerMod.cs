@@ -43,6 +43,12 @@ namespace TopoHorizon
         // doc/notes.vegetation-peek-nre.md.
         private EnumWorldGenPass lodPeekPass;
 
+        // M2.11: seam-relative detail ramp widths (chunks past the real-chunk
+        // edge), from HorizonConfig.LodDetailRingChunks. Index d = width of the
+        // detail-d band; everything past the sum is MaxDetail. See
+        // LodDetailLevels.DetailForDistance.
+        private int[] detailRingChunks;
+
         // PeekChunkColumn occasionally never fires its OnGenerated callback
         // (seen when a ring chunk races with normal chunk-loading near the
         // player's sent-radius edge). Such chunks would otherwise sit in
@@ -184,6 +190,12 @@ namespace TopoHorizon
             genBudgetPerTick = Math.Max(1, (config.LodGenChunksPerSec * LodGenTickIntervalMs + 999) / 1000);
             rescanIntervalMs = (long)config.LodGenRescanIntervalSec * 1000L;
             maxPendingPerPlayer = Math.Max(0, config.LodMaxPendingPerPlayer);
+            detailRingChunks = (config.LodDetailRingChunks != null && config.LodDetailRingChunks.Length > 0)
+                ? config.LodDetailRingChunks
+                : new[] { 8, 16, 32, 64 };
+            api.Logger.Notification(
+                "[TopoHorizon] LOD detail ramp (seam-relative, chunks/band): [{0}] + detail{1} tail",
+                string.Join(", ", detailRingChunks), LodDetailLevels.MaxDetail);
             if (!Enum.TryParse(config.LodPeekPass, ignoreCase: true, out lodPeekPass)
                 || lodPeekPass == EnumWorldGenPass.None)
             {
@@ -547,6 +559,7 @@ namespace TopoHorizon
                 // is the one we evict when a closer chunk comes along.
                 _staleInDisc.Clear();
                 IServerPlayer isp = st.Player;
+                int seam = SeamRadiusChunks(isp);   // M2.11: detail ramp is seam-relative
                 _topK.Clear();
                 int K = MaxColumnBatchGrids;
                 var swPc = System.Diagnostics.Stopwatch.StartNew();
@@ -599,7 +612,7 @@ namespace TopoHorizon
                 {
                     var entry = _columnScratch[i];
                     var key = entry.Key;
-                    int detail = LodDetailLevels.DetailForDistance(entry.Dist);
+                    int detail = LodDetailLevels.DetailForDistance(entry.Dist, seam, detailRingChunks);
 
                     // Cache-first: if the target detail is already cached, we
                     // never need to touch columnStore (which can page from
@@ -930,6 +943,7 @@ namespace TopoHorizon
                 if (sentRadius <= 0) continue;  // chunks still streaming; catch it next rescan
                 int maxR = Math.Max(sentRadius - 1, 1);
                 long maxRSq = (long)maxR * maxR;
+                int seam = SeamRadiusChunks(p as IServerPlayer);   // M2.11: detail ramp is seam-relative
 
                 int pcx = (int)Math.Floor(p.Entity.Pos.X / 32.0);
                 int pcz = (int)Math.Floor(p.Entity.Pos.Z / 32.0);
@@ -965,7 +979,7 @@ namespace TopoHorizon
                                 && !IsInsideVoxelDisc(p as IServerPlayer, dx, dz))
                             {
                                 int cheb = Math.Max(Math.Abs(dx), Math.Abs(dz));
-                                int target = LodDetailLevels.DetailForDistance(cheb);
+                                int target = LodDetailLevels.DetailForDistance(cheb, seam, detailRingChunks);
                                 if (!st.SentDetail.TryGetValue(key, out var cur) || cur != (byte)target)
                                     TryAddPending(st, key);
                             }
@@ -1275,6 +1289,21 @@ namespace TopoHorizon
             long farZBlocks = (Math.Abs((long)dz) + 1L) * 32L;
             long discBlocksSq = (long)innerEdge * innerEdge;
             return farXBlocks * farXBlocks + farZBlocks * farZBlocks <= discBlocksSq;
+        }
+
+        // M2.11: the player's real-chunk radius in chunks — the "seam" the
+        // detail ramp measures from. Mirrors IsInsideVoxelDisc's effective
+        // view-distance logic (CurrentChunkSentRadius during the join window,
+        // the approved view distance once it settles) so the per-block detail
+        // band lines up with where real chunks actually stop, at any view
+        // distance. Returns 0 if the player isn't ready yet.
+        private static int SeamRadiusChunks(IServerPlayer p)
+        {
+            if (p == null) return 0;
+            int sentRadius = p.CurrentChunkSentRadius;
+            int viewBlocks = p.WorldData?.LastApprovedViewDistance ?? 0;
+            int effectiveBlocks = viewBlocks >= 128 ? viewBlocks : sentRadius * 32;
+            return Math.Max(0, effectiveBlocks / 32);
         }
 
         /// <summary>

@@ -110,6 +110,22 @@ namespace TopoHorizon
         public int LodChunkRadius { get; set; } = 256;
 
         /// <summary>
+        /// M2.11: seam-relative detail ramp. Each entry is the width, in chunks
+        /// past the real-chunk edge (the "seam"), of one detail band:
+        ///   [0] = how far past the seam detail-0 (per-block, 1 m) extends,
+        ///   [1] = the next band at detail-1 (2 m columns),
+        ///   [2] = detail-2 (4 m), [3] = detail-3 (8 m).
+        /// Everything beyond the sum renders at MaxDetail (detail-4, 16 m), out
+        /// to <see cref="LodChunkRadius"/>. Measuring from the seam (not absolute
+        /// distance) keeps the per-block ring sitting just past the real chunks
+        /// at every view distance, instead of being hidden inside the disc at
+        /// high view distances or ballooning at low ones. Fewer than 4 entries
+        /// just means the missing bands collapse to MaxDetail sooner; an empty
+        /// array makes the whole ring MaxDetail. See LodDetailLevels.
+        /// </summary>
+        public int[] LodDetailRingChunks { get; set; } = new[] { 8, 16, 32, 64 };
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

@@ -58,6 +58,14 @@
   // the interior) — the server clamps + warns at startup otherwise.
   "lodChunkRadius": 256,
 
+  // Seam-relative detail ramp: width (in chunks past the real-chunk edge) of
+  // each detail band — [detail0, detail1, detail2, detail3]. Everything beyond
+  // the sum renders at detail 4 (16 m), out to lodChunkRadius. Measuring from
+  // the seam keeps the per-block (detail-0) ring just past the real chunks at
+  // every view distance. Default: per-block for 8 chunks (256 m) past the
+  // seam, then 2 m / 4 m / 8 m bands, then 16 m.
+  "lodDetailRingChunks": [ 8, 16, 32, 64 ],
+
   // Hard cap on a player's server-side Pending column-push backlog. The
   // push loop scans the whole Pending set each tick to pick the nearest
   // chunks; left unbounded it grows to ~190k after long walks and the scan

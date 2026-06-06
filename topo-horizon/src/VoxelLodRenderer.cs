@@ -321,7 +321,7 @@ namespace TopoHorizon
             // (~0.85*viewDist), so the distant ring and the overlap band are
             // untouched. See doc/notes.lag-and-close-lod.md issue 2.
             int viewDist = ResolveViewDist();
-            float nearCutoff = Math.Max(0f, config.LodNearCutoffBlocks);
+            float nearCutoff = EffectiveNearCutoff(viewDist);
             float nearCutoffSq = nearCutoff * nearCutoff;
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
@@ -829,6 +829,22 @@ namespace TopoHorizon
             return vd > 0 ? vd : 256;
         }
 
+        // M2.11 dead-band guard: the configured near cutoff (default 400) hides
+        // LOD close to the camera so it doesn't z-fight/float over real terrain.
+        // But at small view distances that fixed value can exceed where real
+        // chunks stop, leaving a ring with neither real chunks nor visible LOD.
+        // Never hide LOD past the seam (the real-chunk edge ≈ viewDist, minus
+        // the fog-overlap band the server emits into), so LOD is visible right
+        // where real chunks end regardless of view distance. At normal/large
+        // view distances seam ≫ 400, so the configured value is used unchanged.
+        private float EffectiveNearCutoff(int viewDist)
+        {
+            float nc = Math.Max(0f, config.LodNearCutoffBlocks);
+            float seamBlocks = viewDist - Math.Max(0f, config.LodFogOverlapBlocks);
+            if (seamBlocks > 0f && seamBlocks < nc) nc = seamBlocks;
+            return nc;
+        }
+
         public string DumpStats()
         {
             EntityPlayer entity = capi.World?.Player?.Entity;
@@ -837,8 +853,9 @@ namespace TopoHorizon
             int approvedVD = capi.World.Player.WorldData?.LastApprovedViewDistance ?? -1;
             int desiredViewDist = capi.World.Player.WorldData?.DesiredViewDistance ?? -1;
             int viewDist = ResolveViewDist();
-            // Match the actual render-side cull (config-driven nearCutoff).
-            float nearCutoff = Math.Max(0f, config.LodNearCutoffBlocks);
+            // Match the actual render-side cull (config-driven nearCutoff,
+            // dead-band-clamped to the seam — see EffectiveNearCutoff).
+            float nearCutoff = EffectiveNearCutoff(viewDist);
             float ncSq = nearCutoff * nearCutoff;
             int pcx = (int)Math.Floor(entity.CameraPos.X / CS);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / CS);
