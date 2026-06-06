@@ -137,6 +137,19 @@ namespace TopoHorizon
         public int LodMaxNodeLevel { get; set; } = 8;
 
         /// <summary>
+        /// M3/P4: clipmap finest-ring width in NODES per level (seam-anchored
+        /// geometric rings — see <c>LodClipmapPlan.SeamAnchoredRings</c>). Each
+        /// level is this many nodes wide, so level 0 (per-block) spans this many
+        /// chunks just past the seam, then 2 m, 4 m, … outward. Higher = sharper
+        /// just-past-the-seam terrain + more VRAM: the per-block ring scales with
+        /// this AND with view distance (at max view distance W=8 ≈ 3.6 k level-0
+        /// nodes ≈ ~180 MB; W=4 ≈ halves it; full 64 km clipmap ≈ ~660 MB at
+        /// W=8). The perceptual-lossless ideal (W≈49 at 1080p) is
+        /// VRAM-prohibitive (~several GB); 8 is the quality-forward default.
+        /// </summary>
+        public int LodClipmapRingWidthNodes { get; set; } = 8;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

@@ -383,33 +383,50 @@ fold is isolated from the engine-bound fill:**
 
 ### 8.5 Rendering — clipmap renderer
 
-Fork `ChunkLodRenderer`'s tile machinery into a node/level renderer:
+**Sub-phases:** P4a node planner (**✅ DONE**), P4b server node streaming,
+P4c client renderer. Fork `ChunkLodRenderer`'s tile machinery for P4c.
 
-- **Per-level node rings** centered on the player; a node has one
-  `MeshRef`. Rebuild dirty nodes nearest-first under a per-frame budget;
-  evict nodes outside their level's ring on player movement (boundary-
-  crossing trigger + hysteresis, as M1).
-- **Level selection by distance — the perceptual ramp (confirmed).** A
-  node's column spacing is `2^level` m; it's imperceptible once it falls
-  below one screen pixel, i.e. **spacing ≤ d · FOV/W** (d = distance, W =
-  screen width px; at 1080p/70° that's `spacing(m) ≤ d(m)/1573`). So pick
-  the coarsest level whose spacing still satisfies that at the node's
-  distance: detail-0 (1 m) out to ~1.6 km, L1 (2 m) to ~3.1 km, L2 (4 m)
-  to ~6.3 km, … (each ring ~2× the previous; all distances scale with
-  W/FOV — finer at higher res, the eye-acuity floor ~1 arcmin binds at
-  4K+). This is an **absolute-distance** rule; floor the finest ring at
-  this absolute distance rather than purely seam-relative (M2.11), so a
-  low-view-distance player still gets the full per-block ring the display
-  can resolve (the seam-relative M2.11 ramp coarsens too soon when the
-  seam is close — see §9 and the "detail-loss line" analysis). Generalize
-  `DetailForDistance` into `LevelForDistance` driving the screen/FOV ratio.
-- **Cracks between levels** (the classic clipmap T-junction): emit a
-  **vertical skirt** dropping each node's outer edge down a few metres so
-  level boundaries never show a gap. (M1 used N/E/NE skirt chunks; here
-  it's a per-node edge skirt.) Simpler and more robust than vertex
-  stitching across mismatched resolutions.
-- **Frustum cull** per node via the existing AABB + degenerate-plane skip
-  (`VoxelLodRenderer.AabbInFrustum`).
+**Level selection — seam-anchored geometric clipmap (corrects the
+"perceptual ramp").** The perceptual rule (spacing ≤ d·FOV/W ⇒ per-block
+resolvable to ~1.6 km, 2 m to ~3.1 km) is the lossless *upper bound*, but
+realized literally it's **VRAM-prohibitive**: per-block over the
+[seam, ~3 km] annulus is ~22 k level-0 nodes and ~9 levels ≈ ~200 k nodes
+≈ several GB. So the practical default is a **seam-anchored geometric
+clipmap** (`LodClipmapPlan.SeamAnchoredRings`): rings start at the seam,
+each level is a fixed width `W` nodes (config `LodClipmapRingWidthNodes`,
+default 8), node size doubles outward. This gives **per-block AT the seam**
+(a thin level-0 ring — the quality that matters) then coarsens
+geometrically; `W` is the quality↔VRAM dial, the perceptual rule its
+ceiling.
+
+- **P4a planner — `LodClipmapPlan` (IMPLEMENTED, offline-tested).** Pure,
+  shared (client + server). `Compute(camChunk, seam, levelOuterChunks[])`
+  emits the `ClipmapNode` set as nested square rings. **Correct by
+  construction:** each ring's outer box snaps to the next-coarser node size
+  (2^(ℓ+1)) and its inner hole snaps to its own (2^ℓ) using the previous
+  ring's outer radius, so the hole == the finer ring's outer box exactly and
+  every level-ℓ node is whole — **no cracks, no double-draw**. Verified
+  (`/tmp/p4test`): zero overlaps + zero interior gaps across camera parities
+  and three ring configs; per-block seam ring present; `W` lever halves the
+  per-block cost as expected.
+  - **Budget (seam=48 = max view dist, W=8, maxLevel=8, ~64 km reach):**
+    ~13.5 k nodes ≈ ~660 MB VRAM. The finest 3 levels dominate (~7.4 k):
+    per-block at a 1.5 km seam is intrinsically ~3.6 k level-0 nodes. Levers:
+    `W` (W=4 ≈ halves the per-block ring), `maxLevel` (cap to the world —
+    level 7 ≈ 67 km already covers portland2's ~48 km; levels 8+ are mostly
+    empty beyond the world), and a coarser finest level at a far seam if
+    desired. Tunable down to ~150–300 MB.
+- **P4c renderer** (deploy-gated): per-frame, run the planner; diff vs.
+  resident node meshes; request missing (from the streamed node store),
+  evict out-of-set; **batch nodes into tiles** (≈16×16 nodes/MeshRef, like
+  M1) so draw calls stay in the low hundreds even at ~13 k nodes; mesh via
+  `LodColumnMesher` + **skirts** (vertical edge drop) to hide level-boundary
+  cracks; frustum-cull per tile via the existing AABB + degenerate-plane
+  skip. Cap maxLevel to the horizon; drop the `MaxColumns=8192` chunk cap.
+- **P4b streaming** (deploy-gated): server runs the same planner per player
+  (seam = `SeamRadiusChunks`) and pushes the node grids (wire format
+  unchanged — `LodColumnBatch` of node grids; §8.8). Replaces/augments the
+  per-chunk `PushColumns`.
 
 ### 8.6 Depth — the real far-distance fix
 
@@ -489,9 +506,17 @@ using a custom projection**:
   command glue need a live server. **Not deployed** (don't restart
   mid-pregen); run `fillbase` then `buildpyramid` on portland2 once pregen
   completes.
-- **P4 — Clipmap renderer.** Fork the M1 tile machinery to node/level
-  rings + the perceptual level ramp (§8.5) + skirts; stream nodes; drop
-  the `MaxColumns` chunk cap. *This alone breaks the 2 km ceiling.*
+- **P4 — Clipmap renderer.** *Breaks the 2 km ceiling.* Sub-phases:
+  - **P4a — node planner `LodClipmapPlan`. ✅ DONE.** Seam-anchored
+    geometric rings (corrects the perceptual ramp — that's the lossless but
+    VRAM-prohibitive ceiling; default `W=8` nodes/ring via
+    `LodClipmapRingWidthNodes`). Correct-by-construction nested tiling
+    (no cracks/overlaps), offline-tested (`/tmp/p4test`); budget ~13.5 k
+    nodes / ~660 MB at max view dist + 64 km, tunable via `W`/`maxLevel`.
+  - **P4b — server node streaming** (deploy-gated): run the planner per
+    player, push node grids (wire unchanged).
+  - **P4c — client renderer** (deploy-gated): plan→diff→request/evict,
+    batch nodes into tiles, mesh + skirts, frustum cull, drop `MaxColumns`.
 - **P5 — Depth & atmosphere.** Custom far-projection pass (§8.6) + decoupled
   haze + origin rebasing. *This makes the far field look right.*
 
