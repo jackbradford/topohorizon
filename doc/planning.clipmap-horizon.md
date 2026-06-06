@@ -1,0 +1,459 @@
+# Clipmap Horizon — Milestone 3 Planning
+
+**Status:** **Design — not yet implemented.** Groundwork landed (M2.11
+seam-relative detail ramp + near-cutoff dead-band fix, see "Already done"
+below). This doc specifies the spatial-aggregation upgrade that lifts the
+voxel LOD horizon from its current ~2 km ceiling to the full portland2
+world (~48 km across) — and architecturally to 64 km+ — by rendering a
+quadtree/geometry-clipmap of voxel-column **nodes** instead of one mesh
+per chunk.
+
+It builds on `planning.full-lod-horizon.md` (M1/M2) and the engine facts
+gathered from the VS decompile (recorded below). Read that doc's "Goals
+(codified 2026-05-25)" first; this milestone honors all of them,
+especially #1 (LOD reflects real block content, edits must appear) and #3
+(pre-generate, serve from disk). It does **not** introduce the
+DEM-as-LOD shortcut excluded by that doc — the far field stays voxel.
+
+
+## 1. Why — the current ceiling
+
+The M2 voxel path renders **one `MeshRef` per chunk** (`VoxelLodRenderer`,
+`chunks` keyed by `(cx,cz)`), and the client store is hard-capped at
+`MaxColumns = 8192` (`HorizonClientStoreMod.cs:44`). Consequences:
+
+- **Resident coverage is pinned at ~8192 chunks ≈ a 50–60-chunk radius
+  (~2 km)** regardless of `LodChunkRadius = 256`. The LRU evicts the
+  furthest, so the ring can't grow past ~2 km no matter how much is
+  pre-generated.
+- **Detail levels reduce vertices, not node count.** A detail-4 chunk
+  (`DetailForDistance` → `BlockStep` 16, 2×2 columns) is still *one* grid,
+  *one* store entry, *one* draw call covering *one* 32×32 chunk. So every
+  count-based cost (store entries, GPU meshes, draw calls, per-frame cull
+  iterations) scales as the full ring area **O(R²)** with zero relief from
+  LODing.
+
+Per-chunk node counts make the goal impossible by construction:
+
+| Horizon | radius (chunks) | chunks in disc |
+|---|--:|--:|
+| 8 km | 256 | ~206 k |
+| 16 km | 512 | ~824 k |
+| 32 km | 1024 | ~3.3 M |
+| 48 km | 1500 | ~7.1 M |
+| 64 km | 2048 | ~13.2 M |
+
+The fix is the one DH uses: **merge distant area into larger quadtree
+nodes** so node count grows ~logarithmically with distance, not
+quadratically.
+
+
+## 2. Engine constraints (from the VS decompile — these shape the design)
+
+Verified against `VintagestoryLib.decompiled.cs` / `VintagestoryAPI.decompiled.cs`
+and the shader assets. (Corrects the earlier "infinite far plane" belief
+in M1/M2 notes.)
+
+- **Finite perspective projection.** `Mat4d.Perspective`, `zNear ∈
+  [0.025, 0.1]` (default 0.1 m), **`zFar = 3000 m`** (`Camera.ZFar`),
+  changeable only via the `/zfar` chat command. The matrix's `m[10]≈-1`
+  because near≪far — it *looks* infinite-far (hence the degenerate
+  frustum-plane the renderers skip), but it is finite and **hard-clips at
+  3000 m**.
+- **Depth buffer: 32-bit fixed-point, `GL_LESS`, `DepthRange[0,1]`,
+  non-reversed** (`GL_DEPTH_COMPONENT32`). Worst case for far precision:
+  no float depth, no reversed-Z.
+- **The current `clipPos.z = min(z, w*0.99999)` clamp** (voxel vsh) is
+  what lets LOD draw past 3000 m at all — but it jams *everything* past
+  ~3 km onto one depth value, destroying far LOD-vs-LOD occlusion. This is
+  the root of distant z-fighting and must be **replaced**, not extended
+  (see §8.7).
+- **View distance** slider caps at **1536 blocks = 48 chunks**; `zFar`
+  (3000) is decoupled from it.
+- **Fog** distance term saturates at `min(250, depth)` and is thin in
+  clear weather (density ~0.00125–0.0035): it will **not** hide far
+  terrain. Separately, the chunk/standard **vertex** shaders alpha-fade
+  geometry at ~0.85×`viewDistance` — a custom shader must **not** copy
+  that fade.
+- **`RenderMesh` is a pure draw call** that inherits the bound shader's
+  `projectionMatrix`/`modelViewMatrix` uniforms and the stage's GL depth
+  state — so a **custom projection per LOD pass is trivial** to install.
+
+
+## 3. Key insight — clipmap cost is logarithmic in distance
+
+A geometry clipmap renders concentric LOD levels centered on the player.
+Each level is a fixed `G×G` grid of equal-size nodes; the inner `G/2×G/2`
+of each level is a hole filled by the finer level. Node world-size
+**doubles each level outward**, so:
+
+- coverage doubles per level → **each doubling of horizon = +1 level**;
+- nodes per level is constant (`≈ 0.75·G²`);
+- therefore **total nodes ≈ levels × 0.75·G² = O(G²·log D)**.
+
+16 km, 32 km, 48 km, 64 km cost almost the same — the difference is one or
+two extra rings. Render cost stops being the limiter; **storage/build and
+depth precision become the real constraints**, and both are solvable.
+
+
+## 4. What's reusable (so this is ~70% assembly, not new code)
+
+The data structures are already grid-size-agnostic — nothing is wired to
+32 blocks:
+
+- **`LodColumnGrid`** carries `OriginBlockX/Z`, `ColumnsPerEdge`,
+  `BlockStep`, `DetailLevel` (`LodColumns.cs:55`). A node covering N×N
+  chunks is just a grid with the right origin/step.
+- **`LodColumnMesher.BuildMesh`** loops `grid.ColumnsPerEdge × grid.BlockStep`
+  off `grid.OriginBlockX/Z` (`LodColumnMesher.cs:69-85`) — meshes a node
+  unchanged. Cross-grid seam culling (`SolidInRect`) is already
+  cross-detail-aware.
+- **`LodColumnDownsampler.DownsampleTo`** is a per-Y majority vote over a
+  `factor×factor` block of columns in a *generic* grid
+  (`LodColumnDownsampler.cs:83-126`) — feed it a stitched multi-chunk grid
+  and it produces an aggregated node. The aggregation algorithm exists.
+- **`LodColumnGridMsg` / `LodColumnBatch` / `LodRegionData`** serialize
+  `ColumnsPerEdge`+`Origin`+`Detail` (`LodColumnSerialization.cs:15-26`) —
+  a node streams/persists with **no format change**.
+- **`ChunkLodRenderer`** (M1) already implements per-tile MeshRef batching
+  (`TileSize=16`), per-frame rebuild budget (`MaxTileRebuildsPerFrame=4`),
+  working-set eviction on tile-boundary crossing, per-tile AABB frustum
+  cull with the degenerate-plane skip, and N/E/NE skirt stitching
+  (`ChunkLodRenderer.cs:34,42,456-491`). The clipmap renderer forks this.
+- **Region store pattern** (`LodColumnStore` / `LodCoarseStore`): 16-chunk
+  regions, `r.X.Z.*` files, async worker, LRU of resident regions. Copy
+  for the node store.
+
+**New code:** a stitch helper, hierarchical fold, a `(nodeX,nodeZ,level)`
+keyspace + node store, a world-sweep build command, and a clipmap renderer
+(node rings + level selection + custom far-projection pass).
+
+
+## 5. Terminology — "level" vs "detail" (and their relationship)
+
+These are different axes; the conversation that produced this doc kept
+conflating them, so pin them down:
+
+- **Detail (existing, 0–4)** = `BlockStep = 1<<detail` = column resolution
+  *within a fixed footprint*. Today every detail covers **one chunk**;
+  detail only changes columns/chunk (32→2). It is **not** spatial
+  aggregation and does **not** by itself add area or remove draw calls.
+- **Level (new, clipmap)** = how many chunks a **node** spans:
+  `nodeChunks = 2^level`. A level-ℓ node covers `2^ℓ × 2^ℓ` chunks as
+  **one mesh / one draw call**.
+
+In the clipmap, a node is a `LodColumnGrid` with **fixed `ColumnsPerEdge`
+(baseline 32)** and `BlockStep = 2^level`, so column spacing = `2^level`
+metres. The level-0 node (1 chunk, 32 cols, step 1) is exactly today's
+detail-0 chunk grid. **Level selection by distance generalizes the M2.11
+seam-relative detail ramp** — the same "bands past the seam" logic now
+picks a node *level* instead of a per-chunk *detail*. Worldgen pass
+(Terrain/Vegetation) is a third, orthogonal axis controlling *content*
+(trees) — see §8.5.
+
+
+## 6. Node model & addressing
+
+- **Node** = a `LodColumnGrid`, `ColumnsPerEdge = C` (baseline **32**,
+  configurable quality/size knob), `BlockStep = 2^level`,
+  `OriginBlockX/Z` = node's SW corner in world blocks, covering
+  `2^level × 2^level` chunks = `(32·2^level)²` blocks, full-height
+  volumetric columns (majority-voted segment stacks — not a heightmap;
+  this is what keeps it "voxel": water surfaces, cliffs, canopy).
+- **Address** = `(nodeX, nodeZ, level)` where `nodeX = chunkX >> level`,
+  `nodeZ = chunkZ >> level`. Level 0 nodeX = chunkX.
+- **C as a knob:** C=32 → level-0 is per-block; halving to 16 quarters
+  VRAM/storage at coarser nodes. Baseline 32 for fidelity; revisit if
+  VRAM is tight.
+
+
+## 7. Clipmap geometry & budgets
+
+Baseline: `G = 16` nodes/level grid, `C = 32` cols/node.
+
+- Level-ℓ node side = `2^ℓ` chunks = `2^ℓ · 32` m; column spacing = `2^ℓ` m.
+- Level half-extent = `(G/2)·2^ℓ·32 = 256·2^ℓ` m.
+- Nodes per level ≈ `0.75·G² = 192`.
+
+| level ℓ | node side | col spacing | half-extent |
+|--:|--:|--:|--:|
+| 0 | 1 chunk (32 m) | 1 m | ±256 m |
+| 1 | 2 ch (64 m) | 2 m | ±512 m |
+| 2 | 4 ch (128 m) | 4 m | ±1 km |
+| 3 | 8 ch | 8 m | ±2 km |
+| 4 | 16 ch | 16 m | ±4 km |
+| 5 | 32 ch | 32 m | ±8 km |
+| 6 | 64 ch | 64 m | ±16 km |
+| 7 | 128 ch | 128 m | ±32 km |
+| 8 | 256 ch | 256 m | ±64 km |
+
+**Resident render budget (per player):**
+
+| horizon | levels | resident nodes | draw calls (post-cull ≈⅓–½) | VRAM @ C=32 |
+|---|---|--:|--:|--:|
+| 16 km | 0–6 | ~1,344 | ~500–700 | ~55–110 MB |
+| 32 km | 0–7 | ~1,536 | ~600–800 | ~60–120 MB |
+| 48 km | 0–8 | ~1,728 | ~600–850 | ~70–140 MB |
+| 64 km | 0–8 | ~1,728 | ~600–850 | ~70–140 MB |
+
+(Fewer draw calls than today's per-chunk path at its 8192 cap, while
+covering ~25× the distance.) `MaxColumns` is replaced by a node-count cap
+that comfortably holds the resident set.
+
+**On-disk pyramid (whole portland2, ~2.25 M chunks, decided: store
+everything incl. detail-0):**
+
+| layer | nodes | size |
+|---|--:|--:|
+| Level 0 (per-block) | ~2.25 M | ~45 GB |
+| Levels 1–8 (aggregated) | ~0.75 M | ~10–15 GB |
+| **Full pyramid** | ~3 M | **~55–70 GB** |
+
+Detail-0 dominates; vegetation (§8.5) pushes forested L0 up ~30–50%. This
+is proportionate for a 48 km × 48 km 1 m world (heightmap alone is 4.6 GB;
+the voxel savegame is far larger) and buys per-block-quality LOD anywhere,
+any view distance, with **zero runtime generation** — the deciding factor.
+
+
+## 8. Design detail
+
+### 8.1 Aggregation — stitch + hierarchical fold
+
+Reuse the existing downsampler; add a stitch step and build the pyramid
+bottom-up so every fold is cheap and bounded:
+
+1. `StitchGrids(2×2 child grids) → one grid` of `2·C` cols/edge covering
+   the union (new helper, ~30 lines: copy each child's columns into the
+   right quadrant; origin = min child origin).
+2. `DownsampleTo(stitched, +1 level)` → a `C`-col node at the next level
+   (existing per-Y majority vote, unchanged).
+
+So level-`k` node = `Fold(four level-(k-1) children)`. Never stitch
+detail-0 across a large area at once — always fold 2×2 already-coarse
+children, keeping each operation small. Level 1 folds from four detail-0
+chunk grids; higher levels fold from four stored coarser nodes.
+
+### 8.2 Storage layout
+
+- New **`LodNodeStore`** mirroring `LodCoarseStore`: region files
+  `r.{rx}.{rz}.L{level}.lodnode` (one set of region files per level),
+  16-node regions, async load/save worker, resident-region LRU.
+- Keyspace `(nodeX, nodeZ, level)`; wire/disk uses `LodColumnGridMsg`
+  as-is (origin + cols + step fully describe the node; stash `level` in
+  the existing `Detail` field or alongside `(nodeX,nodeZ)` in the region
+  index).
+- **Store all levels including level 0** (decided, and confirmed by Q1).
+  Level-0 is the existing `LodColumnStore` content extended world-wide;
+  levels 1–8 are new. Rationale: the regenerate-detail-0-on-demand
+  alternative would save ~45 GB but reconstructs the seam ring via the
+  runtime chunk-load lifecycle (main-thread finalize + block-entities +
+  events per column), which can't keep up with a moving player's
+  ~300-chunk-perimeter detail-0 ring → seam pop-in. Pre-stored detail-0
+  *nodes* load through the lightweight async node store (no chunk
+  residency) and keep up. So store it; keep regenerate-from-savegame
+  (§8.4 read path) only as a disk-pressure fallback.
+
+### 8.3 Content / vegetation — capture from pregenerated chunks
+
+The far field stays **voxel** (no DEM shortcut, per project Goal #5).
+Crucially, build the pyramid from the **pregenerated (`Done`-pass) chunks**,
+not from `Terrain`-pass peeks:
+
+- Pregenerated chunks already contain trees + valid climate, so the
+  vegetation-peek NRE (the reason `LodPeekPass=Terrain` today) **does not
+  apply** — extract directly and trees come for free.
+- This also fixes the seam "sky-band" notch (LOD canopy height matches
+  real canopy).
+- Vegetation LODs naturally: detail/level 0 keeps trunks+canopy; one step
+  coarser the per-Y majority votes lone trunks to air and keeps dense
+  canopy (canopy blobs); coarser still → a green tint. No special-casing.
+
+### 8.4 Build flow — `/buildpyramid` world sweep + incremental
+
+**One-time world sweep** (run after real-chunk pregen completes). **Q1
+resolved (decompile):** `PeekChunkColumn` *always* re-runs full worldgen
+(incl. Vegetation) and ignores the savegame — **never use peek here**. The
+savegame is a single SQLite DB of ZSTD-compressed, pre-lit chunk BLOBs;
+the read primitives are:
+
+- **`BlockingLoadChunkColumn(cx,cz)`** — sync, **load-only (never
+  generates)**, returns `IServerChunk[]`, caller `Dispose()`s. *Only legal
+  before `EnumServerRunPhase.RunGame`* (thread-unsafe during live play).
+  This is the fast path: SQLite SELECT + protobuf + ZSTD, no worldgen, no
+  lighting, no residency churn → ~hundreds–thousands of columns/s
+  (portland2's ~2.25 M in tens of minutes, vs peek's ~8 days).
+- **`LoadChunkColumnPriority(cx,cz,{OnLoaded})`** — async, RunGame-safe,
+  auto-unloads ~12 s after leaving all player radii. Use for an in-game
+  `/topohorizon buildpyramid` command. **Pre-filter with `TestChunkExists`**
+  — `LoadChunkColumn*` *will generate* a never-saved column, which would be
+  slow and would extend the world; skip columns not already on disk.
+  Slower than the Blocking path (main-thread finalize per column) but
+  works on a live server (~hours for the full world).
+- **Never `GetChunk` without loading first** — it's a resident-only
+  dictionary lookup (null for saved-but-unloaded).
+
+The sweep extracts detail-0 (Done-pass, with trees) per column, writes
+level 0, and folds ancestors when a node's four children are present.
+Recommended: a dedicated pre-RunGame build launch using
+`BlockingLoadChunkColumn` for the one-time full build; the in-game
+async command as the convenient fallback. (An offline tool reading the
+SQLite DB directly would be fastest, but `GameDatabase`/`ServerChunk.FromBytes`
+are not public, so it would mean re-implementing the protobuf+ZSTD+palette
+decode — defer.)
+
+**Incremental update** (during pregen, and forever after for edits):
+
+- On each detail-0 extract (`OnChunkPeeked` / `OnChunkColumnLoaded`) and
+  on each edit (the existing `detailDirty` → `DrainDetailDirty` path,
+  Goal #1), **mark the chunk's ancestor nodes dirty at every level**, and
+  fold each dirty node once its four children are present. ~8 small folds
+  per changed chunk, amortized, debounced+budgeted exactly like
+  `DrainDetailDirty` today.
+- **Edit propagation correctness:** to re-fold an ancestor we need its
+  four children. For the low 1–2 levels the siblings come from detail-0 of
+  the loaded real chunks around the editor (a level-2 node = 4×4 chunks =
+  128 m, within view distance); for higher levels the unchanged siblings
+  are the already-stored coarse nodes. So the stored pyramid + locally
+  loaded chunks always suffice to re-fold the ancestor chain. Small edits
+  naturally don't perturb coarse nodes (majority vote) — scale-appropriate.
+
+### 8.5 Rendering — clipmap renderer
+
+Fork `ChunkLodRenderer`'s tile machinery into a node/level renderer:
+
+- **Per-level node rings** centered on the player; a node has one
+  `MeshRef`. Rebuild dirty nodes nearest-first under a per-frame budget;
+  evict nodes outside their level's ring on player movement (boundary-
+  crossing trigger + hysteresis, as M1).
+- **Level selection by distance = the M2.11 seam-relative ramp,
+  generalized.** Innermost band just past the seam uses the finest levels
+  (per-block at the seam where it matters at small view distances; a thin,
+  bounded ring of fine nodes even at large view distance — cheap),
+  coarsening outward. Reuse `DetailForDistance`'s band logic for level
+  choice (rename/extend to `LevelForDistancePastSeam`).
+- **Cracks between levels** (the classic clipmap T-junction): emit a
+  **vertical skirt** dropping each node's outer edge down a few metres so
+  level boundaries never show a gap. (M1 used N/E/NE skirt chunks; here
+  it's a per-node edge skirt.) Simpler and more robust than vertex
+  stitching across mismatched resolutions.
+- **Frustum cull** per node via the existing AABB + degenerate-plane skip
+  (`VoxelLodRenderer.AabbInFrustum`).
+
+### 8.6 Depth — the real far-distance fix
+
+Replace the `z = min(z, w*0.99999)` clamp with a **dedicated far pass
+using a custom projection**:
+
+- **Far LOD pass** (everything beyond the seam — no real chunks there):
+  custom perspective with **`zNear ≈ 200 m`** (safe: LOD never renders
+  closer than the near cutoff / real-chunk edge) and **`zFar ≈ 70 km`**.
+  This distributes the 32-bit buffer to give **sub-metre depth out to
+  64 km** (≈0.08 m at 16 km, ≈1 m at 64 km even assuming a 24-bit driver
+  fallback), so hardware `GL_LESS` gives correct mountain-behind-mountain
+  occlusion — no clamp, no painter's sort, no 3 km clip. `RenderMesh`
+  inherits whatever `projectionMatrix` uniform we set, so this is just a
+  second matrix.
+- **Seam ring** (the thin band where LOD abuts real chunks): keep the
+  **engine projection + existing depth-bias trick** so LOD depth-compares
+  correctly with real chunks. Beyond the seam there are no real chunks to
+  compare against, so the encoding switch is invisible.
+- Painter's back-to-front remains the fallback if the two-pass seam proves
+  fiddly in practice.
+
+### 8.7 Fog / atmosphere & precision
+
+- **Decouple from engine fog** (it saturates at 250 m, thin) and add a
+  **tunable aerial-perspective haze** so 48 km reads as atmospheric depth,
+  not a cardboard cutout. **Do not** replicate the chunk vertex alpha-fade
+  (it would erase the horizon at ~0.85×viewDist).
+- **Float precision:** origin-relative fp32 is fine to ~100 km (≈8 mm at
+  64 km), but **re-base the mesh origin** every few km of travel (the M1
+  renderer latches origin once via `originSet` and never re-bases — fix
+  that here).
+
+### 8.8 Streaming & client store
+
+- Wire format unchanged (`LodColumnBatch` of node grids). Server serves
+  nodes from `LodNodeStore` (disk reads; no recompute for a pregenerated
+  world). Client store keyed by `(nodeX,nodeZ,level)`.
+- **Replace `MaxColumns=8192`** with a node-count cap sized to the
+  resident set (~2–3 k nodes); the client disk cache (`ClientLodCache`)
+  extends to nodes the same way.
+
+
+## 9. Already done (M2.11 groundwork, landed)
+
+- **Seam-relative, config-driven detail ramp** —
+  `LodDetailLevels.DetailForDistance(cheb, seamChunks, ringWidths)`;
+  `HorizonConfig.LodDetailRingChunks = {8,16,32,64}`;
+  `SeamRadiusChunks(player)` + both server call sites
+  (`PushColumns`, rescan). Detail-0 now sits just past the real chunks at
+  every view distance (was hidden at high VD / ballooning at low VD), with
+  a monotone 0→1→2→3→4 progression. This is the level-selection logic the
+  clipmap reuses (§8.5).
+- **Near-cutoff dead-band fix** — `VoxelLodRenderer.EffectiveNearCutoff`
+  clamps the cutoff to the seam so small view distances don't get a ring
+  with neither real chunks nor LOD.
+- Builds clean (Release, 0/0). Not yet deployed (don't restart the server
+  mid-pregen).
+
+
+## 10. Phased implementation plan
+
+- **P1 — Node primitives.** `StitchGrids` + `FoldNode` (reuse
+  `DownsampleTo`); unit-test against `/m2extract` / known chunks. Pure
+  data, no engine.
+- **P2 — Node store.** `LodNodeStore` (`(nodeX,nodeZ,level)`, region
+  files, async worker, LRU). Round-trip test.
+- **P3 — Build.** Incremental ancestor-dirty + fold wired into the extract
+  & edit paths; `/buildpyramid` world sweep. Run on portland2 after
+  pregen → produces the on-disk pyramid.
+- **P4 — Clipmap renderer.** Fork the M1 tile machinery to node/level
+  rings + seam-relative level selection + skirts; stream nodes; drop the
+  `MaxColumns` chunk cap. *This alone breaks the 2 km ceiling.*
+- **P5 — Depth & atmosphere.** Custom far-projection pass (§8.6) + decoupled
+  haze + origin rebasing. *This makes the far field look right.*
+
+P4 is the visible unlock; P5 is the quality pass. P1–P3 can proceed now;
+P3's sweep waits on pregen completion.
+
+
+## 11. Open questions / decisions
+
+- **Q1 — RESOLVED (decompile).** Peek always regenerates (ignores the
+  save); the cheap read path is `BlockingLoadChunkColumn` (pre-RunGame,
+  sync, load-only) or `LoadChunkColumnPriority`+`TestChunkExists` (in-game,
+  async). Savegame = single SQLite DB of ZSTD, pre-lit BLOBs; reads are
+  far faster than worldgen. The *disk read* is cheap, but the runtime
+  *chunk-load lifecycle* (main-thread finalize, block-entities, events,
+  ~12 s residency) is not free — so the regenerate-detail-0-seam-on-demand
+  fallback can't keep up with a moving player. **This confirms: store the
+  full pyramid incl. detail-0** (decided), and **the build sweep uses the
+  load path, never peek.** See §8.4.
+- **Q2:** baseline `C` (cols/node) = 32 vs 16 — fidelity vs ~4× storage/
+  VRAM. Start 32, measure.
+- **Q3:** `G` (nodes/level) = 16 vs 8/24 — trades draw-call count vs
+  cull granularity. Start 16.
+- **Q4:** skirt depth (metres) — enough to hide level cracks without
+  obvious walls at the seam.
+- **Q5:** does forcing per-block at the seam at *large* view distance
+  (thin but fine ring) cost enough draw calls to matter, or cap the seam
+  level by absolute distance? Measure in P4.
+- **Decided:** store the full pyramid incl. detail-0 (~55–70 GB); voxel
+  far field, no DEM shortcut; capture vegetation from pregenerated chunks.
+
+
+## 12. Risks
+
+- **Disk:** ~55–70 GB for the pyramid. Acceptable per the decision; the
+  C=16 knob (Q2) and the regenerate-seam fallback (§8.2) are the levers if
+  not.
+- **Two-projection seam (§8.6):** depth-encoding switch at the seam needs
+  care; painter's is the fallback.
+- **Build time of the world sweep** — resolved cheap via the load path
+  (Q1); the pre-RunGame `BlockingLoadChunkColumn` route is tens of minutes
+  for portland2, the in-game async route ~hours. Either way ≫ faster than
+  peek. Must `TestChunkExists`-pre-filter so the sweep never worldgen-s
+  (and extends) beyond the pregenerated area.
+- **Sweep memory:** stream detail-0 through the fold; don't hold the whole
+  world's level-0 in RAM at once.
