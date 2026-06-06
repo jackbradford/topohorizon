@@ -1,0 +1,83 @@
+namespace TopoHorizon
+{
+    /// <summary>
+    /// M3/P2 unified accessor over the voxel LOD pyramid: routes level 0 to the
+    /// existing per-chunk <see cref="LodColumnStore"/> (a level-0 node == a
+    /// detail-0 chunk grid, so no second copy of the ~45 GB base) and levels ≥ 1
+    /// to <see cref="LodNodeStore"/>. Lets the build (P3) and clipmap renderer
+    /// (P4) treat the whole pyramid level-agnostically. See
+    /// doc/planning.clipmap-horizon.md §8.2.
+    ///
+    /// <see cref="Put"/> is the BUILD path: synchronous in-memory at both
+    /// levels (the P3 sweep runs off the main thread), flushed by
+    /// <see cref="SaveAll"/>. The live in-game capture path keeps writing
+    /// detail-0 through <c>LodColumnStore.SchedulePut</c> directly, not here.
+    /// </summary>
+    public sealed class LodNodePyramid
+    {
+        public const int ChunkBlocks = 32;          // GlobalConstants.ChunkSize
+
+        private readonly LodColumnStore level0;      // per-chunk detail-0 (level 0)
+        private readonly LodNodeStore nodes;         // aggregated nodes (levels ≥ 1)
+
+        public LodNodePyramid(LodColumnStore level0, LodNodeStore nodes)
+        {
+            this.level0 = level0;
+            this.nodes = nodes;
+        }
+
+        // --- node-coordinate geometry (canonical) ----------------------------
+
+        /// <summary>Chunks per node edge at <paramref name="level"/> = 2^level.</summary>
+        public static int NodeChunks(int level) => 1 << level;
+        /// <summary>Blocks per node edge at <paramref name="level"/> = 32·2^level.</summary>
+        public static int NodeSpanBlocks(int level) => ChunkBlocks << level;
+        /// <summary>The level-<paramref name="level"/> node a chunk falls in (floor-div, negative-safe).</summary>
+        public static int ChunkToNode(int chunkCoord, int level) => chunkCoord >> level;
+        /// <summary>World block coordinate of a node's low corner.</summary>
+        public static int NodeOriginBlock(int nodeCoord, int level) => nodeCoord * NodeSpanBlocks(level);
+        /// <summary>The level-(level+1) parent that contains this node.</summary>
+        public static int ParentNodeCoord(int nodeCoord) => nodeCoord >> 1;
+        /// <summary>A node's level-(level-1) child along one axis: q ∈ {0,1} (0 = low).</summary>
+        public static int ChildNodeCoord(int nodeCoord, int q) => 2 * nodeCoord + q;
+
+        // --- routed store access ---------------------------------------------
+
+        public bool TryGetIfResident(int nodeX, int nodeZ, int level, out LodColumnGrid grid)
+            => level == 0
+                ? level0.TryGetIfResident(nodeX, nodeZ, out grid)
+                : nodes.TryGetIfResident(nodeX, nodeZ, level, out grid);
+
+        public bool Has(int nodeX, int nodeZ, int level)
+            => level == 0 ? level0.Has(nodeX, nodeZ) : nodes.Has(nodeX, nodeZ, level);
+
+        public void ScheduleLoad(int nodeX, int nodeZ, int level)
+        {
+            if (level == 0) level0.ScheduleLoad(nodeX, nodeZ);
+            else nodes.ScheduleLoad(nodeX, nodeZ, level);
+        }
+
+        /// <summary>Blocking lookup (one-shot / off-main-thread — the build's fold reads children this way).</summary>
+        public bool TryGet(int nodeX, int nodeZ, int level, out LodColumnGrid grid)
+            => level == 0 ? level0.TryGet(nodeX, nodeZ, out grid) : nodes.TryGet(nodeX, nodeZ, level, out grid);
+
+        /// <summary>Store a node (build path; synchronous in-memory, flush via <see cref="SaveAll"/>).</summary>
+        public void Put(int nodeX, int nodeZ, int level, LodColumnGrid grid)
+        {
+            if (level == 0) level0.Put(nodeX, nodeZ, grid);
+            else nodes.Put(nodeX, nodeZ, level, grid);
+        }
+
+        public void Invalidate(int nodeX, int nodeZ, int level)
+        {
+            if (level == 0) level0.Remove(nodeX, nodeZ);
+            else nodes.Invalidate(nodeX, nodeZ, level);
+        }
+
+        public void SaveAll()
+        {
+            level0.SaveAll();
+            nodes.SaveAll();
+        }
+    }
+}

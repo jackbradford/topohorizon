@@ -233,25 +233,59 @@ detail-0 across a large area at once — always fold 2×2 already-coarse
 children, keeping each operation small. Level 1 folds from four detail-0
 chunk grids; higher levels fold from four stored coarser nodes.
 
-### 8.2 Storage layout
+### 8.2 Storage layout — **IMPLEMENTED (P2)**
 
-- New **`LodNodeStore`** mirroring `LodCoarseStore`: region files
-  `r.{rx}.{rz}.L{level}.lodnode` (one set of region files per level),
-  16-node regions, async load/save worker, resident-region LRU.
-- Keyspace `(nodeX, nodeZ, level)`; wire/disk uses `LodColumnGridMsg`
-  as-is (origin + cols + step fully describe the node; stash `level` in
-  the existing `Detail` field or alongside `(nodeX,nodeZ)` in the region
-  index).
-- **Store all levels including level 0** (decided, and confirmed by Q1).
-  Level-0 is the existing `LodColumnStore` content extended world-wide;
-  levels 1–8 are new. Rationale: the regenerate-detail-0-on-demand
+`C = 32` baseline ⇒ a level-ℓ node is a `LodColumnGrid` with
+`ColumnsPerEdge = 32`, `BlockStep = 2^ℓ`, so **node level == grid
+`DetailLevel`** and a level-0 node is byte-identical to a detail-0 chunk
+grid (column spacing = `2^ℓ` m; 1 m at L0). See §5/§7.
+
+- **`LodColumnStore` keeps owning level 0**; **`LodNodeStore` owns levels
+  ≥ 1**; **`LodNodePyramid`** routes by level so the build (P3) and
+  renderer (P4) are level-agnostic. No second copy of the ~45 GB base.
+- **`LodNodeStore`** (`src/LodNodeStore.cs`) is a port of `LodCoarseStore`:
+  - **Per-level region files** `r.{rx}.{rz}.L{level}.lodnode` — node levels
+    live in different coordinate spaces, so (unlike `LodCoarseStore`, which
+    packs all per-chunk details of one 32-block footprint into one file)
+    each level gets its own region grid. Region = 16×16 nodes
+    (`RegionShift=4`); resident-region key `(rx, rz, level)`.
+  - Disk format reused unchanged: `LodRegionData` of `LodColumnGridMsg`
+    (`ChunkX/ChunkZ` carry the node coord; `Detail` carries the
+    `BlockStep` exponent = level at C=32). `level` is also encoded in the
+    filename, so it stays correct even if a future build picks C≠32 (where
+    level ≠ Detail).
+  - Async worker (load/save queues), `MaxResidentRegions = 256` LRU with
+    off-lock eviction saves (`evicting` + clone-on-re-promote), exactly as
+    `LodCoarseStore`.
+  - **Region-granularity presence**: a `HashSet<(rx,rz,level)>` from the
+    directory listing at `Init` (extended on `Put`) — ~12 k region keys vs
+    ~3 M nodes, no per-node index file. `Has` is therefore conservative: a
+    present region missing a given node (an all-air node never stored)
+    reports present and the load confirms it absent; callers treat
+    "region resident but node missing" as all-air. (P4 renderer: once the
+    region is resident, stop re-requesting that node.)
+  - API: `TryGetIfResident` / `Has` / `ScheduleLoad` (non-blocking hot
+    path) + blocking `TryGet` (build/off-thread) + `Put` / `Invalidate` /
+    `SaveAll`. `LodNodePyramid.Put` is the **build** path: synchronous
+    in-memory at both levels (the P3 sweep runs off the main thread),
+    flushed by `SaveAll`; the live capture path keeps using
+    `LodColumnStore.SchedulePut` directly.
+  - `LodNodePyramid` also holds the canonical node geometry
+    (`NodeChunks`/`NodeSpanBlocks`/`ChunkToNode`/`NodeOriginBlock`/
+    `ParentNodeCoord`/`ChildNodeCoord`).
+- Verified offline (`/tmp/p2test`): round-trip persistence, per-level
+  isolation, region-granular `Has`, 300-region LRU evict→reload, pyramid
+  routing + geometry, fold→store→reload.
+- **Store all levels including level 0** (decided, confirmed by Q1).
+  Level-0 is `LodColumnStore` extended world-wide by the P3 sweep; levels
+  1+ are `LodNodeStore`. Rationale: the regenerate-detail-0-on-demand
   alternative would save ~45 GB but reconstructs the seam ring via the
   runtime chunk-load lifecycle (main-thread finalize + block-entities +
   events per column), which can't keep up with a moving player's
   ~300-chunk-perimeter detail-0 ring → seam pop-in. Pre-stored detail-0
   *nodes* load through the lightweight async node store (no chunk
-  residency) and keep up. So store it; keep regenerate-from-savegame
-  (§8.4 read path) only as a disk-pressure fallback.
+  residency) and keep up. Keep regenerate-from-savegame (§8.4) only as a
+  disk-pressure fallback.
 
 ### 8.3 Content / vegetation — capture from pregenerated chunks
 
@@ -325,12 +359,20 @@ Fork `ChunkLodRenderer`'s tile machinery into a node/level renderer:
   `MeshRef`. Rebuild dirty nodes nearest-first under a per-frame budget;
   evict nodes outside their level's ring on player movement (boundary-
   crossing trigger + hysteresis, as M1).
-- **Level selection by distance = the M2.11 seam-relative ramp,
-  generalized.** Innermost band just past the seam uses the finest levels
-  (per-block at the seam where it matters at small view distances; a thin,
-  bounded ring of fine nodes even at large view distance — cheap),
-  coarsening outward. Reuse `DetailForDistance`'s band logic for level
-  choice (rename/extend to `LevelForDistancePastSeam`).
+- **Level selection by distance — the perceptual ramp (confirmed).** A
+  node's column spacing is `2^level` m; it's imperceptible once it falls
+  below one screen pixel, i.e. **spacing ≤ d · FOV/W** (d = distance, W =
+  screen width px; at 1080p/70° that's `spacing(m) ≤ d(m)/1573`). So pick
+  the coarsest level whose spacing still satisfies that at the node's
+  distance: detail-0 (1 m) out to ~1.6 km, L1 (2 m) to ~3.1 km, L2 (4 m)
+  to ~6.3 km, … (each ring ~2× the previous; all distances scale with
+  W/FOV — finer at higher res, the eye-acuity floor ~1 arcmin binds at
+  4K+). This is an **absolute-distance** rule; floor the finest ring at
+  this absolute distance rather than purely seam-relative (M2.11), so a
+  low-view-distance player still gets the full per-block ring the display
+  can resolve (the seam-relative M2.11 ramp coarsens too soon when the
+  seam is close — see §9 and the "detail-loss line" analysis). Generalize
+  `DetailForDistance` into `LevelForDistance` driving the screen/FOV ratio.
 - **Cracks between levels** (the classic clipmap T-junction): emit a
   **vertical skirt** dropping each node's outer edge down a few metres so
   level boundaries never show a gap. (M1 used N/E/NE skirt chunks; here
@@ -400,22 +442,27 @@ using a custom projection**:
 
 ## 10. Phased implementation plan
 
-- **P1 — Node primitives.** `StitchGrids` + `FoldNode` (reuse
-  `DownsampleTo`); unit-test against `/m2extract` / known chunks. Pure
-  data, no engine.
-- **P2 — Node store.** `LodNodeStore` (`(nodeX,nodeZ,level)`, region
-  files, async worker, LRU). Round-trip test.
-- **P3 — Build.** Incremental ancestor-dirty + fold wired into the extract
-  & edit paths; `/buildpyramid` world sweep. Run on portland2 after
-  pregen → produces the on-disk pyramid.
+- **P1 — Node primitives. ✅ DONE.** `LodNodeAggregator.StitchGrids` +
+  `FoldChildren` (reuse `DownsampleTo`); offline-tested. Pure data.
+- **P2 — Node store. ✅ DONE.** `LodNodeStore` (`(nodeX,nodeZ,level)`,
+  per-level region files, async worker, LRU, region-granular presence) +
+  `LodNodePyramid` router/geometry; offline-tested (round-trip, per-level
+  isolation, 300-region evict→reload, routing, fold→store→reload). Not yet
+  wired into the server (that's P3).
+- **P3 — Build (next).** Wire `LodNodeStore`/`LodNodePyramid` into
+  `HorizonServerMod` (Init under the per-world dir). Incremental
+  ancestor-dirty + fold into the extract & edit paths; `/buildpyramid`
+  world sweep using the load path (`BlockingLoadChunkColumn` pre-RunGame
+  or `LoadChunkColumnPriority`+`TestChunkExists` in-game — never peek;
+  §8.4). Run on portland2 after pregen → produces the on-disk pyramid.
 - **P4 — Clipmap renderer.** Fork the M1 tile machinery to node/level
-  rings + seam-relative level selection + skirts; stream nodes; drop the
-  `MaxColumns` chunk cap. *This alone breaks the 2 km ceiling.*
+  rings + the perceptual level ramp (§8.5) + skirts; stream nodes; drop
+  the `MaxColumns` chunk cap. *This alone breaks the 2 km ceiling.*
 - **P5 — Depth & atmosphere.** Custom far-projection pass (§8.6) + decoupled
   haze + origin rebasing. *This makes the far field look right.*
 
-P4 is the visible unlock; P5 is the quality pass. P1–P3 can proceed now;
-P3's sweep waits on pregen completion.
+P4 is the visible unlock; P5 is the quality pass. P3 can proceed now; its
+sweep waits on pregen completion.
 
 
 ## 11. Open questions / decisions
