@@ -1722,6 +1722,19 @@ namespace TopoHorizon
 
         // --- M3/P3: fillbase + buildpyramid + m2fold -------------------------
 
+        // Center chunk for the build commands: the caller's position if a player
+        // ran it, else the world default spawn — so /fillbase, /buildpyramid and
+        // /m2fold also run headless from the server console (the full-world build
+        // runs without a connected client).
+        private (int cx, int cz) CommandCenterChunk(TextCommandCallingArgs args)
+        {
+            double px, pz;
+            var cpos = args.Caller?.Pos;
+            if (cpos != null) { px = cpos.X; pz = cpos.Z; }
+            else { var sp = sapi.World.DefaultSpawnPosition; px = sp.X; pz = sp.Z; }
+            return ((int)Math.Floor(px / 32.0), (int)Math.Floor(pz / 32.0));
+        }
+
         /// <summary>
         /// fillbase driver (idle unless a sweep is active). Each tick: drain a
         /// budget of freshly-loaded columns (extract detail-0 on the main
@@ -1794,11 +1807,9 @@ namespace TopoHorizon
         private TextCommandResult OnFillBaseCommand(TextCommandCallingArgs args)
         {
             if (fillActive) return TextCommandResult.Error("A fillbase sweep is already running.");
-            var pos = args.Caller?.Pos;
-            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
             int radius = (int)args[0];
             if (radius < 1) return TextCommandResult.Error("radius must be >= 1");
-            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+            var (pcx, pcz) = CommandCenterChunk(args);   // caller pos, or world spawn if headless
 
             fillQueue.Clear();
             while (fillReady.TryDequeue(out _)) { }
@@ -1828,11 +1839,9 @@ namespace TopoHorizon
         private TextCommandResult OnBuildPyramidCommand(TextCommandCallingArgs args)
         {
             if (pyramid == null) return TextCommandResult.Error("Pyramid not initialized (no world loaded).");
-            var pos = args.Caller?.Pos;
-            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
             int radius = (int)args[0];
             if (radius < 1) return TextCommandResult.Error("radius must be >= 1");
-            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+            var (pcx, pcz) = CommandCenterChunk(args);   // caller pos, or world spawn if headless
             int cx0 = pcx - radius, cz0 = pcz - radius, cx1 = pcx + radius, cz1 = pcz + radius;
             int ml = maxNodeLevel;
             var caller = args.Caller?.Player as IServerPlayer;
@@ -1872,9 +1881,7 @@ namespace TopoHorizon
 
         private TextCommandResult OnM2FoldCommand(TextCommandCallingArgs args)
         {
-            var pos = args.Caller?.Pos;
-            if (pos == null) return TextCommandResult.Error("This command requires a positioned caller (a player).");
-            int pcx = (int)Math.Floor(pos.X / 32.0), pcz = (int)Math.Floor(pos.Z / 32.0);
+            var (pcx, pcz) = CommandCenterChunk(args);   // caller pos, or world spawn if headless
             int nodeX = LodNodePyramid.ChunkToNode(pcx, 1), nodeZ = LodNodePyramid.ChunkToNode(pcz, 1);
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
