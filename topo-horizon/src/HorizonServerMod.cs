@@ -1814,13 +1814,18 @@ namespace TopoHorizon
             fillQueue.Clear();
             while (fillReady.TryDequeue(out _)) { }
             fillInFlight = 0; fillDone = 0; fillSkipped = 0;
-            int existing = 0, missing = 0;
+            // NOTE: no existence pre-check — BlockingTestMapChunkExists is
+            // pre-RunGame only (throws at runtime). For full-world fills add an
+            // async TestMapChunkExists guard so chunks outside the pregenerated
+            // area aren't generated; until then run fillbase WITHIN the pregen
+            // extent (LoadChunkColumnPriority loads on-disk chunks, generates
+            // missing ones).
+            int existing = 0;
             for (int dz = -radius; dz <= radius; dz++)
                 for (int dx = -radius; dx <= radius; dx++)
                 {
                     int cx = pcx + dx, cz = pcz + dz;
                     if (columnStore.Has(cx, cz)) { existing++; continue; }
-                    if (!sapi.WorldManager.BlockingTestMapChunkExists(cx, cz)) { missing++; continue; }
                     fillQueue.Enqueue((cx, cz));
                 }
             fillTotal = fillQueue.Count;
@@ -1828,10 +1833,9 @@ namespace TopoHorizon
             fillActive = fillTotal > 0;
             fillLastLogMs = sapi.World.ElapsedMilliseconds;
             string msg = string.Format(
-                "[topohorizon fillbase] radius={0}: {1} chunks to load from the savegame "
-                + "({2} already have detail-0, {3} not generated). Loads via the savegame, not worldgen; "
-                + "run as the sole activity. Progress logs every 5s.",
-                radius, fillTotal, existing, missing);
+                "[topohorizon fillbase] radius={0}, center chunk ({1},{2}): {3} chunks to load from the "
+                + "savegame ({4} already have detail-0). Run WITHIN the pre-generated area; progress logs every 5s.",
+                radius, pcx, pcz, fillTotal, existing);
             sapi.Logger.Notification(msg);
             return TextCommandResult.Success(msg);
         }
