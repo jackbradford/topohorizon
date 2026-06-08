@@ -203,16 +203,21 @@ that comfortably holds the resident set.
 **On-disk pyramid (whole portland2, ~2.25 M chunks, decided: store
 everything incl. detail-0):**
 
-| layer | nodes | size |
-|---|--:|--:|
-| Level 0 (per-block) | ~2.25 M | ~45 GB |
-| Levels 1–8 (aggregated) | ~0.75 M | ~10–15 GB |
-| **Full pyramid** | ~3 M | **~55–70 GB** |
+| layer | nodes | size (orig. estimate) | size (**MEASURED**, 2026-06-08) |
+|---|--:|--:|--:|
+| Level 0 (per-block) | ~2.25 M | ~45 GB | **~464 GB** (211 KB/chunk) |
+| Levels 1–8 (aggregated) | ~0.75 M | ~10–15 GB | **~140 GB** |
+| **Full pyramid** | ~3 M | ~55–70 GB | **~600 GB** |
 
-Detail-0 dominates; vegetation (§8.5) pushes forested L0 up ~30–50%. This
-is proportionate for a 48 km × 48 km 1 m world (heightmap alone is 4.6 GB;
-the voxel savegame is far larger) and buys per-block-quality LOD anywhere,
-any view distance, with **zero runtime generation** — the deciding factor.
+**The estimate was ~7× low.** The ~30 KB/chunk it assumed came from
+unrepresentative (Terrain-pass / sparse) old region files; the real
+`Done`-pass detail-0 — full vertical geology + vegetation in a tall world —
+measures **211 KB/chunk** (vs the savegame's own ~40 KB/chunk ZSTD+palette
+for the *whole* chunk, i.e. our LOD is ~5× larger than its source). It still
+fits the 1.8 TB SSD (~800 GB used at completion, ~1 TB free) — the migration
+(§ project memory) made this viable. The bulk is **occluded underground
+geology that distant LOD never renders** → see §13 for the quality-preserving
+size-reduction roadmap (~10–20× achievable).
 
 
 ## 8. Design detail
@@ -563,3 +568,41 @@ sweep waits on pregen completion.
   (and extends) beyond the pregenerated area.
 - **Sweep memory:** stream detail-0 through the fold; don't hold the whole
   world's level-0 in RAM at once.
+
+
+## 13. Size-reduction roadmap (future, quality-preserving)
+
+Measured detail-0 = **211 KB/chunk** → ~600 GB pyramid (§7). ~98% of that is
+segments (**~17 per column**), and most of those are **occluded underground
+geology that distant LOD never renders** (rock strata, ores, caves below the
+lowest visible ground). The format is also uncompressed and ends up ~5× the
+size of the savegame's own ZSTD-packed chunk. Three independent,
+**quality-preserving** levers — all capture-time changes that need a re-run of
+`fillbase`/`buildpyramid` to take effect:
+
+1. **Surface-skin capture — ~4–8×, lossless for rendering (the big one).**
+   Capture each column only from its top down to `(chunk min surface −
+   margin)`; drop the occluded underground. Preserves every cliff, overhang,
+   water surface, and tree (the visible voxel character) — only discards what's
+   never drawn. `LodColumnExtractor` change; ~17 seg/col → ~2–4. Caveat: loses
+   "view underground from afar," which isn't a distant-LOD use case.
+2. **Compress region files — ~2–4×, lossless.** They're currently
+   uncompressed protobuf (`Serializer.Serialize` straight to the `FileStream`
+   in `LodColumnStore`/`LodNodeStore`/`ClientLodCache` `SaveRegion`). Wrap in
+   ZSTD/deflate — terrain has heavy cross-column redundancy (how the savegame
+   reaches ~40 KB/chunk). Load path decompresses symmetrically.
+3. **Per-column surface light — ~1.3×, near-lossless.** Light is 4 of the 12
+   bytes/segment; underground + block-light are invisible at distance. Store
+   one `(sky,block)` per column (the surface) instead of per-segment, or drop
+   block-light.
+
+**Combined ≈ 10–20× → detail-0 ~10–20 KB/chunk → pyramid ~50–120 GB**, with no
+visible quality loss (and below the savegame's own per-chunk size). Levers 1+2
+are the headline; do them first.
+
+**Separate / out of this roadmap:**
+- **`C`=16** (columns/node 32→16): another ~4×, but *quality-reducing* (2 m vs
+  per-block at the seam). Independent — stack only if still too big after 1–3.
+- **On-the-fly detail-0 regeneration:** ruled out — the runtime chunk-load
+  lifecycle can't keep up with a moving player (seam pop-in); it trades disk
+  for runtime cost, not a free win.
