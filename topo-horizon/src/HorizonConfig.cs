@@ -29,6 +29,18 @@ namespace TopoHorizon
         public string DataSource { get; set; } = "dem";
 
         /// <summary>
+        /// M3/P4c: when DataSource="clipmap", the client renders the clipmap node
+        /// pyramid (LodClipmapPlan rings) read DIRECTLY from this on-disk path —
+        /// the server's per-world topo-horizon save dir containing <c>columns/</c>
+        /// (level 0) and <c>nodes/</c> (levels ≥1), e.g.
+        /// <c>/mnt/jbssd001/dev/portland2/topo-horizon/&lt;saveUUID&gt;</c>. Lets the
+        /// dev single-box client render the pyramid without server streaming (the
+        /// node files are world-readable). Null/empty → clipmap renders nothing
+        /// until P4b streaming is wired. (Multiplayer uses P4b streaming instead.)
+        /// </summary>
+        public string LodClipmapNodesPath { get; set; } = null;
+
+        /// <summary>
         /// Meters per LOD-mesh vertex. Sets the coarseness of the mesh.
         /// Lower = finer silhouette but more GPU memory & build time.
         /// 16 is ~1.6M verts / ~40MB on a 20km map. 8 is ~6.3M verts / ~150MB.

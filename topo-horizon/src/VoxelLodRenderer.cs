@@ -984,7 +984,7 @@ namespace TopoHorizon
         // that the LOD blends into vanilla chunks at the seam in typical
         // conditions. View-space depth is the same as camera-relative world
         // distance (rotation invariant), so length(viewPos.xyz) is fine.
-        private const string VertexShaderCode = @"
+        internal const string VertexShaderCode = @"
 #version 330 core
 layout(location = 0) in vec3 vertex;
 layout(location = 1) in vec4 color;
@@ -1076,7 +1076,7 @@ void main() {
 }
 ";
 
-        private const string FragmentShaderCode = @"
+        internal const string FragmentShaderCode = @"
 #version 330 core
 in vec4 vColor;
 in float vSky;

@@ -18,6 +18,7 @@ namespace TopoHorizon
         private HorizonRenderer demRenderer;
         private ChunkLodRenderer summaryRenderer;
         private VoxelLodRenderer voxelRenderer;
+        private ClipmapLodRenderer clipmapRenderer;
         private DebugCubeRenderer debugCube;
 
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
@@ -39,6 +40,11 @@ namespace TopoHorizon
             if (ds == "summaries")
             {
                 StartSummariesRenderer(api, config);
+                return;
+            }
+            if (ds == "clipmap")
+            {
+                StartClipmapRenderer(api, config);
                 return;
             }
             if (ds == "voxel")
@@ -255,6 +261,31 @@ namespace TopoHorizon
                 });
         }
 
+        private void StartClipmapRenderer(ICoreClientAPI api, HorizonConfig config)
+        {
+            string path = config.LodClipmapNodesPath;
+            if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
+            {
+                api.Logger.Error(
+                    "[TopoHorizon] DataSource=clipmap but LodClipmapNodesPath '{0}' is missing/empty. "
+                    + "Set it to the server's topo-horizon/<saveUUID> dir (containing columns/ + nodes/). "
+                    + "Clipmap rendering disabled.", path ?? "<null>");
+                return;
+            }
+            var colStore = new LodColumnStore(); colStore.Init(Path.Combine(path, "columns"));
+            var nodeStore = new LodNodeStore(); nodeStore.Init(Path.Combine(path, "nodes"));
+            var pyramid = new LodNodePyramid(colStore, nodeStore);
+            clipmapRenderer = new ClipmapLodRenderer(api, config, pyramid,
+                config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);
+            api.Event.RegisterRenderer(clipmapRenderer, EnumRenderStage.Opaque);
+            api.Logger.Notification(
+                "[TopoHorizon] ClipmapLodRenderer registered (Opaque): nodes from {0}, maxLevel {1}, ringWidth {2}",
+                path, config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);
+            api.ChatCommands.Create("clipstat")
+                .WithDescription("TopoHorizon clipmap LOD stats")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.DumpStats()));
+        }
+
         private void StartDemRenderer(ICoreClientAPI api, HorizonConfig config)
         {
             string hmDir = api.GetOrCreateDataPath("Heightmaps");
@@ -297,6 +328,7 @@ namespace TopoHorizon
             demRenderer?.Dispose();
             summaryRenderer?.Dispose();
             voxelRenderer?.Dispose();
+            clipmapRenderer?.Dispose();
             debugCube?.Dispose();
             base.Dispose();
         }

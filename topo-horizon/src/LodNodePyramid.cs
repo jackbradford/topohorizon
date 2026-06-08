@@ -79,5 +79,15 @@ namespace TopoHorizon
             level0.SaveAll();
             nodes.SaveAll();
         }
+
+        /// <summary>Stop both stores' background worker threads (e.g. read-only
+        /// client use on renderer dispose). LodColumnStore is shared with the
+        /// server's capture path — only call Shutdown on a pyramid that owns its
+        /// stores (the client clipmap renderer), not the server's.</summary>
+        public void Shutdown()
+        {
+            level0.Shutdown();
+            nodes.Shutdown();
+        }
     }
 }
