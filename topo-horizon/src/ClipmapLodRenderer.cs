@@ -29,7 +29,7 @@ namespace TopoHorizon
     public class ClipmapLodRenderer : IRenderer
     {
         private const int BatchBits = 3;                // 8×8 nodes per tile mesh
-        private const int MaxTileBuildsPerFrame = 16;   // tile stitch + upload cap/frame
+        private const int MaxTileBuildsPerFrame = 8;    // tile stitch + upload cap/frame (lower = fewer GL-upload bursts)
         private const int NodeCacheCap = 12000;
 
         private static readonly float DiagChunk = 32f * 1.41421356f;   // 32·√2
@@ -83,6 +83,9 @@ namespace TopoHorizon
         private readonly Dictionary<(int TX, int TZ, int L), List<(int X, int Z)>> desired = new();
         private readonly List<(int X, int Z)> _resident = new();
         private readonly List<(int TX, int TZ, int L)> _evict = new();
+        // Reused across tile stitches so we don't allocate a MeshData (4 arrays)
+        // per built tile every frame — that per-frame garbage was the GC-hiccup source.
+        private readonly MeshData stitchScratch = new(16384, 24576, false, false, true, true);
         private int[] rings;
         private int ringsSeam = -1;
 
@@ -110,7 +113,8 @@ namespace TopoHorizon
             workers = new Thread[n];
             for (int i = 0; i < n; i++)
             {
-                workers[i] = new Thread(WorkerLoop) { IsBackground = true, Name = "TopoHorizon-ClipMesher" };
+                workers[i] = new Thread(WorkerLoop)
+                { IsBackground = true, Name = "TopoHorizon-ClipMesher", Priority = ThreadPriority.BelowNormal };
                 workers[i].Start();
             }
         }
@@ -342,7 +346,8 @@ namespace TopoHorizon
             if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
             TileAabbXZ(key, out tile.MinX, out tile.MinZ, out tile.MaxX, out tile.MaxZ);
 
-            var combined = new MeshData(8192, 12288, false, false, true, true);
+            var combined = stitchScratch;
+            combined.Clear();
             int minY = int.MaxValue, maxY = int.MinValue;
             foreach (var m in resident)
             {
@@ -363,10 +368,12 @@ namespace TopoHorizon
         private void EvictNodeCache()
         {
             if (nodeCache.Count <= NodeCacheCap) return;
+            // Evict down to 85% (hysteresis) so this O(n log n) pass runs every few
+            // hundred frames, not every frame once at the cap.
             var stale = new List<KeyValuePair<(int, int, int), NodeMesh>>(nodeCache.Count);
             foreach (var kv in nodeCache) if (kv.Value.LastUsed != frameCounter) stale.Add(kv);
             stale.Sort((a, b) => a.Value.LastUsed.CompareTo(b.Value.LastUsed));
-            int remove = nodeCache.Count - NodeCacheCap;
+            int remove = nodeCache.Count - (int)(NodeCacheCap * 0.85);
             for (int i = 0; i < stale.Count && remove > 0; i++, remove--) nodeCache.Remove(stale[i].Key);
         }
 
