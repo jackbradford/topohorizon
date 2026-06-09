@@ -10,27 +10,32 @@ namespace TopoHorizon
     /// M3/P4c — clipmap node renderer. Each frame it computes the desired node
     /// set with <see cref="LodClipmapPlan"/> (seam-anchored rings around the
     /// camera), fetches those nodes from a <see cref="LodNodePyramid"/>, meshes
-    /// each as cuboid columns (<see cref="LodColumnMesher"/>), and draws them
-    /// with the proven world-space protocol borrowed from
-    /// <see cref="VoxelLodRenderer"/> (origin-relative verts, frustum cull incl.
-    /// the degenerate-far-plane skip, day/fog uniforms, the cuboid shader).
+    /// them as cuboid columns (<see cref="LodColumnMesher"/>), and draws them with
+    /// the world-space protocol from <see cref="VoxelLodRenderer"/>.
     ///
-    /// **Node source (P4c v1): local disk.** The pyramid is read straight off
-    /// the server's on-disk save dir (<c>HorizonConfig.LodClipmapNodesPath</c>)
-    /// via read-only <see cref="LodColumnStore"/>/<see cref="LodNodeStore"/> —
-    /// no server streaming needed on the single-box dev setup (the node files
-    /// are world-readable). P4b will add a streamed node source for multiplayer.
+    /// **Round-2 — tile-batching.** Nodes are grouped into world-aligned
+    /// <c>BatchBits</c>²-node tiles per level and combined into ONE mesh per tile,
+    /// so the draw-call count drops from per-node (~2000) to per-tile (~tens). A
+    /// tile rebuilds only when its set of resident member nodes changes (camera
+    /// movement / streaming), not every frame; for a stationary view it's built
+    /// once. Per-node cross-neighbor wall culling (round-1) still runs inside the
+    /// tile build.
     ///
-    /// **Known v1 limitations (refinements tracked in the M3 plan):**
-    /// - One MeshRef per node (no tile-batching yet) → many draw calls at large
-    ///   radius; frustum cull trims to the visible cone. Tile-batch later.
-    /// - No skirts → cracks possible at level boundaries. Add skirts later.
-    /// - Depth uses the inherited z-clamp (far LOD flattens) → P5 custom
-    ///   far-projection fixes distant LOD-vs-LOD occlusion.
+    /// **Round-2 — disc-matched seam.** Real chunks fade as a Euclidean disc
+    /// (radius ≈ view distance), but the clipmap hole is a Chebyshev square, so
+    /// the square's diagonal corners used to poke past the faded real terrain
+    /// (visible gap). The seam is now divided by √2 so the square fits inside the
+    /// disc, and the near-cutoff is a Euclidean disc at the real-opaque edge — LOD
+    /// hides under opaque real chunks and fills everything beyond, corners included.
+    ///
+    /// **Remaining (later):** P5 far-projection depth for distant LOD-vs-LOD
+    /// occlusion; finer near ramp if coarse-cuboid steps read as "cliffs".
     /// </summary>
     public class ClipmapLodRenderer : IRenderer
     {
-        private const int MaxNodeMeshesPerFrame = 8;   // build budget (tiny VBOs)
+        private const int MaxNodeMeshesPerFrame = 64;   // node-meshes built per frame (across tiles)
+        private const int BatchBits = 3;                // 8×8 nodes per tile mesh
+        private static readonly float DiagChunk = 32f * 1.41421356f;   // 32·√2
 
         private readonly ICoreClientAPI capi;
         private readonly HorizonConfig config;
@@ -46,20 +51,24 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
-        private sealed class NodeMesh
+        // One combined mesh per (tileX, tileZ, level) world-aligned tile.
+        private sealed class Tile
         {
             public MeshRef Ref;
-            public int MinY, MaxY;
-            public int Level;
+            public int MinY, MaxY, Level;
+            public float MinX, MaxX, MinZ, MaxZ;       // origin-relative XZ AABB
+            public readonly HashSet<(int X, int Z)> BuiltFrom = new();
         }
-        private readonly Dictionary<(int X, int Z, int L), NodeMesh> meshes = new();
+        private readonly Dictionary<(int TX, int TZ, int L), Tile> tiles = new();
+
         private readonly List<ClipmapNode> plan = new();
-        private readonly HashSet<(int X, int Z, int L)> planSet = new();
-        private readonly List<(int X, int Z, int L)> _evict = new();
-        private int[] rings;        // recomputed when the seam changes
+        private readonly Dictionary<(int TX, int TZ, int L), List<(int X, int Z)>> desired = new();
+        private readonly List<(int X, int Z)> _resident = new();
+        private readonly List<(int TX, int TZ, int L)> _evict = new();
+        private int[] rings;
         private int ringsSeam = -1;
 
-        private int lastFrameDrawn, lastFrameCulled, lastFramePending;
+        private int lastFrameDrawn, lastFrameCulled, lastFramePending, lastTiles;
 
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
@@ -86,53 +95,78 @@ namespace TopoHorizon
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
 
             int viewDist = ResolveViewDist();
-            // R1: anchor the seam INSIDE the real-chunk edge by the fog-overlap, so
-            // detail-0 underlaps the real chunks instead of butting against their
-            // exposed edge wall — removes the hard cliff at the handoff (the LOD is
-            // already present, behind/under the last real chunks, fog-blending in).
             int seamBlocks = Math.Max(32, viewDist - Math.Max(0, config.LodFogOverlapBlocks));
-            int seam = Math.Max(1, seamBlocks / 32);
+            // /√2: the LOD hole is a Chebyshev square but real chunks fade as a
+            // Euclidean disc; dividing by √2 makes the square's corners sit inside
+            // the disc so the diagonal corners are covered (no "cheb-square in the
+            // river" gap). The near-cutoff disc (below) then hides the inner part.
+            int seam = Math.Max(1, (int)(seamBlocks / DiagChunk));
 
-            // Recompute the ring radii only when the seam changes.
             if (rings == null || seam != ringsSeam)
             {
                 rings = LodClipmapPlan.SeamAnchoredRings(seam, ringWidthNodes, maxLevel);
                 ringsSeam = seam;
             }
 
-            // Desired node set for this camera.
-            plan.Clear(); planSet.Clear();
+            plan.Clear();
             LodClipmapPlan.Compute(pcx, pcz, seam, rings, plan);
-            foreach (var n in plan) planSet.Add((n.NodeX, n.NodeZ, n.Level));
 
-            // Evict meshes no longer in the plan.
-            _evict.Clear();
-            foreach (var kv in meshes) if (!planSet.Contains(kv.Key)) _evict.Add(kv.Key);
-            foreach (var k in _evict)
-            {
-                if (meshes[k].Ref != null) capi.Render.DeleteMesh(meshes[k].Ref);
-                meshes.Remove(k);
-            }
-
-            // Build up to budget missing nodes (nearest-first); request the rest.
-            int built = 0, pending = 0;
-            // plan is emitted finest-level-first inner→outer, which is already
-            // roughly nearest-first, so a single forward pass under budget is fine.
+            // Group plan nodes into world-aligned tiles (reuse lists to limit GC).
+            foreach (var kv in desired) kv.Value.Clear();
             foreach (var n in plan)
             {
-                var key = (n.NodeX, n.NodeZ, n.Level);
-                if (meshes.ContainsKey(key)) continue;
-                if (built < MaxNodeMeshesPerFrame
-                    && pyramid.TryGetIfResident(n.NodeX, n.NodeZ, n.Level, out var grid) && grid != null)
+                var tk = (n.NodeX >> BatchBits, n.NodeZ >> BatchBits, n.Level);
+                if (!desired.TryGetValue(tk, out var list)) { list = new List<(int, int)>(); desired[tk] = list; }
+                list.Add((n.NodeX, n.NodeZ));
+            }
+
+            // Camera-relative culling constants (also used to skip building tiles
+            // that would be fully near-culled).
+            float nearCutoff = EffectiveNearCutoff(viewDist);
+            float nearCutoffSq = nearCutoff * nearCutoff;
+            float camX = (float)(entity.CameraPos.X - originX);
+            float camZ = (float)(entity.CameraPos.Z - originZ);
+
+            // Evict tiles no longer wanted; prune emptied desired keys.
+            _evict.Clear();
+            foreach (var kv in tiles)
+                if (!desired.TryGetValue(kv.Key, out var l) || l.Count == 0) _evict.Add(kv.Key);
+            foreach (var k in _evict)
+            {
+                if (tiles[k].Ref != null) capi.Render.DeleteMesh(tiles[k].Ref);
+                tiles.Remove(k);
+            }
+            _evict.Clear();
+            foreach (var kv in desired) if (kv.Value.Count == 0) _evict.Add(kv.Key);
+            foreach (var k in _evict) desired.Remove(k);
+
+            // Build / rebuild tiles (budget by node-meshes).
+            int builtNodeMeshes = 0, pending = 0;
+            foreach (var kv in desired)
+            {
+                var key = kv.Key;
+                var members = kv.Value;
+
+                // Skip tiles fully inside the near-cutoff disc — they'd be culled,
+                // so don't waste a build (this is the cheb-square-vs-disc overdraw).
+                TileAabbXZ(key, out float minx, out float minz, out float maxx, out float maxz);
+                if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) continue;
+
+                _resident.Clear();
+                foreach (var m in members)
                 {
-                    BuildNodeMesh(key, grid);
-                    built++;
+                    if (pyramid.TryGetIfResident(m.X, m.Z, key.L, out var g) && g != null) _resident.Add(m);
+                    else { if (pyramid.Has(m.X, m.Z, key.L)) pyramid.ScheduleLoad(m.X, m.Z, key.L); pending++; }
                 }
-                else
-                {
-                    if (pyramid.Has(n.NodeX, n.NodeZ, n.Level)) pyramid.ScheduleLoad(n.NodeX, n.NodeZ, n.Level);
-                    pending++;
-                }
+                if (_resident.Count == 0) continue;
+
+                bool have = tiles.TryGetValue(key, out var tile);
+                bool changed = !have || tile.Ref == null || !SameSet(tile.BuiltFrom, _resident);
+                if (!changed) continue;
+                if (builtNodeMeshes >= MaxNodeMeshesPerFrame) { pending += _resident.Count; continue; }
+                if (!have) { tile = new Tile { Level = key.L }; tiles[key] = tile; }
+                BuildTile(tile, key, _resident);
+                builtNodeMeshes += _resident.Count;
             }
 
             // --- render (mirrors VoxelLodRenderer's protocol) ---
@@ -144,13 +178,6 @@ namespace TopoHorizon
             float[] proj = capi.Render.CurrentProjectionMatrix;
             MultiplyMat4(clipMat, proj, mvMat.Values);
             ExtractFrustumPlanes(clipMat);
-
-            float nearCutoff = EffectiveNearCutoff(viewDist);
-            float nearCutoffSq = nearCutoff * nearCutoff;
-            float camX = (float)(entity.CameraPos.X - originX);
-            float camZ = (float)(entity.CameraPos.Z - originZ);
-            float camOffX = (float)(originX - entity.CameraPos.X);
-            float camOffZ = (float)(originZ - entity.CameraPos.Z);
 
             float dayBrightness = Math.Max(
                 capi.World?.Calendar?.DayLightStrength ?? 1f,
@@ -169,7 +196,8 @@ namespace TopoHorizon
             shaderProg.Uniform("fogMin", capi.Render.FogMin);
             shaderProg.Uniform("fogDensity", capi.Render.FogDensity);
             shaderProg.Uniform("nearCutoff", nearCutoff);
-            shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
+            shaderProg.Uniform("cameraOffsetXZ",
+                new Vec2f((float)(originX - entity.CameraPos.X), (float)(originZ - entity.CameraPos.Z)));
             shaderProg.Uniform("biasThreshold", viewDist * 0.85f);
             shaderProg.Uniform("biasFadeWidth", viewDist * 0.04f);
             shaderProg.Uniform("topOnlyBias", 1.0f);
@@ -178,73 +206,89 @@ namespace TopoHorizon
             shaderProg.Uniform("realOverLod", 0.0f);
 
             int drawn = 0, culled = 0;
-            foreach (var kv in meshes)
+            foreach (var kv in tiles)
             {
-                var nm = kv.Value;
-                if (nm.Ref == null) continue;
-                int span = LodNodePyramid.NodeSpanBlocks(kv.Key.L);
-                float minx = (float)(LodNodePyramid.NodeOriginBlock(kv.Key.X, kv.Key.L) - originX);
-                float maxx = minx + span;
-                float minz = (float)(LodNodePyramid.NodeOriginBlock(kv.Key.Z, kv.Key.L) - originZ);
-                float maxz = minz + span;
-                if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) { culled++; continue; }
-                if (!AabbInFrustum(minx, nm.MinY - 1f, minz, maxx, nm.MaxY + 1f, maxz)) { culled++; continue; }
-                capi.Render.RenderMesh(nm.Ref);
+                var t = kv.Value;
+                if (t.Ref == null) continue;
+                if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
+                if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
+                capi.Render.RenderMesh(t.Ref);
                 drawn++;
             }
             shaderProg.Stop();
-            lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending;
+            lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending; lastTiles = tiles.Count;
         }
 
-        private void BuildNodeMesh((int X, int Z, int L) key, LodColumnGrid grid)
+        // Combine all resident member nodes of a tile into one mesh (round-1
+        // neighbor culling per node still applies). Recomputes the tile AABB.
+        private void BuildTile(Tile tile, (int TX, int TZ, int L) key, List<(int X, int Z)> resident)
         {
-            int minY = int.MaxValue, maxY = int.MinValue;
-            foreach (var s in grid.Segments) { if (s.BottomY < minY) minY = s.BottomY; if (s.TopY > maxY) maxY = s.TopY; }
-            if (minY > maxY) { minY = 0; maxY = 0; }
+            if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
+            int L = key.L;
 
-            var localColor = new Dictionary<int, int>(8);
             int seaLevel = capi.World?.SeaLevel ?? 110;
-            int span = LodNodePyramid.NodeSpanBlocks(key.L);
+            TileAabbXZ(key, out tile.MinX, out tile.MinZ, out tile.MaxX, out tile.MaxZ);
             var centerPos = new BlockPos(
-                LodNodePyramid.NodeOriginBlock(key.X, key.L) + span / 2, seaLevel,
-                LodNodePyramid.NodeOriginBlock(key.Z, key.L) + span / 2);
+                (int)((tile.MinX + tile.MaxX) * 0.5 + originX), seaLevel,
+                (int)((tile.MinZ + tile.MaxZ) * 0.5 + originZ));
+            var colorCache = new Dictionary<int, int>(16);
             int ColorOfLocal(int blockId)
             {
-                if (localColor.TryGetValue(blockId, out int c)) return c;
-                c = ColorFor(blockId, centerPos); localColor[blockId] = c; return c;
+                if (colorCache.TryGetValue(blockId, out int c)) return c;
+                c = ColorFor(blockId, centerPos); colorCache[blockId] = c; return c;
             }
 
-            // R1: cross-node neighbor culling. Pass the 4 same-level neighbor grids
-            // so a boundary wall is culled wherever the neighbor column covers it —
-            // this is what kills the per-node-boundary z-fighting ("static/stripy")
-            // and the grid of false vertical faces ("distant cliffs"). Not-yet-
-            // resident / out-of-plan neighbors stay null → the mesher conservatively
-            // emits the wall; LodColumnMesher.SolidInRect is coverage-checked, so
-            // there are no false see-through gaps regardless of build order, and the
-            // columns are full-depth (floor near bedrock) so they self-skirt — no
-            // separate skirt geometry is needed (it would sit buried underground).
-            LodNeighbors nb = default;
-            pyramid.TryGetIfResident(key.X - 1, key.Z, key.L, out nb.West);
-            pyramid.TryGetIfResident(key.X + 1, key.Z, key.L, out nb.East);
-            pyramid.TryGetIfResident(key.X, key.Z - 1, key.L, out nb.North);
-            pyramid.TryGetIfResident(key.X, key.Z + 1, key.L, out nb.South);
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, nb);
+            var combined = new MeshData(8192, 12288, false, false, true, true);
+            int minY = int.MaxValue, maxY = int.MinValue;
+            foreach (var m in resident)
+            {
+                if (!pyramid.TryGetIfResident(m.X, m.Z, L, out var grid) || grid == null) continue;
+                LodNeighbors nb = default;
+                pyramid.TryGetIfResident(m.X - 1, m.Z, L, out nb.West);
+                pyramid.TryGetIfResident(m.X + 1, m.Z, L, out nb.East);
+                pyramid.TryGetIfResident(m.X, m.Z - 1, L, out nb.North);
+                pyramid.TryGetIfResident(m.X, m.Z + 1, L, out nb.South);
+                var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, nb);
+                if (mesh != null && mesh.VerticesCount > 0) combined.AddMeshData(mesh);
+                foreach (var s in grid.Segments) { if (s.BottomY < minY) minY = s.BottomY; if (s.TopY > maxY) maxY = s.TopY; }
+            }
+            if (minY > maxY) { minY = 0; maxY = 0; }
+            tile.MinY = minY; tile.MaxY = maxY; tile.Level = L;
 
-            if (meshes.TryGetValue(key, out var old) && old.Ref != null) capi.Render.DeleteMesh(old.Ref);
-            var nm = new NodeMesh { MinY = minY, MaxY = maxY, Level = key.L };
-            if (mesh != null) nm.Ref = capi.Render.UploadMesh(mesh);
-            meshes[key] = nm;   // store even if empty so we don't retry every frame
+            tile.BuiltFrom.Clear();
+            foreach (var m in resident) tile.BuiltFrom.Add(m);
+            tile.Ref = combined.VerticesCount > 0 ? capi.Render.UploadMesh(combined) : null;
+        }
+
+        // Origin-relative XZ AABB of a whole tile cell (BatchBits² nodes at level L).
+        private void TileAabbXZ((int TX, int TZ, int L) key, out float minx, out float minz, out float maxx, out float maxz)
+        {
+            int L = key.L;
+            int n0x = key.TX << BatchBits, n0z = key.TZ << BatchBits;
+            int n1x = n0x + (1 << BatchBits) - 1, n1z = n0z + (1 << BatchBits) - 1;
+            int span = LodNodePyramid.NodeSpanBlocks(L);
+            minx = (float)(LodNodePyramid.NodeOriginBlock(n0x, L) - originX);
+            minz = (float)(LodNodePyramid.NodeOriginBlock(n0z, L) - originZ);
+            maxx = (float)(LodNodePyramid.NodeOriginBlock(n1x, L) - originX) + span;
+            maxz = (float)(LodNodePyramid.NodeOriginBlock(n1z, L) - originZ) + span;
+        }
+
+        private static bool SameSet(HashSet<(int X, int Z)> built, List<(int X, int Z)> cur)
+        {
+            if (built.Count != cur.Count) return false;
+            foreach (var c in cur) if (!built.Contains(c)) return false;
+            return true;
         }
 
         public string DumpStats()
-            => $"[clipmap] meshed={meshes.Count} drawn={lastFrameDrawn} culled={lastFrameCulled} "
+            => $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
              + $"pending={lastFramePending} rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}]";
 
         public void Dispose()
         {
             capi.Event.ReloadShader -= LoadShader;
-            foreach (var kv in meshes) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
-            meshes.Clear();
+            foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
+            tiles.Clear();
             pyramid?.Shutdown();
             shaderProg?.Dispose();
             shaderProg = null;
@@ -260,13 +304,13 @@ namespace TopoHorizon
             return vd > 0 ? vd : 256;
         }
 
+        // Clipmap near-cutoff = Euclidean disc at the real-opaque edge
+        // (viewDist - fog overlap), so LOD is culled where opaque real chunks
+        // render (avoids z-fight) and shown everywhere beyond — matching the real
+        // disc in all directions, corners included. Supersedes LodNearCutoffBlocks
+        // for the clipmap path.
         private float EffectiveNearCutoff(int viewDist)
-        {
-            float nc = Math.Max(0f, config.LodNearCutoffBlocks);
-            float seamBlocks = viewDist - Math.Max(0f, config.LodFogOverlapBlocks);
-            if (seamBlocks > 0f && seamBlocks < nc) nc = seamBlocks;
-            return nc;
-        }
+            => Math.Max(32f, viewDist - Math.Max(0f, config.LodFogOverlapBlocks));
 
         private static bool TileInsideNearDisc(float minx, float minz, float maxx, float maxz,
                                                float camX, float camZ, float ncSq)

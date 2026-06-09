@@ -29,6 +29,13 @@ namespace TopoHorizon
 
             HorizonConfig config = LoadConfig();
 
+            // Unconditional build stamp — lets us confirm from the log which dll
+            // actually loaded (unpack-cache staleness has bitten us) and whether
+            // the shared HorizonConfig.Load agrees the world is clipmap.
+            api.Logger.Notification(
+                "[TopoHorizon] client build R2 (tile-batch + disc-seam); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                config.DataSource, HorizonConfig.Load(api).IsClipmap);
+
             if (config.EnableDebugCube)
             {
                 debugCube = new DebugCubeRenderer(api);
