@@ -168,6 +168,15 @@ namespace TopoHorizon
         public int LodClipmapRingWidthNodes { get; set; } = 8;
 
         /// <summary>
+        /// M3/P4c: max node-meshes the clipmap renderer (re)builds per frame.
+        /// Lower = smoother movement (smaller per-frame mesh-build spike) but more
+        /// far-field pop-in; higher = faster fill but movement hitches. Tile-
+        /// batching cut draw calls ~30×, so the remaining movement cost is meshing;
+        /// this is the dial until async meshing lands.
+        /// </summary>
+        public int LodClipmapMeshBudgetPerFrame { get; set; } = 24;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

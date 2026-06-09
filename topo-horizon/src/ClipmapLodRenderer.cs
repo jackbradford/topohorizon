@@ -33,7 +33,6 @@ namespace TopoHorizon
     /// </summary>
     public class ClipmapLodRenderer : IRenderer
     {
-        private const int MaxNodeMeshesPerFrame = 64;   // node-meshes built per frame (across tiles)
         private const int BatchBits = 3;                // 8×8 nodes per tile mesh
         private static readonly float DiagChunk = 32f * 1.41421356f;   // 32·√2
 
@@ -140,7 +139,9 @@ namespace TopoHorizon
             foreach (var kv in desired) if (kv.Value.Count == 0) _evict.Add(kv.Key);
             foreach (var k in _evict) desired.Remove(k);
 
-            // Build / rebuild tiles (budget by node-meshes).
+            // Build / rebuild tiles (budget by node-meshes; configurable to trade
+            // movement-smoothness vs far-field pop-in until async meshing lands).
+            int meshBudget = Math.Max(1, config.LodClipmapMeshBudgetPerFrame);
             int builtNodeMeshes = 0, pending = 0;
             foreach (var kv in desired)
             {
@@ -163,7 +164,7 @@ namespace TopoHorizon
                 bool have = tiles.TryGetValue(key, out var tile);
                 bool changed = !have || tile.Ref == null || !SameSet(tile.BuiltFrom, _resident);
                 if (!changed) continue;
-                if (builtNodeMeshes >= MaxNodeMeshesPerFrame) { pending += _resident.Count; continue; }
+                if (builtNodeMeshes >= meshBudget) { pending += _resident.Count; continue; }
                 if (!have) { tile = new Tile { Level = key.L }; tiles[key] = tile; }
                 BuildTile(tile, key, _resident);
                 builtNodeMeshes += _resident.Count;
