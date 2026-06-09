@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
@@ -7,34 +9,29 @@ using Vintagestory.API.MathTools;
 namespace TopoHorizon
 {
     /// <summary>
-    /// M3/P4c — clipmap node renderer. Each frame it computes the desired node
-    /// set with <see cref="LodClipmapPlan"/> (seam-anchored rings around the
-    /// camera), fetches those nodes from a <see cref="LodNodePyramid"/>, meshes
-    /// them as cuboid columns (<see cref="LodColumnMesher"/>), and draws them with
-    /// the world-space protocol from <see cref="VoxelLodRenderer"/>.
+    /// M3/P4c — clipmap node renderer. Computes a seam-anchored ring plan
+    /// (<see cref="LodClipmapPlan"/>) around the camera, meshes the nodes as cuboid
+    /// columns (<see cref="LodColumnMesher"/>), and draws them with the world-space
+    /// protocol from <see cref="VoxelLodRenderer"/>.
     ///
-    /// **Tile-batching (R2).** Nodes are grouped into world-aligned BatchBits²-node
-    /// tiles per level and combined into ONE mesh per tile → draw calls drop from
-    /// per-node (~2000) to per-tile (~tens).
+    /// Evolution: R2 tile-batching (one mesh per 8×8-node tile → ~tens of draw
+    /// calls), R2 disc-matched seam (√2 + Euclidean near-cutoff so the cheb square
+    /// fits the real fade disc, corners included), R3 per-node CPU-mesh cache.
     ///
-    /// **Per-node mesh cache (R3).** Each node's CPU mesh is built once and cached
-    /// (keyed by node + its 4 neighbors' resident state, since neighbor culling
-    /// depends on them). A tile (re)build re-stitches cached node meshes instead of
-    /// re-running BuildMesh, so movement — which churns tile membership as the plan
-    /// shifts — only meshes genuinely-new leading-edge terrain; everything else is
-    /// a cheap AddMeshData stitch + one upload. The mesh budget now caps cache-MISS
-    /// meshings/frame; a separate cap bounds tile uploads/frame.
-    ///
-    /// **Disc-matched seam (R2).** Real chunks fade as a Euclidean disc but the
-    /// clipmap hole is a Chebyshev square; the seam is /√2 so the square fits the
-    /// disc and the near-cutoff is a Euclidean disc at the real-opaque edge — LOD
-    /// hides under opaque real and fills everything beyond, corners included.
+    /// **R4 — async meshing.** Node meshing (the expensive `BuildMesh`) runs on a
+    /// background worker pool; the render thread only enqueues misses, stitches
+    /// already-cached node meshes into tiles, and uploads. So movement never blocks
+    /// on meshing — new leading-edge terrain streams in over a few frames (mild
+    /// pop-in) while the frame rate stays smooth. Block colours are pre-resolved on
+    /// the main thread into a concurrent cache (workers never touch capi). Grids are
+    /// immutable once stored, so reading them off-thread is safe.
     /// </summary>
     public class ClipmapLodRenderer : IRenderer
     {
         private const int BatchBits = 3;                // 8×8 nodes per tile mesh
-        private const int MaxTileBuildsPerFrame = 12;   // tile (re)stitch + upload cap/frame
-        private const int NodeCacheCap = 12000;         // cached node CPU meshes
+        private const int MaxTileBuildsPerFrame = 16;   // tile stitch + upload cap/frame
+        private const int NodeCacheCap = 12000;
+
         private static readonly float DiagChunk = 32f * 1.41421356f;   // 32·√2
 
         private readonly ICoreClientAPI capi;
@@ -52,7 +49,6 @@ namespace TopoHorizon
         private readonly float[] clipMat = new float[16];
         private readonly float[] frustumPlanes = new float[24];
 
-        // One combined mesh per (tileX, tileZ, level) world-aligned tile.
         private sealed class Tile
         {
             public MeshRef Ref;
@@ -62,8 +58,6 @@ namespace TopoHorizon
         }
         private readonly Dictionary<(int TX, int TZ, int L), Tile> tiles = new();
 
-        // Per-node CPU mesh cache. Keyed by node; invalidated when a neighbor's
-        // resident state changes (neighbor culling depends on it).
         private sealed class NodeMesh
         {
             public MeshData Mesh;          // null = all-air node
@@ -72,6 +66,18 @@ namespace TopoHorizon
             public long LastUsed;
         }
         private readonly Dictionary<(int X, int Z, int L), NodeMesh> nodeCache = new();
+
+        // --- async meshing ---
+        private struct NodeJob { public int X, Z, L; public LodColumnGrid Grid, GW, GE, GN, GS; public bool W, E, N, S; }
+        private struct NodeDone { public int X, Z, L; public MeshData Mesh; public int MinY, MaxY; public bool W, E, N, S; }
+        private readonly ConcurrentQueue<NodeJob> jobQueue = new();
+        private readonly ConcurrentQueue<NodeDone> doneQueue = new();
+        private readonly SemaphoreSlim jobSem = new(0);
+        private readonly HashSet<(int X, int Z, int L)> inFlight = new();   // main-thread only
+        private readonly ConcurrentDictionary<int, int> colorCache = new();
+        private Thread[] workers;
+        private volatile bool workerStop;
+        private bool colorsWarmed;
 
         private readonly List<ClipmapNode> plan = new();
         private readonly Dictionary<(int TX, int TZ, int L), List<(int X, int Z)>> desired = new();
@@ -95,7 +101,47 @@ namespace TopoHorizon
             this.ringWidthNodes = Math.Max(2, ringWidthNodes);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
+            StartWorkers();
         }
+
+        private void StartWorkers()
+        {
+            int n = Math.Min(3, Math.Max(1, Environment.ProcessorCount - 2));
+            workers = new Thread[n];
+            for (int i = 0; i < n; i++)
+            {
+                workers[i] = new Thread(WorkerLoop) { IsBackground = true, Name = "TopoHorizon-ClipMesher" };
+                workers[i].Start();
+            }
+        }
+
+        private void WorkerLoop()
+        {
+            while (!workerStop)
+            {
+                jobSem.Wait();
+                if (workerStop) return;
+                if (!jobQueue.TryDequeue(out var job)) continue;
+                MeshData mesh = null;
+                try
+                {
+                    var nb = new LodNeighbors { West = job.GW, East = job.GE, North = job.GN, South = job.GS };
+                    mesh = LodColumnMesher.BuildMesh(job.Grid, originX, originZ, ColorFromCache, nb);
+                }
+                catch { mesh = null; }
+                int minY = int.MaxValue, maxY = int.MinValue;
+                foreach (var seg in job.Grid.Segments) { if (seg.BottomY < minY) minY = seg.BottomY; if (seg.TopY > maxY) maxY = seg.TopY; }
+                if (minY > maxY) { minY = 0; maxY = 0; }
+                doneQueue.Enqueue(new NodeDone
+                {
+                    X = job.X, Z = job.Z, L = job.L,
+                    Mesh = (mesh != null && mesh.VerticesCount > 0) ? mesh : null,
+                    MinY = minY, MaxY = maxY, W = job.W, E = job.E, N = job.N, S = job.S,
+                });
+            }
+        }
+
+        private int ColorFromCache(int blockId) => colorCache.TryGetValue(blockId, out var c) ? c : 0x808080;
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
@@ -106,6 +152,15 @@ namespace TopoHorizon
             int pcx = (int)Math.Floor(entity.CameraPos.X / 32.0);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / 32.0);
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
+            if (!colorsWarmed) WarmColors(entity.Pos.AsBlockPos);
+
+            // Drain completed node meshes from the workers.
+            while (doneQueue.TryDequeue(out var d))
+            {
+                nodeCache[(d.X, d.Z, d.L)] = new NodeMesh
+                { Mesh = d.Mesh, MinY = d.MinY, MaxY = d.MaxY, W = d.W, E = d.E, N = d.N, S = d.S, LastUsed = frameCounter };
+                inFlight.Remove((d.X, d.Z, d.L));
+            }
 
             int viewDist = ResolveViewDist();
             int seamBlocks = Math.Max(32, viewDist - Math.Max(0, config.LodFogOverlapBlocks));
@@ -133,7 +188,6 @@ namespace TopoHorizon
             float camX = (float)(entity.CameraPos.X - originX);
             float camZ = (float)(entity.CameraPos.Z - originZ);
 
-            // Evict tiles no longer wanted; prune emptied desired keys.
             _evict.Clear();
             foreach (var kv in tiles)
                 if (!desired.TryGetValue(kv.Key, out var l) || l.Count == 0) _evict.Add(kv.Key);
@@ -146,10 +200,9 @@ namespace TopoHorizon
             foreach (var kv in desired) if (kv.Value.Count == 0) _evict.Add(kv.Key);
             foreach (var k in _evict) desired.Remove(k);
 
-            // Build / rebuild tiles. Budget caps cache-MISS meshings (config) and
-            // tile uploads (const) per frame; cached re-stitches are cheap.
-            int meshBudget = Math.Max(1, config.LodClipmapMeshBudgetPerFrame);
-            int builtMeshes = 0, builtTiles = 0, pending = 0;
+            // Enqueue misses (async), stitch tiles whose nodes are all cached.
+            int jobBudget = Math.Max(1, config.LodClipmapMeshBudgetPerFrame);
+            int enqueued = 0, builtTiles = 0, pending = 0;
             foreach (var kv in desired)
             {
                 var key = kv.Key;
@@ -169,9 +222,19 @@ namespace TopoHorizon
                 bool have = tiles.TryGetValue(key, out var tile);
                 bool changed = !have || tile.Ref == null || !SameSet(tile.BuiltFrom, _resident);
                 if (!changed) continue;
-                if (builtTiles >= MaxTileBuildsPerFrame || builtMeshes >= meshBudget) { pending += _resident.Count; continue; }
+
+                bool allReady = true;
+                foreach (var m in _resident)
+                {
+                    if (NodeCacheValid(m.X, m.Z, key.L)) continue;
+                    allReady = false;
+                    var nk = (m.X, m.Z, key.L);
+                    if (!inFlight.Contains(nk) && enqueued < jobBudget && EnqueueNodeJob(m.X, m.Z, key.L)) enqueued++;
+                }
+                if (!allReady) { pending += _resident.Count; continue; }
+                if (builtTiles >= MaxTileBuildsPerFrame) { pending += _resident.Count; continue; }
                 if (!have) { tile = new Tile { Level = key.L }; tiles[key] = tile; }
-                builtMeshes += BuildTile(tile, key, _resident);
+                StitchTile(tile, key, _resident);
                 builtTiles++;
             }
 
@@ -227,82 +290,79 @@ namespace TopoHorizon
             lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending; lastTiles = tiles.Count;
         }
 
-        // Stitch a tile from cached node meshes (building cache misses). Returns
-        // the number of nodes that had to be meshed this call (cache misses).
-        private int BuildTile(Tile tile, (int TX, int TZ, int L) key, List<(int X, int Z)> resident)
+        // Pre-resolve every block's colour on the main thread so workers never call
+        // capi. Uses the player's pos as the climate-tint reference (uniform across
+        // the world — fine for distant LOD).
+        private void WarmColors(BlockPos pos)
+        {
+            var blocks = capi.World?.Blocks;
+            if (blocks == null) return;
+            foreach (var b in blocks)
+            {
+                if (b == null) continue;
+                try { colorCache[b.BlockId] = ColorFor(b.BlockId, pos); } catch { }
+            }
+            colorsWarmed = true;
+        }
+
+        // True if a valid (matching neighbor-state) node mesh is cached.
+        private bool NodeCacheValid(int x, int z, int L)
+        {
+            bool w = pyramid.TryGetIfResident(x - 1, z, L, out _);
+            bool e = pyramid.TryGetIfResident(x + 1, z, L, out _);
+            bool n = pyramid.TryGetIfResident(x, z - 1, L, out _);
+            bool s = pyramid.TryGetIfResident(x, z + 1, L, out _);
+            if (nodeCache.TryGetValue((x, z, L), out var nm) && nm.W == w && nm.E == e && nm.N == n && nm.S == s)
+            {
+                nm.LastUsed = frameCounter;
+                return true;
+            }
+            return false;
+        }
+
+        // Queue a node for off-thread meshing. Returns false if the node isn't
+        // resident (nothing to mesh).
+        private bool EnqueueNodeJob(int x, int z, int L)
+        {
+            if (!pyramid.TryGetIfResident(x, z, L, out var grid) || grid == null) return false;
+            bool w = pyramid.TryGetIfResident(x - 1, z, L, out var gW);
+            bool e = pyramid.TryGetIfResident(x + 1, z, L, out var gE);
+            bool n = pyramid.TryGetIfResident(x, z - 1, L, out var gN);
+            bool s = pyramid.TryGetIfResident(x, z + 1, L, out var gS);
+            jobQueue.Enqueue(new NodeJob
+            { X = x, Z = z, L = L, Grid = grid, GW = gW, GE = gE, GN = gN, GS = gS, W = w, E = e, N = n, S = s });
+            inFlight.Add((x, z, L));
+            jobSem.Release();
+            return true;
+        }
+
+        // Stitch a tile from cached node meshes (caller guarantees all are cached).
+        private void StitchTile(Tile tile, (int TX, int TZ, int L) key, List<(int X, int Z)> resident)
         {
             if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
-            int L = key.L;
-
-            int seaLevel = capi.World?.SeaLevel ?? 110;
             TileAabbXZ(key, out tile.MinX, out tile.MinZ, out tile.MaxX, out tile.MaxZ);
-            var centerPos = new BlockPos(
-                (int)((tile.MinX + tile.MaxX) * 0.5 + originX), seaLevel,
-                (int)((tile.MinZ + tile.MaxZ) * 0.5 + originZ));
-            var colorCache = new Dictionary<int, int>(16);
-            int ColorOfLocal(int blockId)
-            {
-                if (colorCache.TryGetValue(blockId, out int c)) return c;
-                c = ColorFor(blockId, centerPos); colorCache[blockId] = c; return c;
-            }
 
             var combined = new MeshData(8192, 12288, false, false, true, true);
-            int minY = int.MaxValue, maxY = int.MinValue, misses = 0;
+            int minY = int.MaxValue, maxY = int.MinValue;
             foreach (var m in resident)
             {
-                var nm = GetOrBuildNodeMesh(m.X, m.Z, L, ColorOfLocal, out bool built);
-                if (built) misses++;
-                if (nm == null) continue;
+                if (!nodeCache.TryGetValue((m.X, m.Z, key.L), out var nm)) continue;
+                nm.LastUsed = frameCounter;
                 if (nm.Mesh != null && nm.Mesh.VerticesCount > 0) combined.AddMeshData(nm.Mesh);
                 if (nm.MinY < minY) minY = nm.MinY;
                 if (nm.MaxY > maxY) maxY = nm.MaxY;
             }
             if (minY > maxY) { minY = 0; maxY = 0; }
-            tile.MinY = minY; tile.MaxY = maxY; tile.Level = L;
+            tile.MinY = minY; tile.MaxY = maxY; tile.Level = key.L;
 
             tile.BuiltFrom.Clear();
             foreach (var m in resident) tile.BuiltFrom.Add(m);
             tile.Ref = combined.VerticesCount > 0 ? capi.Render.UploadMesh(combined) : null;
-            return misses;
-        }
-
-        // Cached per-node CPU mesh; rebuilt only if a neighbor's resident state
-        // changed since last build (neighbor culling depends on the 4 neighbors).
-        private NodeMesh GetOrBuildNodeMesh(int x, int z, int L, System.Func<int, int> colorOf, out bool built)
-        {
-            built = false;
-            bool w = pyramid.TryGetIfResident(x - 1, z, L, out var gW);
-            bool e = pyramid.TryGetIfResident(x + 1, z, L, out var gE);
-            bool n = pyramid.TryGetIfResident(x, z - 1, L, out var gN);
-            bool s = pyramid.TryGetIfResident(x, z + 1, L, out var gS);
-
-            if (nodeCache.TryGetValue((x, z, L), out var nm) && nm.W == w && nm.E == e && nm.N == n && nm.S == s)
-            {
-                nm.LastUsed = frameCounter;
-                return nm;
-            }
-            if (!pyramid.TryGetIfResident(x, z, L, out var grid) || grid == null) return null;
-
-            var nb = new LodNeighbors { West = gW, East = gE, North = gN, South = gS };
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, colorOf, nb);
-            int minY = int.MaxValue, maxY = int.MinValue;
-            foreach (var seg in grid.Segments) { if (seg.BottomY < minY) minY = seg.BottomY; if (seg.TopY > maxY) maxY = seg.TopY; }
-            if (minY > maxY) { minY = 0; maxY = 0; }
-
-            nm = new NodeMesh
-            {
-                Mesh = (mesh != null && mesh.VerticesCount > 0) ? mesh : null,
-                MinY = minY, MaxY = maxY, W = w, E = e, N = n, S = s, LastUsed = frameCounter,
-            };
-            nodeCache[(x, z, L)] = nm;
-            built = true;
-            return nm;
         }
 
         private void EvictNodeCache()
         {
             if (nodeCache.Count <= NodeCacheCap) return;
-            // Drop entries not used this frame, oldest first, until back under cap.
             var stale = new List<KeyValuePair<(int, int, int), NodeMesh>>(nodeCache.Count);
             foreach (var kv in nodeCache) if (kv.Value.LastUsed != frameCounter) stale.Add(kv);
             stale.Sort((a, b) => a.Value.LastUsed.CompareTo(b.Value.LastUsed));
@@ -310,7 +370,6 @@ namespace TopoHorizon
             for (int i = 0; i < stale.Count && remove > 0; i++, remove--) nodeCache.Remove(stale[i].Key);
         }
 
-        // Origin-relative XZ AABB of a whole tile cell (BatchBits² nodes at level L).
         private void TileAabbXZ((int TX, int TZ, int L) key, out float minx, out float minz, out float maxx, out float maxz)
         {
             int L = key.L;
@@ -332,11 +391,13 @@ namespace TopoHorizon
 
         public string DumpStats()
             => $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
-             + $"pending={lastFramePending} nodeCache={nodeCache.Count} rings(seam={ringsSeam})="
-             + $"[{(rings == null ? "" : string.Join(",", rings))}]";
+             + $"pending={lastFramePending} nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
+             + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}]";
 
         public void Dispose()
         {
+            workerStop = true;
+            if (workers != null) { jobSem.Release(workers.Length); foreach (var t in workers) { try { t.Join(500); } catch { } } }
             capi.Event.ReloadShader -= LoadShader;
             foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             tiles.Clear();
@@ -356,9 +417,6 @@ namespace TopoHorizon
             return vd > 0 ? vd : 256;
         }
 
-        // Euclidean disc at the real-opaque edge (viewDist - fog overlap): LOD is
-        // culled where opaque real chunks render (avoids z-fight) and shown beyond
-        // — matching the real disc in all directions, corners included.
         private float EffectiveNearCutoff(int viewDist)
             => Math.Max(32f, viewDist - Math.Max(0f, config.LodFogOverlapBlocks));
 
