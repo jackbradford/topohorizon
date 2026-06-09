@@ -318,8 +318,7 @@ namespace TopoHorizon
         {
             string path = RegionPath(rk.RX, rk.RZ, rk.Level);
             if (!File.Exists(path)) return null;
-            using var fs = File.OpenRead(path);
-            var data = Serializer.Deserialize<LodRegionData>(fs);
+            var data = LodRegionIo.Load<LodRegionData>(path);
             var r = new Region();
             if (data?.Grids != null)
                 foreach (var m in data.Grids)
@@ -332,12 +331,37 @@ namespace TopoHorizon
             var data = new LodRegionData();
             foreach (var kv in r.Nodes)
                 data.Grids.Add(LodColumnGridMsg.From(kv.Key.NX, kv.Key.NZ, kv.Value));
-            string path = RegionPath(rk.RX, rk.RZ, rk.Level);
-            string tmp = path + ".tmp";
-            using (var fs = File.Create(tmp)) Serializer.Serialize(fs, data);
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            LodRegionIo.Save(RegionPath(rk.RX, rk.RZ, rk.Level), data);
             r.Dirty = false;
+        }
+
+        /// <summary>Off-cache, lock-free read of one node region file (build path:
+        /// the parallel fold reads each child region exactly once without lock
+        /// contention). Empty dict if the file is absent.</summary>
+        public Dictionary<(int X, int Z), LodColumnGrid> LoadRegionFile(int rx, int rz, int level)
+        {
+            var d = new Dictionary<(int X, int Z), LodColumnGrid>();
+            string path = RegionPath(rx, rz, level);
+            if (!File.Exists(path)) return d;
+            var data = LodRegionIo.Load<LodRegionData>(path);
+            if (data?.Grids != null)
+                foreach (var m in data.Grids) d[(m.ChunkX, m.ChunkZ)] = m.ToGrid();
+            return d;
+        }
+
+        /// <summary>Write one node region file directly (build path: each parent
+        /// region is produced by exactly one fold thread, so this bypasses the
+        /// resident-set/worker entirely — no eviction, no races). Marks the
+        /// region present so later <see cref="Has"/>/<see cref="ScheduleLoad"/>
+        /// (the client renderer) find it.</summary>
+        public void SaveRegionFile(int rx, int rz, int level,
+                                   IReadOnlyDictionary<(int X, int Z), LodColumnGrid> nodes)
+        {
+            var data = new LodRegionData();
+            foreach (var kv in nodes)
+                data.Grids.Add(LodColumnGridMsg.From(kv.Key.X, kv.Key.Z, kv.Value));
+            LodRegionIo.Save(RegionPath(rx, rz, level), data);
+            lock (lockObj) presentRegions.Add((rx, rz, level));
         }
 
         // Region presence from the directory listing — no separate index file.

@@ -327,6 +327,10 @@ namespace TopoHorizon
                 .WithArgs(api.ChatCommands.Parsers.Int("radius"))
                 .HandleWith(OnBuildPyramidCommand)
                 .EndSubCommand()
+                .BeginSubCommand("recompress")
+                .WithDescription("M3 size fix: rewrite every detail-0 column region file through the compressed codec (lossless, ~2.5-3x smaller). One-time migration; run with the server idle before /buildpyramid. Background; progress in the log.")
+                .HandleWith(OnRecompressCommand)
+                .EndSubCommand()
                 .BeginSubCommand("m2fold")
                 .WithDescription("M3 test: fold the 4 loaded chunks of the caller's level-1 node and report the resulting node (validates stitch+fold in-game).")
                 .HandleWith(OnM2FoldCommand)
@@ -1878,6 +1882,45 @@ namespace TopoHorizon
                 catch (Exception ex)
                 {
                     sapi.Logger.Error("[topohorizon buildpyramid] failed: {0}", ex);
+                }
+            });
+            return TextCommandResult.Success(startMsg);
+        }
+
+        private TextCommandResult OnRecompressCommand(TextCommandCallingArgs args)
+        {
+            if (columnStore == null) return TextCommandResult.Error("Column store not initialized (no world loaded).");
+            var caller = args.Caller?.Player as IServerPlayer;
+            string startMsg = "[topohorizon recompress] rewriting detail-0 region files to the compressed codec (lossless). Background; progress in the log.";
+            sapi.Logger.Notification(startMsg);
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    columnStore.SaveAll();   // flush any dirty resident first so the files we rewrite are current
+                    int lastLogged = 0;
+                    var logLock = new object();
+                    int n = columnStore.RecompressAll((done, total) =>
+                    {
+                        bool log = false;
+                        lock (logLock) { if (done == total || done - lastLogged >= 250) { lastLogged = done; log = true; } }
+                        if (log) sapi.Logger.Notification(
+                            "[topohorizon recompress] {0}/{1} region files ({2:F1}s)", done, total, sw.Elapsed.TotalSeconds);
+                    });
+                    string doneMsg = string.Format(
+                        "[topohorizon recompress] done: {0} region files rewritten in {1:F1}s. Now run /topohorizon buildpyramid.",
+                        n, sw.Elapsed.TotalSeconds);
+                    sapi.Logger.Notification(doneMsg);
+                    if (caller != null)
+                        sapi.Event.EnqueueMainThreadTask(
+                            () => caller.SendMessage(0, doneMsg, EnumChatType.CommandSuccess),
+                            "topohorizon-recompress-done");
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error("[topohorizon recompress] failed: {0}", ex);
                 }
             });
             return TextCommandResult.Success(startMsg);

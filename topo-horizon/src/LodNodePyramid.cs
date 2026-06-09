@@ -74,6 +74,24 @@ namespace TopoHorizon
             else nodes.Invalidate(nodeX, nodeZ, level);
         }
 
+        // --- off-cache region I/O (parallel build fold; see LodPyramidBuilder) --
+
+        /// <summary>Read one whole region file straight to a dict, off the store
+        /// caches — routed by level (0 → columnStore, ≥1 → nodeStore).</summary>
+        public System.Collections.Generic.Dictionary<(int X, int Z), LodColumnGrid>
+            LoadRegionFile(int rx, int rz, int level)
+            => level == 0 ? level0.LoadRegionFile(rx, rz) : nodes.LoadRegionFile(rx, rz, level);
+
+        /// <summary>Write one node region file directly (levels ≥1 only — level-0
+        /// detail-0 is produced by fillbase, never the fold).</summary>
+        public void SaveRegionFile(int rx, int rz, int level,
+            System.Collections.Generic.IReadOnlyDictionary<(int X, int Z), LodColumnGrid> grids)
+        {
+            if (level == 0)
+                throw new System.ArgumentException("level-0 is filled by fillbase, not the fold");
+            nodes.SaveRegionFile(rx, rz, level, grids);
+        }
+
         public void SaveAll()
         {
             level0.SaveAll();

@@ -442,10 +442,10 @@ namespace TopoHorizon
         {
             string path = RegionPath(rk.RX, rk.RZ);
             if (!File.Exists(path)) return null;
-            using var fs = File.OpenRead(path);
-            var data = Serializer.Deserialize<LodRegionData>(fs);
+            var data = LodRegionIo.Load<LodRegionData>(path);
             var r = new Region();
-            foreach (var m in data.Grids) r.Grids[(m.ChunkX, m.ChunkZ)] = m.ToGrid();
+            if (data?.Grids != null)
+                foreach (var m in data.Grids) r.Grids[(m.ChunkX, m.ChunkZ)] = m.ToGrid();
             return r;
         }
 
@@ -454,13 +454,54 @@ namespace TopoHorizon
             var data = new LodRegionData();
             foreach (var kv in r.Grids)
                 data.Grids.Add(LodColumnGridMsg.From(kv.Key.X, kv.Key.Z, kv.Value));
-
-            string path = RegionPath(rk.RX, rk.RZ);
-            string tmp = path + ".tmp";
-            using (var fs = File.Create(tmp)) Serializer.Serialize(fs, data);
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            LodRegionIo.Save(RegionPath(rk.RX, rk.RZ), data);
             r.Dirty = false;
+        }
+
+        /// <summary>
+        /// Off-cache, lock-free read of one region file straight to a dict — the
+        /// parallel build fold (<see cref="LodPyramidBuilder"/>) reads each child
+        /// region exactly once without contending on the resident-set lock or
+        /// going through the worker. Empty dict if the file is absent.
+        /// </summary>
+        public Dictionary<(int X, int Z), LodColumnGrid> LoadRegionFile(int rx, int rz)
+        {
+            var d = new Dictionary<(int X, int Z), LodColumnGrid>();
+            string path = RegionPath(rx, rz);
+            if (!File.Exists(path)) return d;
+            var data = LodRegionIo.Load<LodRegionData>(path);
+            if (data?.Grids != null)
+                foreach (var m in data.Grids) d[(m.ChunkX, m.ChunkZ)] = m.ToGrid();
+            return d;
+        }
+
+        /// <summary>
+        /// One-time migration: rewrite every detail-0 region file through the
+        /// current (Deflate-compressed) codec. <see cref="LodRegionIo.Load"/>
+        /// auto-detects, so pre-compression files upgrade in place; already-
+        /// compressed files are harmlessly re-written. Run with the store idle
+        /// (no concurrent fill/fold). Parallel across files. Returns the count.
+        /// </summary>
+        public int RecompressAll(Action<int, int> onProgress = null)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(baseDir, "r.*.lodcol"); }
+            catch { return 0; }
+            int done = 0;
+            int maxDoP = Math.Max(1, Environment.ProcessorCount - 1);
+            System.Threading.Tasks.Parallel.ForEach(files,
+                new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = maxDoP },
+                f =>
+                {
+                    try
+                    {
+                        var data = LodRegionIo.Load<LodRegionData>(f);
+                        LodRegionIo.Save(f, data);
+                    }
+                    catch { /* skip an unreadable region; leave it as-is */ }
+                    onProgress?.Invoke(Interlocked.Increment(ref done), files.Length);
+                });
+            return files.Length;
         }
 
         /// <summary>Persist all dirty resident regions + the presence index.</summary>
