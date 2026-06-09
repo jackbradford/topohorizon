@@ -572,37 +572,50 @@ sweep waits on pregen completion.
 
 ## 13. Size-reduction roadmap (future, quality-preserving)
 
-Measured detail-0 = **211 KB/chunk** → ~600 GB pyramid (§7). ~98% of that is
-segments (**~17 per column**), and most of those are **occluded underground
-geology that distant LOD never renders** (rock strata, ores, caves below the
-lowest visible ground). The format is also uncompressed and ends up ~5× the
-size of the savegame's own ZSTD-packed chunk. Three independent,
-**quality-preserving** levers — all capture-time changes that need a re-run of
-`fillbase`/`buildpyramid` to take effect:
+Measured detail-0 = **211 KB/chunk** → ~600 GB pyramid (§7), and the
+single-threaded fold was ~9 h. Two problems, two lossless fixes — both
+**implemented** (2026-06-08, commit `6b17b00`).
 
-1. **Surface-skin capture — ~4–8×, lossless for rendering (the big one).**
-   Capture each column only from its top down to `(chunk min surface −
-   margin)`; drop the occluded underground. Preserves every cliff, overhang,
-   water surface, and tree (the visible voxel character) — only discards what's
-   never drawn. `LodColumnExtractor` change; ~17 seg/col → ~2–4. Caveat: loses
-   "view underground from afar," which isn't a distant-LOD use case.
-2. **Compress region files — ~2–4×, lossless.** They're currently
-   uncompressed protobuf (`Serializer.Serialize` straight to the `FileStream`
-   in `LodColumnStore`/`LodNodeStore`/`ClientLodCache` `SaveRegion`). Wrap in
-   ZSTD/deflate — terrain has heavy cross-column redundancy (how the savegame
-   reaches ~40 KB/chunk). Load path decompresses symmetrically.
-3. **Per-column surface light — ~1.3×, near-lossless.** Light is 4 of the 12
-   bytes/segment; underground + block-light are invisible at distance. Store
-   one `(sky,block)` per column (the surface) instead of per-segment, or drop
-   block-light.
+**⚠️ Correction — surface-skin is NOT lossless for a clipmap.** An earlier draft
+of this section claimed "capture only the top skin, drop the occluded underground
+→ ~4–8× lossless." That is **wrong for an aggregating pyramid.** Detail-0 is the
+*source* that folds up into every coarse node, and a coarse node bordering low
+terrain must draw its cliff face all the way down to that low terrain. Concretely:
+a level-7 node (≈4 km, seen from ≈40 km) spanning a Y≈700 mountain chunk next to a
+Y≈220 valley chunk needs the mountain columns to reach Y220; a per-chunk skin ends
+them ~50 m below their own surface, leaving a **~430 m floating-base gap** — ~20 px
+at 40 km, right on the dramatic features the far horizon exists to show. The only
+depth truly safe to drop is **below the world's lowest terrain surface** (~sea/
+river level), which for portland2 is the bottom ~200 m of an ~800 m column ≈
+**~1.3×** — not 7×. So aggressive skin is rejected (lossy where it hurts most);
+the modest sea-level floor is deferred (needs a `fillbase` re-run for ~1.3×).
 
-**Combined ≈ 10–20× → detail-0 ~10–20 KB/chunk → pyramid ~50–120 GB**, with no
-visible quality loss (and below the savegame's own per-chunk size). Levers 1+2
-are the headline; do them first.
+**Implemented lossless fixes:**
 
-**Separate / out of this roadmap:**
+1. **Compress region files — ~2.5–3×, fully lossless (the size fix).**
+   `LodRegionIo` = Deflate-compressed protobuf behind a 4-byte magic, with
+   read-time **auto-detect** so pre-compression files upgrade in place. Terrain
+   has heavy vertical/horizontal redundancy (how the savegame reaches ~40 KB/
+   chunk). `LodColumnStore`/`LodNodeStore` `Load`/`SaveRegion` route through it;
+   new writes are compressed; the one-time **`/topohorizon recompress`** (parallel)
+   migrates the existing 461 GB of detail-0. → pyramid **~200 GB**.
+2. **Parallel region-tiled fold — uses all cores (the build-speed fix).**
+   `LodPyramidBuilder.FoldRange` rewritten to drive the fold by *parent region*
+   straight to/from region files: each child region is read **exactly once** and
+   each parent region written once (was O(re-reads) thrashing at the 64-region
+   cap), bypassing the store cache/worker so it's race-free and embarrassingly
+   parallel. → build **~1–2 h**.
+
+Net: **~600 GB → ~200 GB, build ~9 h → ~1–2 h, zero quality loss.** Validated:
+`buildpyramid 4` → 55 nodes, identical to the old serial fold.
+
+**Separate / out of scope:**
+- **Per-column surface light** (~1.3×, near-lossless): store one `(sky,block)`
+  per column instead of per-segment. A future capture-time change (`fillbase`
+  re-run). Note: segments cluster near the surface (soil/ore/cave/tree variety),
+  not in deep uniform rock, so depth-dropping levers save less than a naive
+  byte-count suggests — measure before investing.
 - **`C`=16** (columns/node 32→16): another ~4×, but *quality-reducing* (2 m vs
-  per-block at the seam). Independent — stack only if still too big after 1–3.
+  per-block at the seam). Independent — stack only if still too big.
 - **On-the-fly detail-0 regeneration:** ruled out — the runtime chunk-load
-  lifecycle can't keep up with a moving player (seam pop-in); it trades disk
-  for runtime cost, not a free win.
+  lifecycle can't keep up with a moving player (seam pop-in).
