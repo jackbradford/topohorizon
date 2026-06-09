@@ -252,15 +252,28 @@ namespace TopoHorizon
             api.Event.GameWorldSave += OnGameWorldSave;
             api.Event.ChunkDirty += OnChunkDirty;
             api.Event.ChunkColumnLoaded += OnChunkColumnLoaded;
-            api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
             api.Event.PlayerDisconnect += OnPlayerDisconnect;
-            api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
-            api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
             api.Event.RegisterGameTickListener(OnFillTick, FillTickIntervalMs);  // M3/P3 fillbase driver (idle unless a fill is active)
 
-            api.Logger.Notification(
-                "[TopoHorizon] LOD gen: ring={0} chunks, MaxChunkRadius={1}, budget={2} chunks/sec ({3}/tick), rescan every {4}s",
-                lodChunkRadius, maxChunkRadius, config.LodGenChunksPerSec, genBudgetPerTick, config.LodGenRescanIntervalSec);
+            // R1: when this world uses the clipmap renderer, clients read the node
+            // pyramid straight off disk — so the server must NOT do the old summary/
+            // voxel streaming. That path did a full ~2.3M-summary join sync + a ring
+            // peek/push that stalled ticks for seconds. Keep capture/fill/commands;
+            // drop the join-sync + drain-push + ring-gen ticks.
+            if (config.IsClipmap)
+            {
+                api.Logger.Notification(
+                    "[TopoHorizon] DataSource=clipmap -> server LOD streaming disabled (clients read the pyramid from disk; fillbase/buildpyramid still available).");
+            }
+            else
+            {
+                api.Event.PlayerNowPlaying += OnPlayerNowPlaying;
+                api.Event.RegisterGameTickListener(OnDrainTick, DrainIntervalMs);
+                api.Event.RegisterGameTickListener(OnLodGenTick, LodGenTickIntervalMs);
+                api.Logger.Notification(
+                    "[TopoHorizon] LOD gen: ring={0} chunks, MaxChunkRadius={1}, budget={2} chunks/sec ({3}/tick), rescan every {4}s",
+                    lodChunkRadius, maxChunkRadius, config.LodGenChunksPerSec, genBudgetPerTick, config.LodGenRescanIntervalSec);
+            }
 
             api.ChatCommands
                 .GetOrCreate("topohorizon")

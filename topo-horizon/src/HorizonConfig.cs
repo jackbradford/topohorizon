@@ -1,3 +1,9 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Vintagestory.API.Common;
+
 namespace TopoHorizon
 {
     /// <summary>
@@ -300,5 +306,51 @@ namespace TopoHorizon
         /// LOD only shows in gaps real chunks don't cover. Toggle via
         /// `.topohorizon dbg realover on/off`.</summary>
         public bool LodDbgRealOverLod { get; set; } = false;
+
+        /// <summary>True when this world drives the far horizon with the M3 clipmap
+        /// renderer: clients read the node pyramid from disk, so the server skips
+        /// the old summary/voxel streaming and the client skips the voxel store.</summary>
+        public bool IsClipmap => string.Equals(DataSource, "clipmap", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Load the config from ModConfig/IWantRealisticWorlds/topohorizon.json
+        /// under <paramref name="api"/>'s data path (writing the bundled default
+        /// there on first run). Shared so the client store mod + server can read
+        /// the same DataSource the renderer uses. Tolerant of // comments.
+        /// </summary>
+        public static HorizonConfig Load(ICoreAPI api)
+        {
+            string configPath = Path.Combine(
+                api.GetOrCreateDataPath("ModConfig"), "IWantRealisticWorlds", "topohorizon.json");
+            string json = null;
+            if (File.Exists(configPath)) json = File.ReadAllText(configPath);
+            else
+            {
+                var asset = api.Assets?.TryGet(new AssetLocation("topohorizon:config/topohorizon.json"));
+                if (asset != null)
+                {
+                    json = asset.ToText();
+                    Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+                    File.WriteAllText(configPath, json);
+                }
+            }
+            if (string.IsNullOrEmpty(json)) return new HorizonConfig();
+            json = Regex.Replace(json, @"//.*$", "", RegexOptions.Multiline);
+            try
+            {
+                var opts = new JsonSerializerOptions
+                {
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                };
+                return JsonSerializer.Deserialize<HorizonConfig>(json, opts) ?? new HorizonConfig();
+            }
+            catch (Exception ex)
+            {
+                api.Logger.Error("[TopoHorizon] Config parse error: {0}", ex.Message);
+                return new HorizonConfig();
+            }
+        }
     }
 }

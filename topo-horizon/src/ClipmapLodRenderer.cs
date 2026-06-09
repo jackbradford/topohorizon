@@ -86,7 +86,12 @@ namespace TopoHorizon
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
 
             int viewDist = ResolveViewDist();
-            int seam = Math.Max(1, viewDist / 32);
+            // R1: anchor the seam INSIDE the real-chunk edge by the fog-overlap, so
+            // detail-0 underlaps the real chunks instead of butting against their
+            // exposed edge wall — removes the hard cliff at the handoff (the LOD is
+            // already present, behind/under the last real chunks, fog-blending in).
+            int seamBlocks = Math.Max(32, viewDist - Math.Max(0, config.LodFogOverlapBlocks));
+            int seam = Math.Max(1, seamBlocks / 32);
 
             // Recompute the ring radii only when the seam changes.
             if (rings == null || seam != ringsSeam)
@@ -209,9 +214,21 @@ namespace TopoHorizon
                 c = ColorFor(blockId, centerPos); localColor[blockId] = c; return c;
             }
 
-            // v1: no cross-node neighbor culling (emits perimeter walls); skirts/
-            // neighbor-aware seams are a later refinement.
-            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal);
+            // R1: cross-node neighbor culling. Pass the 4 same-level neighbor grids
+            // so a boundary wall is culled wherever the neighbor column covers it —
+            // this is what kills the per-node-boundary z-fighting ("static/stripy")
+            // and the grid of false vertical faces ("distant cliffs"). Not-yet-
+            // resident / out-of-plan neighbors stay null → the mesher conservatively
+            // emits the wall; LodColumnMesher.SolidInRect is coverage-checked, so
+            // there are no false see-through gaps regardless of build order, and the
+            // columns are full-depth (floor near bedrock) so they self-skirt — no
+            // separate skirt geometry is needed (it would sit buried underground).
+            LodNeighbors nb = default;
+            pyramid.TryGetIfResident(key.X - 1, key.Z, key.L, out nb.West);
+            pyramid.TryGetIfResident(key.X + 1, key.Z, key.L, out nb.East);
+            pyramid.TryGetIfResident(key.X, key.Z - 1, key.L, out nb.North);
+            pyramid.TryGetIfResident(key.X, key.Z + 1, key.L, out nb.South);
+            var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorOfLocal, nb);
 
             if (meshes.TryGetValue(key, out var old) && old.Ref != null) capi.Render.DeleteMesh(old.Ref);
             var nm = new NodeMesh { MinY = minY, MaxY = maxY, Level = key.L };

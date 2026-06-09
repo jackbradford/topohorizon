@@ -51,7 +51,10 @@ namespace TopoHorizon
     /// </summary>
     public static class LodColumnMesher
     {
-        private const float ShTop = 1.00f, ShBottom = 0.45f, ShNS = 0.80f, ShEW = 0.65f;
+        // R1: softened from .45/.80/.65 — the old top-vs-side contrast turned every
+        // LOD slope into a harsh light/dark "fishnet". Gentler factors keep enough
+        // directional relief to read form without the net.
+        private const float ShTop = 1.00f, ShBottom = 0.70f, ShNS = 0.92f, ShEW = 0.86f;
 
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf)
             => BuildMesh(grid, originX, originZ, colorOf, default, default);

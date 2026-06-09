@@ -72,6 +72,16 @@ namespace TopoHorizon
 
         public override void StartClientSide(ICoreClientAPI api)
         {
+            // R1: in clipmap mode the renderer reads the node pyramid from disk, so
+            // this voxel/summary store is dead weight — skip the message handlers and
+            // the disk-cache load (the channel + message types are still registered
+            // in Start() for protocol match). Client RAM + startup win.
+            if (HorizonConfig.Load(api).IsClipmap)
+            {
+                api.Logger.Notification("[TopoHorizon] DataSource=clipmap -> client voxel/summary store disabled (renderer reads the pyramid from disk).");
+                return;
+            }
+
             var ch = api.Network.GetChannel(HorizonServerMod.ChannelName);
             ch.SetMessageHandler<LodSummaryBatch>(batch => OnSummaryBatch(api, batch));
             ch.SetMessageHandler<LodColumnBatch>(batch => OnColumnBatch(api, batch));
