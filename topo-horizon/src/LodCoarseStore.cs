@@ -45,12 +45,10 @@ namespace TopoHorizon
     public sealed class LodCoarseStore : ICoarseCache
     {
         private const int RegionShift = 4;  // 16 chunks per region edge
-        // M2.8: bumped 64 -> 256 to give the now-async loader more room to
-        // keep regions resident across player movement. With async loads,
-        // resident misses no longer block the main thread; the cap still
-        // matters for working-set retention (so we don't reload the same
-        // region 3 ticks in a row).
-        private const int MaxResidentRegions = 256;
+        // M2.8: bumped 64 -> 256 for working-set retention. M3: back to 64 for
+        // blanket memory safety alongside the column/node stores (Done-pass LOD
+        // regions are far larger than the original ~22 MB estimate).
+        private const int MaxResidentRegions = 64;
 
         private sealed class Region
         {

@@ -24,12 +24,12 @@ namespace TopoHorizon
     public class LodColumnStore
     {
         private const int RegionShift = 4;            // 16 chunks per region edge
-        // Bumped 64 → 256 for M2.5b loose-end fix. The LOD ring spans ~547
-        // regions for the 130k+ chunks in the test world; PushColumns drains
-        // outward sweeping new regions every tick. 256 keeps the active
-        // working set (player's near-front of the LOD ring) comfortably
-        // resident; 22 MB/region × 256 ≈ 5.6 GB RAM ceiling.
-        private const int MaxResidentRegions = 256;
+        // M3: lowered 256 → 64. The 256 cap assumed ~22 MB/region (≈5.6 GB),
+        // but Done-pass detail-0 is ~54 MB/region (211 KB/chunk), so 256 resident
+        // was ~14 GB and OOM-killed the full-world fillbase during an autosave.
+        // 64 ≈ 3.5 GB. Re-raise once doc §13's size-reduction shrinks detail-0
+        // back to ~MB/region.
+        private const int MaxResidentRegions = 64;
 
         private sealed class Region
         {

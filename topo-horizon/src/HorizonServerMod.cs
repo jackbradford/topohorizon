@@ -118,7 +118,7 @@ namespace TopoHorizon
         // thread-safe queue. Run as the SOLE activity (no other players
         // exploring) — the tick extracts from freshly-loaded live chunks.
         private const int FillTickIntervalMs = 100;
-        private const int FillMaxInFlight = 32;       // loads issued but not yet processed
+        private const int FillMaxInFlight = 16;       // loads issued but not yet processed (M3: 32->16 to cap VS chunk-load memory churn)
         private const int FillProcessBudget = 16;     // chunks extracted per tick
         private readonly Queue<(int X, int Z)> fillQueue = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<(int X, int Z)> fillReady = new();
