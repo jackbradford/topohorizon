@@ -213,6 +213,20 @@ namespace TopoHorizon
         public bool LodPatchTerrainEdgeFade { get; set; } = true;
 
         /// <summary>
+        /// M3/P4c: width (blocks) of the dither cross-fade band at the real-chunk
+        /// edge, applied by the <see cref="LodPatchTerrainEdgeFade"/> shader patch.
+        /// VS keeps real chunks within a radial view-distance disc; with the engine
+        /// fade gone that disc has a hard circular edge against the coarser LOD
+        /// behind it. Over the outer <c>this</c> blocks of the disc the patched
+        /// chunkopaque fsh ordered-dithers the real terrain away, dissolving it into
+        /// the LOD (which is already drawn behind, thanks to the overlap) — no grey,
+        /// no hard ring. Must stay well under <see cref="LodFogOverlapBlocks"/> so
+        /// the LOD covers the whole band. 0 = hard edge (no dither, R4f behaviour).
+        /// Wider = smoother but a larger noisy annulus; ~64–96 is a good start.
+        /// </summary>
+        public float LodEdgeFadeBlocks { get; set; } = 80f;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

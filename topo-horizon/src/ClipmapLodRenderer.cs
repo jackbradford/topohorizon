@@ -547,16 +547,33 @@ namespace TopoHorizon
             return ok;
         }
 
-        // The exact distance fade-out line in VS 1.21's chunkopaque.vsh. Replacing
-        // it with rgba.a = 1.0 stops both the edge discard (real terrain renders
-        // solid to its true loaded boundary, where the LOD meets it) and the
-        // sky-colour tint on the foliage pass (chunkopaque.fsh only blends to sky
-        // when rgba.a < 0.999). Guarded by Contains() so a VS shader change just
-        // skips with a warning instead of erroring.
+        // (1) The exact radial fade-out line in VS 1.21's chunkopaque.vsh. Pinning
+        // rgba.a = 1.0 stops the engine's distance fade AND the sky-colour tint on
+        // the foliage pass (chunkopaque.fsh only blends to sky when rgba.a < 0.999),
+        // so no grey forest band. With rgba.a == 1 the fsh's aTest term
+        //   max(0.0, 1 - rgba.a) * min(1, outColor.a * 10)
+        // collapses to 0, i.e. aTest == outColor.a - lod0Fade — a clean cutout test,
+        // which is exactly what we want before adding our own dissolve.
         private const string EdgeFadeNeedle =
             "rgba.a = clamp(17.0 - 20.0 * length(worldPos.xz) / viewDistance + max(0.0, worldPos.y * 0.02), -1.0, 1.0);";
         private const string EdgeFadeReplacement =
             "rgba.a = 1.0; // TopoHorizon: edge fade disabled (LOD horizon behind)";
+
+        // (2) The fsh discard line. We keep the cutout test (aTest < alphaTest) for
+        // foliage, drop the now-pointless rgba.a < 0.005 branch, and add an ordered
+        // (Bayer 4x4) dither dissolve over the outer LodEdgeFadeBlocks of the loaded
+        // disc: as real terrain nears its true radial edge it stochastically
+        // discards, revealing the matching LOD that's already drawn behind it — a
+        // real→LOD cross-fade with no grey and no hard circle. {0} = fade band (m).
+        private const string DitherNeedle =
+            "if (aTest < alphaTest || rgba.a < 0.005) discard;";
+        private const string DitherReplacementFmt =
+            "if (aTest < alphaTest) discard; " +
+            "{{ float thzBand = {0}; float thzFade = clamp((length(worldPos.xz) - (viewDistance - thzBand)) / max(1.0, thzBand), 0.0, 1.0); " +
+            "float thzB[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0); " +
+            "int thzI = (int(gl_FragCoord.x) & 3) + (int(gl_FragCoord.y) & 3) * 4; " +
+            "if (thzFade > (thzB[thzI] + 0.5) / 16.0) discard; }} // TopoHorizon: dither cross-fade to LOD";
+
         private bool edgeFadePatched;
         private int edgeFadePatchTries;
         private const int EdgeFadePatchMaxTries = 600; // ~10 s @60fps before giving up
@@ -570,8 +587,11 @@ namespace TopoHorizon
                 // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
                 // GetProgramByName("chunkopaque") is always null — must use the enum.
                 var prog = capi.Render.GetEngineShader(EnumShaderProgram.Chunkopaque);
-                string code = prog?.VertexShader?.Code;
-                if (string.IsNullOrEmpty(code))
+                var vs = prog?.VertexShader;
+                var fs = prog?.FragmentShader;
+                string vcode = vs?.Code;
+                string fcode = fs?.Code;
+                if (string.IsNullOrEmpty(vcode) || string.IsNullOrEmpty(fcode))
                 {
                     // Not loaded yet — retry on subsequent frames, then give up quietly.
                     if (++edgeFadePatchTries >= EdgeFadePatchMaxTries)
@@ -581,16 +601,34 @@ namespace TopoHorizon
                     }
                     return;
                 }
-                if (!code.Contains(EdgeFadeNeedle))
+
+                bool vshOk = false, fshOk = false;
+                if (vcode.Contains(EdgeFadeNeedle))
+                {
+                    vs.Code = vcode.Replace(EdgeFadeNeedle, EdgeFadeReplacement);
+                    vshOk = true;
+                }
+                float band = config.LodEdgeFadeBlocks;
+                if (band > 0f && fcode.Contains(DitherNeedle))
+                {
+                    string repl = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        DitherReplacementFmt, band.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture));
+                    fs.Code = fcode.Replace(DitherNeedle, repl);
+                    fshOk = true;
+                }
+
+                if (!vshOk && !fshOk)
                 {
                     edgeFadePatched = true; // give up — VS shader changed; don't retry/spam
-                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade line not found (VS shader changed?); leaving stock");
+                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade/discard lines not found (VS shader changed?); leaving stock");
                     return;
                 }
-                prog.VertexShader.Code = code.Replace(EdgeFadeNeedle, EdgeFadeReplacement);
+
                 bool ok = prog.Compile();
                 edgeFadePatched = ok; // if recompile failed, retry next frame
-                capi.Logger.Notification("[TopoHorizon] chunkopaque edge-fade patch {0} — distant terrain renders solid to the seam", ok ? "applied" : "FAILED to recompile (will retry)");
+                capi.Logger.Notification(
+                    "[TopoHorizon] chunkopaque edge patch {0} — vsh-fade={1} fsh-dither={2} (band={3}m)",
+                    ok ? "applied" : "FAILED to recompile (will retry)", vshOk, fshOk, band);
             }
             catch (Exception e)
             {
