@@ -359,6 +359,8 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", fogDensity);
             shaderProg.Uniform("fogScale", 1f);
             shaderProg.Uniform("nearCutoff", nearCutoff);
+            shaderProg.Uniform("seaLevel", 0f);
+            shaderProg.Uniform("waterCutoff", 0f); // underwater cull is clipmap-only
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             // M2.6e+: bias inversion threshold + smoothing band. At 0.85 *
             // viewDist real chunks are still opaque-textured, so M2 should
@@ -598,6 +600,8 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", fogDensity);
             shaderProg.Uniform("fogScale", 1f);
             shaderProg.Uniform("nearCutoff", 0f);
+            shaderProg.Uniform("seaLevel", 0f);
+            shaderProg.Uniform("waterCutoff", 0f); // underwater cull is clipmap-only
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             shaderProg.Uniform("biasThreshold", -1f);
             shaderProg.Uniform("biasFadeWidth", 1f);
@@ -1020,6 +1024,9 @@ out float vSky;
 out float vBlock;
 out float vDepth;
 out float vXZDist;
+// Absolute world Y of the vertex (the mesher writes segment BottomY/TopY
+// straight into vertex.y), used by the fragment stage's underwater cull.
+out float vWorldY;
 // M2.8 debug visualization: per-vertex face type info passed to
 // fragment for hide-sides discard and flat-shade un-darkening.
 out float vIsTop;
@@ -1075,6 +1082,7 @@ void main() {
     vBlock  = float((flags >> 5) & 0x1Fu) / 31.0;
     vDepth  = length(viewPos.xyz);
     vXZDist = xzDist;
+    vWorldY = vertex.y;
 }
 ";
 
@@ -1085,6 +1093,7 @@ in float vSky;
 in float vBlock;
 in float vDepth;
 in float vXZDist;
+in float vWorldY;
 in float vIsTop;
 in float vShadeFactor;
 uniform float dayBrightness;
@@ -1093,6 +1102,12 @@ uniform float fogMin;
 uniform float fogDensity;
 uniform float fogScale;
 uniform float nearCutoff;
+// Underwater cull: discard LOD fragments at/below sea level for
+// vXZDist < waterCutoff, so the transparent real water in the overlap ring
+// reveals the real full-res lakebed/water instead of the coarse LOD (which
+// otherwise reads as x-ray tunnels + a lighter water-surface ring). 0 = off.
+uniform float seaLevel;
+uniform float waterCutoff;
 // M2.8 debug toggles. hideSides=1 discards non-top fragments so only the
 // LOD tops are visible (helps isolate whether a visual artifact comes
 // from side geometry). flatShade=1 divides out the mesher's directional
@@ -1108,6 +1123,10 @@ void main() {
     // reach the fragment stage and get cut here, so the seam has no gap
     // and no overlap.
     if (vXZDist < nearCutoff) discard;
+    // Underwater cull (see uniform docs): in the overlap ring the real water
+    // covers the LOD, so drop LOD at/below sea level there and let the real
+    // lakebed/water show through instead of the coarse LOD.
+    if (waterCutoff > 0.0 && vWorldY <= seaLevel + 0.5 && vXZDist < waterCutoff) discard;
     // M2.8 dbg sides: drop non-top fragments when hideSides is on.
     if (hideSides > 0.5 && vIsTop < 0.5) discard;
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which

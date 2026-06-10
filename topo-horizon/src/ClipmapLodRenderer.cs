@@ -284,6 +284,9 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", capi.Render.FogDensity);
             shaderProg.Uniform("fogScale", Math.Max(0f, config.LodFogScale));
             shaderProg.Uniform("nearCutoff", nearCutoff);
+            shaderProg.Uniform("seaLevel", (float)(config.SeaLevelBlockOverride ?? 110));
+            shaderProg.Uniform("waterCutoff",
+                config.LodCullUnderwaterInDisc ? viewDist * config.LodWaterCutoffFrac : 0f);
             shaderProg.Uniform("cameraOffsetXZ",
                 new Vec2f((float)(originX - entity.CameraPos.X), (float)(originZ - entity.CameraPos.Z)));
             shaderProg.Uniform("biasThreshold", viewDist * 0.85f);

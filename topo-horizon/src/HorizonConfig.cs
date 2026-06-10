@@ -227,6 +227,33 @@ namespace TopoHorizon
         public float LodEdgeFadeBlocks { get; set; } = 80f;
 
         /// <summary>
+        /// M3/P4c: cull the LOD's underwater geometry where the real (transparent)
+        /// water covers it. The LOD renders opaque in the Opaque stage; in the
+        /// overlap ring the real water — being see-through — reveals the coarse LOD
+        /// lakebed (reads as "x-ray tunnel networks") and the LOD's flat water
+        /// surface (a lighter ring that tracks the camera). Confirmed via an
+        /// LOD-off A/B: both vanish with the LOD disabled. So we discard LOD
+        /// fragments at/below sea level for <c>vXZDist &lt; viewDist *
+        /// LodWaterCutoffFrac</c> — i.e. the inner zone where real water is still
+        /// opaque enough to cover them — letting the real full-res lakebed/water
+        /// show there instead. LOD land above water (the dither cross-fade) and the
+        /// LOD water horizon beyond the real water are untouched. false = old
+        /// behavior (LOD drawn under real water → x-ray).
+        /// </summary>
+        public bool LodCullUnderwaterInDisc { get; set; } = true;
+
+        /// <summary>
+        /// M3/P4c: fraction of view distance out to which underwater LOD is culled
+        /// (see <see cref="LodCullUnderwaterInDisc"/>). VS's water fades to nothing
+        /// by ~0.8·viewDist (chunkliquid fresnel cap), so the LOD water should take
+        /// over just inside that. ~0.78 leaves a thin band where fading real water
+        /// and the emerging LOD water cross-fade. Too high → a sky gap over water
+        /// where real water is gone but LOD is still culled; too low → more LOD
+        /// shows through the real water.
+        /// </summary>
+        public float LodWaterCutoffFrac { get; set; } = 0.78f;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after
