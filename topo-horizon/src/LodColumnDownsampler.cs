@@ -28,6 +28,19 @@ namespace TopoHorizon
     /// outlier-wins-the-whole-cell artifact and reads as a more honest
     /// approximation of the terrain.
     ///
+    /// **M3/P4c — void-fill.** The per-Y vote could still leave interior air
+    /// levels sandwiched between solid ones (a level voting air-majority below
+    /// the surface), which the cuboid mesher's wall-culling rendered as
+    /// see-through horizontal tunnels — the "x-ray cave network" artifact over
+    /// distant terrain and water. A distant LOD is only ever seen from outside,
+    /// so we now make the whole surface span [firstSolidMajorityY ..
+    /// lastSolidMajorityY] fully solid: filled levels take the best solid id
+    /// present (or carry the block from below). This only adds solid *below* the
+    /// existing surface, so the silhouette/height — and the "LOD not taller than
+    /// real" property — are unchanged; it just removes the voids. Open-water and
+    /// land cells become solid, so distant rivers/lakes read as contiguous water
+    /// instead of broken dark patches.
+    ///
     /// Cost per coarse cell: O(factor² × avg-segments × avg-segment-height)
     /// for the stamping pass + O(ySpan × unique-block-ids) for the majority
     /// scan. For a 32-block chunk at detail 4 (factor=16, 4 coarse cells),
@@ -79,6 +92,10 @@ namespace TopoHorizon
             var solidCountAtY = new int[ySpan];
             var skySumAtY = new int[ySpan];
             var blkSumAtY = new int[ySpan];
+            // Per-Y decision arrays (reused): the solid-vs-air majority result
+            // (0 = air majority) and the best solid id present at that Y.
+            var outBidByY = new int[ySpan];
+            var bestSolidByY = new int[ySpan];
 
             for (int cz = 0; cz < coarseEdge; cz++)
             {
@@ -131,49 +148,62 @@ namespace TopoHorizon
                         continue;
                     }
 
-                    // Walk Y, deciding majority block (or air) per level and
-                    // run-length-encoding adjacent same-id Y into segments.
-                    int prevBid = 0;
-                    int runBottomY = -1;
-                    int runSkySum = 0, runBlkSum = 0, runSolidCount = 0;
+                    // Phase 1: per-Y solid-vs-air majority + best solid id.
                     for (int y = 0; y < ySpan; y++)
                     {
                         int solidCount = solidCountAtY[y];
-                        int airCount = totalCols - solidCount;
-                        int outBid;
-                        if (solidCount == 0)
+                        if (solidCount == 0) { outBidByY[y] = 0; bestSolidByY[y] = 0; continue; }
+                        int majority = 0, bestCount = -1;
+                        foreach (var kv in blockCountsByY[y])
                         {
-                            outBid = 0;
-                        }
-                        else
-                        {
-                            int majority = 0;
-                            int bestCount = -1;
-                            foreach (var kv in blockCountsByY[y])
+                            // Deterministic tiebreaker (lower id wins on equal
+                            // counts) — keeps coarse cells stable across calls.
+                            if (kv.Value > bestCount ||
+                                (kv.Value == bestCount && kv.Key < majority))
                             {
-                                // Deterministic tiebreaker (lower id wins on
-                                // equal counts) — keeps coarse cells stable
-                                // across calls so the renderer doesn't see
-                                // flicker between adjacent frames.
-                                if (kv.Value > bestCount ||
-                                    (kv.Value == bestCount && kv.Key < majority))
-                                {
-                                    bestCount = kv.Value;
-                                    majority = kv.Key;
-                                }
+                                bestCount = kv.Value;
+                                majority = kv.Key;
                             }
-                            // Air vs solid: air wins only on strict majority,
-                            // so 50/50 shore chunks at Y above water stay
-                            // visible as the dominant solid block.
-                            outBid = airCount > bestCount ? 0 : majority;
                         }
+                        bestSolidByY[y] = majority;
+                        // Air vs solid: air wins only on strict majority, so the
+                        // SURFACE height is unchanged from the old per-Y vote
+                        // (no LOD-taller-than-real regression).
+                        int airCount = totalCols - solidCount;
+                        outBidByY[y] = airCount > bestCount ? 0 : majority;
+                    }
 
-                        if (outBid != prevBid)
+                    // Phase 2: surface span = lowest..highest solid-majority Y.
+                    int firstH = -1, lastH = -1;
+                    for (int y = 0; y < ySpan; y++)
+                        if (outBidByY[y] != 0) { if (firstH < 0) firstH = y; lastH = y; }
+
+                    if (firstH < 0) { b.EndColumn(); continue; } // all-air cell
+
+                    // Phase 3: VOID-FILL. A distant LOD is only ever seen from the
+                    // outside, so interior air gaps serve no purpose — and the old
+                    // per-Y vote left them, which the mesher's wall-culling turned
+                    // into see-through "x-ray" tunnels. Make [firstH, lastH] fully
+                    // solid: keep the per-Y block where the level is solid-majority,
+                    // fall back to the best solid present, else carry the block from
+                    // below. This only ADDS solid *below* the surface, so the
+                    // silhouette/height is unchanged. RLE adjacent same-id Y.
+                    int prevBid = 0;
+                    int runBottomY = -1;
+                    int runSkySum = 0, runBlkSum = 0, runSolidCount = 0;
+                    int carry = bestSolidByY[firstH];
+                    for (int y = firstH; y <= lastH; y++)
+                    {
+                        int finalBid;
+                        if (outBidByY[y] != 0) finalBid = outBidByY[y];
+                        else if (solidCountAtY[y] > 0) finalBid = bestSolidByY[y];
+                        else finalBid = carry; // full void at this Y → carry from below
+                        carry = finalBid;
+
+                        if (finalBid != prevBid)
                         {
-                            // Close previous solid run.
                             if (prevBid != 0 && runBottomY >= 0)
                             {
-                                int height = y - runBottomY;
                                 int denom = runSolidCount > 0 ? runSolidCount : 1;
                                 b.Add(new LodSegment
                                 {
@@ -184,33 +214,27 @@ namespace TopoHorizon
                                     SkyLight = (byte)(runSkySum / denom),
                                 });
                             }
-                            prevBid = outBid;
+                            prevBid = finalBid;
                             runBottomY = y;
                             runSkySum = 0;
                             runBlkSum = 0;
                             runSolidCount = 0;
                         }
 
-                        // Accumulate light for the current solid run. Mixes
-                        // light values across block ids in the same segment
-                        // span — acceptable since nearby blocks at the same
-                        // Y typically have similar exposure.
-                        if (outBid != 0)
-                        {
-                            runSkySum += skySumAtY[y];
-                            runBlkSum += blkSumAtY[y];
-                            runSolidCount += solidCount;
-                        }
+                        // Accumulate light from the actual solid samples at this Y
+                        // (filled-void levels contribute 0 and lean on neighbours).
+                        runSkySum += skySumAtY[y];
+                        runBlkSum += blkSumAtY[y];
+                        runSolidCount += solidCountAtY[y];
                     }
 
                     if (prevBid != 0 && runBottomY >= 0)
                     {
-                        int height = ySpan - runBottomY;
                         int denom = runSolidCount > 0 ? runSolidCount : 1;
                         b.Add(new LodSegment
                         {
                             BottomY = (ushort)(runBottomY + minY),
-                            TopY = (ushort)(ySpan + minY),
+                            TopY = (ushort)(lastH + 1 + minY),
                             BlockId = prevBid,
                             BlockLight = (byte)(runBlkSum / denom),
                             SkyLight = (byte)(runSkySum / denom),

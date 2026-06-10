@@ -547,88 +547,107 @@ namespace TopoHorizon
             return ok;
         }
 
-        // (1) The exact radial fade-out line in VS 1.21's chunkopaque.vsh. Pinning
-        // rgba.a = 1.0 stops the engine's distance fade AND the sky-colour tint on
-        // the foliage pass (chunkopaque.fsh only blends to sky when rgba.a < 0.999),
-        // so no grey forest band. With rgba.a == 1 the fsh's aTest term
+        // --- chunkopaque (land/forest) ---
+        // (1) The radial fade-out line in chunkopaque.vsh. Pinning rgba.a = 1.0
+        // stops the engine's distance fade AND the sky-colour tint on the foliage
+        // pass (chunkopaque.fsh only blends to sky when rgba.a < 0.999), so no grey
+        // forest band. With rgba.a == 1 the fsh's aTest term
         //   max(0.0, 1 - rgba.a) * min(1, outColor.a * 10)
-        // collapses to 0, i.e. aTest == outColor.a - lod0Fade — a clean cutout test,
-        // which is exactly what we want before adding our own dissolve.
-        private const string EdgeFadeNeedle =
+        // collapses to 0, i.e. aTest == outColor.a - lod0Fade — a clean cutout test.
+        private const string OpaqueFadeNeedle =
             "rgba.a = clamp(17.0 - 20.0 * length(worldPos.xz) / viewDistance + max(0.0, worldPos.y * 0.02), -1.0, 1.0);";
-        private const string EdgeFadeReplacement =
+        private const string OpaqueFadeReplacement =
             "rgba.a = 1.0; // TopoHorizon: edge fade disabled (LOD horizon behind)";
-
-        // (2) The fsh discard line. We keep the cutout test (aTest < alphaTest) for
-        // foliage, drop the now-pointless rgba.a < 0.005 branch, and add an ordered
-        // (Bayer 4x4) dither dissolve over the outer LodEdgeFadeBlocks of the loaded
-        // disc: as real terrain nears its true radial edge it stochastically
-        // discards, revealing the matching LOD that's already drawn behind it — a
-        // real→LOD cross-fade with no grey and no hard circle. {0} = fade band (m).
-        private const string DitherNeedle =
+        // (2) The fsh discard line: keep the cutout test, drop the now-pointless
+        // rgba.a < 0.005 branch, append the dither dissolve (see DitherBlock).
+        private const string OpaqueDitherNeedle =
             "if (aTest < alphaTest || rgba.a < 0.005) discard;";
-        private const string DitherReplacementFmt =
-            "if (aTest < alphaTest) discard; " +
-            "{{ float thzBand = {0}; float thzFade = clamp((length(worldPos.xz) - (viewDistance - thzBand)) / max(1.0, thzBand), 0.0, 1.0); " +
-            "float thzB[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0); " +
-            "int thzI = (int(gl_FragCoord.x) & 3) + (int(gl_FragCoord.y) & 3) * 4; " +
-            "if (thzFade > (thzB[thzI] + 0.5) / 16.0) discard; }} // TopoHorizon: dither cross-fade to LOD";
+        private const string OpaqueDitherKeep = "if (aTest < alphaTest) discard;";
+
+        // --- chunkliquid (water) ---
+        // Water has the SAME radial fade, capping its fresnel→alpha by d/viewDistance
+        // (chunkliquid.vsh) — that's the blue/grey "fog" band at the water edge. We
+        // drop the distance cap (keeping min(fresnel, 1.5), i.e. the near-player
+        // behaviour) so water renders to its true loaded edge, then dither-dissolve
+        // it into the LOD water behind. chunkliquid.fsh uses fWorldPos (not worldPos).
+        private const string LiquidFadeNeedle =
+            "fresnel = min(fresnel, clamp(20 * (1.05 - length(worldPos.xz) / viewDistance) - 5 + max(0.0, worldPos.y * 0.02), -1.0, 1.5));";
+        private const string LiquidFadeReplacement =
+            "fresnel = min(fresnel, 1.5); // TopoHorizon: water edge fade disabled (LOD horizon behind)";
+        private const string LiquidDitherNeedle = "if (rgba.a < 0.005) discard;";
+        private const string LiquidDitherKeep = "if (rgba.a < 0.005) discard;";
 
         private bool edgeFadePatched;
         private int edgeFadePatchTries;
         private const int EdgeFadePatchMaxTries = 600; // ~10 s @60fps before giving up
+
+        // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded
+        // disc: as real geometry nears its true radial edge it stochastically
+        // discards, revealing the matching LOD already drawn behind it — a real→LOD
+        // cross-fade with no grey and no hard circle. worldPosVar is the shader's
+        // camera-relative world-pos varying (worldPos for opaque, fWorldPos for liquid).
+        private static string DitherBlock(string worldPosVar, float band)
+        {
+            string b = band.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
+            return " { float thzBand = " + b + "; float thzFade = clamp((length(" + worldPosVar +
+                ".xz) - (viewDistance - thzBand)) / max(1.0, thzBand), 0.0, 1.0); " +
+                "float thzB[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0); " +
+                "int thzI = (int(gl_FragCoord.x) & 3) + (int(gl_FragCoord.y) & 3) * 4; " +
+                "if (thzFade > (thzB[thzI] + 0.5) / 16.0) discard; } // TopoHorizon: dither cross-fade to LOD";
+        }
+
+        // Patch one engine program's vsh (kill fade) + fsh (dither dissolve). Returns
+        // (loaded, vshOk, fshOk): loaded=false means the program/code isn't ready yet.
+        private (bool loaded, bool vshOk, bool fshOk) PatchProgram(
+            EnumShaderProgram which, string vshNeedle, string vshRepl,
+            string fshNeedle, string fshKeep, string worldPosVar, float band)
+        {
+            // Engine default programs are registered by EnumShaderProgram (into
+            // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
+            // GetProgramByName(...) is always null — must use the enum.
+            var prog = capi.Render.GetEngineShader(which);
+            string vcode = prog?.VertexShader?.Code;
+            string fcode = prog?.FragmentShader?.Code;
+            if (string.IsNullOrEmpty(vcode) || string.IsNullOrEmpty(fcode))
+                return (false, false, false);
+
+            bool vshOk = false, fshOk = false;
+            if (vcode.Contains(vshNeedle)) { prog.VertexShader.Code = vcode.Replace(vshNeedle, vshRepl); vshOk = true; }
+            if (band > 0f && fcode.Contains(fshNeedle))
+            {
+                prog.FragmentShader.Code = fcode.Replace(fshNeedle, fshKeep + DitherBlock(worldPosVar, band));
+                fshOk = true;
+            }
+            if (vshOk || fshOk) prog.Compile();
+            return (true, vshOk, fshOk);
+        }
 
         private void PatchTerrainEdgeFade()
         {
             if (!config.LodPatchTerrainEdgeFade) { edgeFadePatched = true; return; }
             try
             {
-                // Engine default programs are registered by EnumShaderProgram (into
-                // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
-                // GetProgramByName("chunkopaque") is always null — must use the enum.
-                var prog = capi.Render.GetEngineShader(EnumShaderProgram.Chunkopaque);
-                var vs = prog?.VertexShader;
-                var fs = prog?.FragmentShader;
-                string vcode = vs?.Code;
-                string fcode = fs?.Code;
-                if (string.IsNullOrEmpty(vcode) || string.IsNullOrEmpty(fcode))
+                float band = config.LodEdgeFadeBlocks;
+                var o = PatchProgram(EnumShaderProgram.Chunkopaque,
+                    OpaqueFadeNeedle, OpaqueFadeReplacement, OpaqueDitherNeedle, OpaqueDitherKeep, "worldPos", band);
+                var l = PatchProgram(EnumShaderProgram.Chunkliquid,
+                    LiquidFadeNeedle, LiquidFadeReplacement, LiquidDitherNeedle, LiquidDitherKeep, "fWorldPos", band);
+
+                if (!o.loaded || !l.loaded)
                 {
-                    // Not loaded yet — retry on subsequent frames, then give up quietly.
+                    // One or both programs not loaded yet — retry, then give up quietly.
                     if (++edgeFadePatchTries >= EdgeFadePatchMaxTries)
                     {
                         edgeFadePatched = true;
-                        capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque program never appeared; leaving stock");
+                        capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunk programs never appeared; leaving stock");
                     }
                     return;
                 }
 
-                bool vshOk = false, fshOk = false;
-                if (vcode.Contains(EdgeFadeNeedle))
-                {
-                    vs.Code = vcode.Replace(EdgeFadeNeedle, EdgeFadeReplacement);
-                    vshOk = true;
-                }
-                float band = config.LodEdgeFadeBlocks;
-                if (band > 0f && fcode.Contains(DitherNeedle))
-                {
-                    string repl = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                        DitherReplacementFmt, band.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture));
-                    fs.Code = fcode.Replace(DitherNeedle, repl);
-                    fshOk = true;
-                }
-
-                if (!vshOk && !fshOk)
-                {
-                    edgeFadePatched = true; // give up — VS shader changed; don't retry/spam
-                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade/discard lines not found (VS shader changed?); leaving stock");
-                    return;
-                }
-
-                bool ok = prog.Compile();
-                edgeFadePatched = ok; // if recompile failed, retry next frame
+                edgeFadePatched = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] chunkopaque edge patch {0} — vsh-fade={1} fsh-dither={2} (band={3}m)",
-                    ok ? "applied" : "FAILED to recompile (will retry)", vshOk, fshOk, band);
+                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(fade={2},dither={3}) band={4}m",
+                    o.vshOk, o.fshOk, l.vshOk, l.fshOk, band);
             }
             catch (Exception e)
             {
