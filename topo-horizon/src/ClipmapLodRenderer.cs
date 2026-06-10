@@ -158,6 +158,12 @@ namespace TopoHorizon
             if (entity == null || shaderProg == null || pyramid == null) return;
             frameCounter++;
 
+            // Engine shaders aren't loaded when our renderer is constructed and the
+            // ReloadShader event doesn't fire on initial world load, so patch the
+            // real-chunk edge fade lazily here — by the first render frame
+            // chunkopaque is loaded and is the live instance the engine draws with.
+            if (!edgeFadePatched) PatchTerrainEdgeFade();
+
             int pcx = (int)Math.Floor(entity.CameraPos.X / 32.0);
             int pcz = (int)Math.Floor(entity.CameraPos.Z / 32.0);
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
@@ -532,12 +538,12 @@ namespace TopoHorizon
             bool ok = shaderProg.Compile();
             capi.Logger.Notification("[TopoHorizon] ClipmapLOD shader compile {0}", ok ? "OK" : "FAILED");
 
-            // ReloadShaders() recompiles VS's engine shaders (incl. chunkopaque)
-            // from their asset source first, *then* fires this handler — so the
-            // engine's chunkopaque is freshly compiled with its original code at
-            // this point. Re-patch it so the real terrain stops fading to
-            // transparent/sky at the loaded edge (the grey forest-seam band).
-            PatchTerrainEdgeFade();
+            // A manual shader reload (settings change / hotkey) disposes the old
+            // chunkopaque and builds a fresh instance with stock code, so request a
+            // re-patch; OnRenderFrame re-applies it on the next frame against the
+            // new live instance.
+            edgeFadePatched = false;
+            edgeFadePatchTries = 0;
             return ok;
         }
 
@@ -552,32 +558,40 @@ namespace TopoHorizon
         private const string EdgeFadeReplacement =
             "rgba.a = 1.0; // TopoHorizon: edge fade disabled (LOD horizon behind)";
         private bool edgeFadePatched;
+        private int edgeFadePatchTries;
+        private const int EdgeFadePatchMaxTries = 600; // ~10 s @60fps before giving up
 
         private void PatchTerrainEdgeFade()
         {
-            if (!config.LodPatchTerrainEdgeFade) return;
+            if (!config.LodPatchTerrainEdgeFade) { edgeFadePatched = true; return; }
             try
             {
                 var prog = capi.Shader.GetProgramByName("chunkopaque");
-                if (prog?.VertexShader == null)
+                string code = prog?.VertexShader?.Code;
+                if (string.IsNullOrEmpty(code))
                 {
-                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque program not found; skipping");
+                    // Not loaded yet — retry on subsequent frames, then give up quietly.
+                    if (++edgeFadePatchTries >= EdgeFadePatchMaxTries)
+                    {
+                        edgeFadePatched = true;
+                        capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque program never appeared; leaving stock");
+                    }
                     return;
                 }
-                string code = prog.VertexShader.Code;
-                if (code == null || !code.Contains(EdgeFadeNeedle))
+                if (!code.Contains(EdgeFadeNeedle))
                 {
-                    if (!edgeFadePatched)
-                        capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade line not found (VS shader changed?); leaving stock");
+                    edgeFadePatched = true; // give up — VS shader changed; don't retry/spam
+                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade line not found (VS shader changed?); leaving stock");
                     return;
                 }
                 prog.VertexShader.Code = code.Replace(EdgeFadeNeedle, EdgeFadeReplacement);
                 bool ok = prog.Compile();
-                edgeFadePatched = ok;
-                capi.Logger.Notification("[TopoHorizon] chunkopaque edge-fade patch {0} — distant terrain renders solid to the seam", ok ? "applied" : "FAILED to recompile");
+                edgeFadePatched = ok; // if recompile failed, retry next frame
+                capi.Logger.Notification("[TopoHorizon] chunkopaque edge-fade patch {0} — distant terrain renders solid to the seam", ok ? "applied" : "FAILED to recompile (will retry)");
             }
             catch (Exception e)
             {
+                edgeFadePatched = true;
                 capi.Logger.Warning("[TopoHorizon] edge-fade patch threw: {0}", e.Message);
             }
         }
