@@ -195,6 +195,24 @@ namespace TopoHorizon
         public float LodFogScale { get; set; } = 0.6f;
 
         /// <summary>
+        /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
+        /// disable the engine's distance fade-out of real chunks at the edge of
+        /// the loaded area. VS fades real terrain to transparent over ~80–85% of
+        /// view distance (<c>chunkopaque.vsh</c>: rgba.a = clamp(17 - 20·d/vd …))
+        /// and — on the foliage/OpaqueNoCull pass only (HaxyFade=1) — tints it to
+        /// the sky colour (<c>chunkopaque.fsh</c>). That fade is what makes a grey
+        /// "fog" band in distant forests and leaves a translucent gap over our LOD
+        /// horizon. With the LOD always rendered right behind the real chunks the
+        /// fade is counterproductive, so we set rgba.a = 1.0 — which also disables
+        /// the sky tint (its fsh block only runs when rgba.a &lt; 0.999). Trade-off:
+        /// real chunks now show a hard edge at the loaded boundary instead of
+        /// fading (invisible while the LOD covers it; only the absolute world
+        /// border over void would show a wall) and newly loaded chunks pop in
+        /// rather than fade. Client-side, reversible; only applied in clipmap mode.
+        /// </summary>
+        public bool LodPatchTerrainEdgeFade { get; set; } = true;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

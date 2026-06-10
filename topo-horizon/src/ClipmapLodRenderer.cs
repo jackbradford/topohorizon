@@ -531,7 +531,55 @@ namespace TopoHorizon
             capi.Shader.RegisterMemoryShaderProgram("clipmaplod", shaderProg);
             bool ok = shaderProg.Compile();
             capi.Logger.Notification("[TopoHorizon] ClipmapLOD shader compile {0}", ok ? "OK" : "FAILED");
+
+            // ReloadShaders() recompiles VS's engine shaders (incl. chunkopaque)
+            // from their asset source first, *then* fires this handler — so the
+            // engine's chunkopaque is freshly compiled with its original code at
+            // this point. Re-patch it so the real terrain stops fading to
+            // transparent/sky at the loaded edge (the grey forest-seam band).
+            PatchTerrainEdgeFade();
             return ok;
+        }
+
+        // The exact distance fade-out line in VS 1.21's chunkopaque.vsh. Replacing
+        // it with rgba.a = 1.0 stops both the edge discard (real terrain renders
+        // solid to its true loaded boundary, where the LOD meets it) and the
+        // sky-colour tint on the foliage pass (chunkopaque.fsh only blends to sky
+        // when rgba.a < 0.999). Guarded by Contains() so a VS shader change just
+        // skips with a warning instead of erroring.
+        private const string EdgeFadeNeedle =
+            "rgba.a = clamp(17.0 - 20.0 * length(worldPos.xz) / viewDistance + max(0.0, worldPos.y * 0.02), -1.0, 1.0);";
+        private const string EdgeFadeReplacement =
+            "rgba.a = 1.0; // TopoHorizon: edge fade disabled (LOD horizon behind)";
+        private bool edgeFadePatched;
+
+        private void PatchTerrainEdgeFade()
+        {
+            if (!config.LodPatchTerrainEdgeFade) return;
+            try
+            {
+                var prog = capi.Shader.GetProgramByName("chunkopaque");
+                if (prog?.VertexShader == null)
+                {
+                    capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque program not found; skipping");
+                    return;
+                }
+                string code = prog.VertexShader.Code;
+                if (code == null || !code.Contains(EdgeFadeNeedle))
+                {
+                    if (!edgeFadePatched)
+                        capi.Logger.Warning("[TopoHorizon] edge-fade patch: chunkopaque fade line not found (VS shader changed?); leaving stock");
+                    return;
+                }
+                prog.VertexShader.Code = code.Replace(EdgeFadeNeedle, EdgeFadeReplacement);
+                bool ok = prog.Compile();
+                edgeFadePatched = ok;
+                capi.Logger.Notification("[TopoHorizon] chunkopaque edge-fade patch {0} — distant terrain renders solid to the seam", ok ? "applied" : "FAILED to recompile");
+            }
+            catch (Exception e)
+            {
+                capi.Logger.Warning("[TopoHorizon] edge-fade patch threw: {0}", e.Message);
+            }
         }
     }
 }
