@@ -106,13 +106,22 @@ loaded (see the deploy gotcha in §3).
   *tops*; at a grazing angle the darker stepped *sides* convey relief. Same mesh,
   different read → it's the next-stage terrain-look item.
 
-### Remaining visual artifacts
-- **Water "x-ray tunnels" + forest grey fog at the seam:** the LOD and the
-  *fading* real chunks fight for depth in the overlap band; on flat water that
-  z-fight flickers through to the LOD's subsurface (rock + cave gaps) → a grey
-  web/x-ray look; in forest it reads as grey haze. A large `lodFogOverlapBlocks`
-  widens the band to fight in. Real fix = a shader-bias pass so the LOD cleanly
-  wins over fading real chunks.
+### Remaining visual artifacts (two distinct seam bugs)
+Tested via `lodFogOverlapBlocks` 64/128/256 (with VD=16): 64 *reopened the gap*
+(the LOD seam pulled back behind where real chunks start fog-fading), and **none
+changed the water "x-ray"** — proving the water artifact is NOT the overlap z-fight.
+So `fogOverlapBlocks:256` is the right "no-gap" value, and the two symptoms split:
+- **Water "x-ray" / grey channel web (LOD content, baked):** the fold
+  (`LodColumnDownsampler`) is a **per-Y majority vote** — in a coarse cell that's
+  part-water / part-shallow-bed, the grey bed/rock can win and the water surface
+  drops out, exposing the channel network. Its own comment admits it "doesn't fully
+  kill the chunk-boundary cliff between water-only and shore chunks." Fixed only by
+  a **water-biased downsample** + re-running `buildpyramid` (~36 min; detail-0
+  already carries the water, so no re-fillbase). Same root as "rivers aren't
+  contiguous at distance."
+- **Forest grey fog at the seam (overlap depth):** the real chunks fog-fade to
+  grey at their edge and the LOD doesn't cleanly win the depth test under the
+  fading real. Fix = a shader-bias pass (no rebuild).
 - **Rectangular stale-tile artifacts during movement:** a tile keeps drawing its
   *old* node set until it re-stitches (budget-limited at 8/frame), briefly
   overlapping the adjacent ring — most visible over flat water, "blips in and out."
@@ -151,10 +160,14 @@ workers = `min(3, cores−2)`.
 
 ## 6. Open items (suggested order)
 
-1. **Seam shader-bias pass** — kill the water "x-ray" + forest grey fog by making
-   the LOD win the depth test cleanly over fading real chunks in the overlap band
-   (read `VoxelLodRenderer.FragmentShaderCode`: `biasThreshold` / `topOnlyBias`).
-   Pending the `lodFogOverlapBlocks:64` experiment.
+1. **Seam shader-bias pass (forest grey fog)** — make the LOD win the depth test
+   cleanly over fog-fading real chunks in the overlap band (read
+   `VoxelLodRenderer.FragmentShaderCode`: `biasThreshold` / `topOnlyBias`). No
+   rebuild. (`lodFogOverlapBlocks` experiment done: 256 is the no-gap value.)
+1b. **Water-biased downsample (water "x-ray" / contiguous rivers)** — change
+   `LodColumnDownsampler` so a cell with any water keeps its water surface instead
+   of letting the bed win the majority; re-run `buildpyramid` (~36 min, no
+   re-fillbase). Bigger but it's the only fix for the baked fold.
 2. **Rectangular stale-tile artifacts** — re-stitch shrunk tiles immediately
    (cached, no async wait); optionally prioritize changed tiles over new ones.
 3. **Terrain-look (next stage)** — the cuboid head-on flatness. Options: AO / slope
