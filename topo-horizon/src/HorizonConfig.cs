@@ -177,6 +177,15 @@ namespace TopoHorizon
         public int LodClipmapMeshBudgetPerFrame { get; set; } = 24;
 
         /// <summary>
+        /// M3/P4c: resident-region cache size for the CLIENT's clipmap stores
+        /// (columns + nodes read from disk). The active ring needs only a few
+        /// regions, but the LRU over-retains, so the server-build default (64 ≈
+        /// 3.5 GB for detail-0) wasted client RAM. Lower = less client memory, a
+        /// bit more disk paging on movement (off the render thread). 24 ≈ 1.3 GB.
+        /// </summary>
+        public int LodClientStoreRegions { get; set; } = 24;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

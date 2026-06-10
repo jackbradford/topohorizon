@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R4c (async + bounded backlog); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R4d (seam-fix + lean client stores); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -279,8 +279,11 @@ namespace TopoHorizon
                     + "Clipmap rendering disabled.", path ?? "<null>");
                 return;
             }
-            var colStore = new LodColumnStore(); colStore.Init(Path.Combine(path, "columns"));
-            var nodeStore = new LodNodeStore(); nodeStore.Init(Path.Combine(path, "nodes"));
+            int storeRegions = Math.Max(4, config.LodClientStoreRegions);
+            var colStore = new LodColumnStore { MaxResidentRegions = storeRegions };
+            colStore.Init(Path.Combine(path, "columns"));
+            var nodeStore = new LodNodeStore { MaxResidentRegions = storeRegions };
+            nodeStore.Init(Path.Combine(path, "nodes"));
             var pyramid = new LodNodePyramid(colStore, nodeStore);
             clipmapRenderer = new ClipmapLodRenderer(api, config, pyramid,
                 config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);

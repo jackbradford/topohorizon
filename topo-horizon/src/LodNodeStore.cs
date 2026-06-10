@@ -45,7 +45,8 @@ namespace TopoHorizon
         private const int RegionShift = 4;            // 16 nodes per region edge
         // M3: 64 (not 256) — node regions are large at C=32 too; keeps the
         // buildpyramid fold's resident memory bounded (see LodColumnStore note).
-        private const int MaxResidentRegions = 64;
+        // Settable: the client clipmap renderer sets it lower to cap memory.
+        public int MaxResidentRegions = 64;
 
         private sealed class Region
         {

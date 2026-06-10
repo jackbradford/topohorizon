@@ -28,8 +28,9 @@ namespace TopoHorizon
         // but Done-pass detail-0 is ~54 MB/region (211 KB/chunk), so 256 resident
         // was ~14 GB and OOM-killed the full-world fillbase during an autosave.
         // 64 ≈ 3.5 GB. Re-raise once doc §13's size-reduction shrinks detail-0
-        // back to ~MB/region.
-        private const int MaxResidentRegions = 64;
+        // back to ~MB/region. Settable: the client clipmap renderer sets this much
+        // lower (its active ring needs only a few regions; LRU 64 over-retained ~3.5 GB).
+        public int MaxResidentRegions = 64;
 
         private sealed class Region
         {

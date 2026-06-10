@@ -424,9 +424,14 @@ namespace TopoHorizon
 
         private int ResolveViewDist()
         {
+            // Use the SERVER-APPROVED view distance (clamped to MaxChunkRadius) —
+            // that's where real chunks actually END. 'desired' overshoots when the
+            // server caps below the client's setting (e.g. MaxChunkRadius 16 vs a
+            // client setting of 25 chunks), leaving a gap ring between the real
+            // edge and the LOD near-cutoff (the regressed seam).
             int approved = capi.World.Player.WorldData?.LastApprovedViewDistance ?? 0;
             int desired = capi.World.Player.WorldData?.DesiredViewDistance ?? 0;
-            int vd = Math.Max(approved, desired);
+            int vd = approved > 0 ? approved : desired;
             return vd > 0 ? vd : 256;
         }
 
