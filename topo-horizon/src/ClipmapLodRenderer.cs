@@ -566,7 +566,10 @@ namespace TopoHorizon
             if (!config.LodPatchTerrainEdgeFade) { edgeFadePatched = true; return; }
             try
             {
-                var prog = capi.Shader.GetProgramByName("chunkopaque");
+                // Engine default programs are registered by EnumShaderProgram (into
+                // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
+                // GetProgramByName("chunkopaque") is always null — must use the enum.
+                var prog = capi.Render.GetEngineShader(EnumShaderProgram.Chunkopaque);
                 string code = prog?.VertexShader?.Code;
                 if (string.IsNullOrEmpty(code))
                 {
