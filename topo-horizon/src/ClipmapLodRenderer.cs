@@ -276,6 +276,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
             shaderProg.Uniform("fogMin", capi.Render.FogMin);
             shaderProg.Uniform("fogDensity", capi.Render.FogDensity);
+            shaderProg.Uniform("fogScale", Math.Max(0f, config.LodFogScale));
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("cameraOffsetXZ",
                 new Vec2f((float)(originX - entity.CameraPos.X), (float)(originZ - entity.CameraPos.Z)));

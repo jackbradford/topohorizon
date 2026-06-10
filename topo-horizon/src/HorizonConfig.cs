@@ -186,6 +186,15 @@ namespace TopoHorizon
         public int LodClientStoreRegions { get; set; } = 24;
 
         /// <summary>
+        /// M3/P4c: multiplier on the LOD's distance fog (1.0 = match VS's gameplay
+        /// fog, which clamps at 250 m so everything past the seam sits at max fog
+        /// ≈ grey). For a far horizon showcase you want LESS than that so distant
+        /// terrain stays visible and the seam doesn't read as a grey band; 0.6 is
+        /// a moderate clear-up. 0 = no fog on the LOD.
+        /// </summary>
+        public float LodFogScale { get; set; } = 0.6f;
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

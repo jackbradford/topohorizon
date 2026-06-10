@@ -357,6 +357,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
             shaderProg.Uniform("fogMin", fogMin);
             shaderProg.Uniform("fogDensity", fogDensity);
+            shaderProg.Uniform("fogScale", 1f);
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             // M2.6e+: bias inversion threshold + smoothing band. At 0.85 *
@@ -595,6 +596,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogColor", new Vec3f(fogR, fogG, fogB));
             shaderProg.Uniform("fogMin", fogMin);
             shaderProg.Uniform("fogDensity", fogDensity);
+            shaderProg.Uniform("fogScale", 1f);
             shaderProg.Uniform("nearCutoff", 0f);
             shaderProg.Uniform("cameraOffsetXZ", new Vec2f(camOffX, camOffZ));
             shaderProg.Uniform("biasThreshold", -1f);
@@ -1089,6 +1091,7 @@ uniform float dayBrightness;
 uniform vec3 fogColor;
 uniform float fogMin;
 uniform float fogDensity;
+uniform float fogScale;
 uniform float nearCutoff;
 // M2.8 debug toggles. hideSides=1 discards non-top fragments so only the
 // LOD tops are visible (helps isolate whether a visual artifact comes
@@ -1126,7 +1129,7 @@ void main() {
     // that), plus a flat fogMin offset.
     float clampedDepth = min(250.0, vDepth);
     float distanceFog = 1.0 - 1.0 / exp(clampedDepth * fogDensity);
-    float fog = clamp(distanceFog + fogMin, 0.0, 1.0);
+    float fog = clamp((distanceFog + fogMin) * fogScale, 0.0, 1.0);
     outColor = vec4(mix(litRgb, fogColor, fog), 1.0);
 }
 ";
