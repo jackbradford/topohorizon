@@ -31,6 +31,11 @@ namespace TopoHorizon
         private const int BatchBits = 3;                // 8×8 nodes per tile mesh
         private const int MaxTileBuildsPerFrame = 8;    // tile stitch + upload cap/frame (lower = fewer GL-upload bursts)
         private const int NodeCacheCap = 12000;
+        // Hard cap on outstanding async mesh jobs. Each in-flight job pins its node
+        // + neighbor grid refs, so an unbounded backlog during fast movement was a
+        // memory-growth path; once this many are queued we stop enqueuing (tiles
+        // wait, pop in as workers drain) — bounded grid pinning.
+        private const int MaxInFlight = 256;
 
         private static readonly float DiagChunk = 32f * 1.41421356f;   // 32·√2
 
@@ -233,7 +238,8 @@ namespace TopoHorizon
                     if (NodeCacheValid(m.X, m.Z, key.L)) continue;
                     allReady = false;
                     var nk = (m.X, m.Z, key.L);
-                    if (!inFlight.Contains(nk) && enqueued < jobBudget && EnqueueNodeJob(m.X, m.Z, key.L)) enqueued++;
+                    if (!inFlight.Contains(nk) && enqueued < jobBudget && inFlight.Count < MaxInFlight
+                        && EnqueueNodeJob(m.X, m.Z, key.L)) enqueued++;
                 }
                 if (!allReady) { pending += _resident.Count; continue; }
                 if (builtTiles >= MaxTileBuildsPerFrame) { pending += _resident.Count; continue; }
