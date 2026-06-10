@@ -247,5 +247,49 @@ namespace TopoHorizon
 
             return b.Build(targetLevel, grid.OriginBlockX, grid.OriginBlockZ);
         }
+
+        /// <summary>
+        /// Per-column void-fill for a grid at its current detail level (no
+        /// downsampling). The fold (<see cref="DownsampleTo"/>) void-fills levels
+        /// ≥1, but the clipmap renders <b>level 0</b> (raw per-block columns) as its
+        /// innermost ring, and those carry the real terrain's underground caves —
+        /// which the cuboid mesher renders as see-through interior gaps ("x-ray
+        /// tunnel networks"). This fills each column's interior gaps with the block
+        /// directly below, so a column is solid from its lowest to its highest
+        /// block; the surface/silhouette and per-segment block ids are unchanged, so
+        /// cliff faces still read correctly — only the hidden interior is closed.
+        /// Returns a new grid (inputs are immutable / shared across threads).
+        /// </summary>
+        public static LodColumnGrid FillVoids(LodColumnGrid grid)
+        {
+            int N = grid.ColumnsPerEdge;
+            var b = new LodColumnGridBuilder(N, grid.Segments.Length + N);
+            for (int cz = 0; cz < N; cz++)
+            {
+                for (int cx = 0; cx < N; cx++)
+                {
+                    var col = grid.Column(cx, cz);
+                    for (int i = 0; i < col.Length; i++)
+                    {
+                        // Fill the air gap below this segment with the block below it.
+                        if (i > 0 && col[i].BottomY > col[i - 1].TopY)
+                        {
+                            var p = col[i - 1];
+                            b.Add(new LodSegment
+                            {
+                                BottomY = p.TopY,
+                                TopY = col[i].BottomY,
+                                BlockId = p.BlockId,
+                                BlockLight = p.BlockLight,
+                                SkyLight = p.SkyLight,
+                            });
+                        }
+                        b.Add(col[i]);
+                    }
+                    b.EndColumn();
+                }
+            }
+            return b.Build(grid.DetailLevel, grid.OriginBlockX, grid.OriginBlockZ);
+        }
     }
 }

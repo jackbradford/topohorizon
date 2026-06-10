@@ -135,7 +135,12 @@ namespace TopoHorizon
                 try
                 {
                     var nb = new LodNeighbors { West = job.GW, East = job.GE, North = job.GN, South = job.GS };
-                    mesh = LodColumnMesher.BuildMesh(job.Grid, originX, originZ, ColorFromCache, nb);
+                    // Level 0 is raw chunk columns (the fold only void-fills levels
+                    // ≥1), so it carries real underground caves that the mesher would
+                    // render as see-through interior gaps ("x-ray tunnels"). Close
+                    // them before meshing. Higher levels are already void-filled.
+                    var grid = job.L == 0 ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
+                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb);
                 }
                 catch { mesh = null; }
                 int minY = int.MaxValue, maxY = int.MinValue;
