@@ -418,9 +418,16 @@ namespace TopoHorizon
         }
 
         public string DumpStats()
-            => $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
-             + $"pending={lastFramePending} nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
-             + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}]";
+        {
+            int vd = ResolveViewDist();
+            float wc = config.LodCullUnderwaterInDisc ? vd * config.LodWaterCutoffFrac : 0f;
+            return $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
+                 + $"pending={lastFramePending} nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
+                 + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}] "
+                 + $"| viewDist={vd} nearCut={EffectiveNearCutoff(vd):F0} overlap={config.LodFogOverlapBlocks} "
+                 + $"underwaterCull={config.LodCullUnderwaterInDisc} frac={config.LodWaterCutoffFrac} "
+                 + $"waterCutoff={wc:F0} seaLevel={config.SeaLevelBlockOverride ?? 110}";
+        }
 
         public void Dispose()
         {
