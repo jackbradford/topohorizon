@@ -596,11 +596,20 @@ namespace TopoHorizon
                 "if (thzFade > (thzB[thzI] + 0.5) / 16.0) discard; } // TopoHorizon: dither cross-fade to LOD";
         }
 
-        // Patch one engine program's vsh (kill fade) + fsh (dither dissolve). Returns
-        // (loaded, vshOk, fshOk): loaded=false means the program/code isn't ready yet.
-        private (bool loaded, bool vshOk, bool fshOk) PatchProgram(
+        // chunkliquid.vsh computes the water fog here. Scaling it by lodFogScale
+        // makes distant real water as clear as our LOD water, so they haze
+        // identically and the dither blend has no pale band. (Land doesn't need
+        // this — chunkopaque's seam already reads clean.)
+        private const string LiquidFogNeedle =
+            "fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn);";
+
+        // Patch one engine program's vsh (kill fade, optional fog scale) + fsh
+        // (dither dissolve). Returns (loaded, vshOk, fshOk, fogOk); loaded=false
+        // means the program/code isn't ready yet.
+        private (bool loaded, bool vshOk, bool fshOk, bool fogOk) PatchProgram(
             EnumShaderProgram which, string vshNeedle, string vshRepl,
-            string fshNeedle, string fshKeep, string worldPosVar, float band)
+            string fshNeedle, string fshKeep, string worldPosVar, float band,
+            string fogNeedle = null, string fogRepl = null)
         {
             // Engine default programs are registered by EnumShaderProgram (into
             // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
@@ -609,17 +618,20 @@ namespace TopoHorizon
             string vcode = prog?.VertexShader?.Code;
             string fcode = prog?.FragmentShader?.Code;
             if (string.IsNullOrEmpty(vcode) || string.IsNullOrEmpty(fcode))
-                return (false, false, false);
+                return (false, false, false, false);
 
-            bool vshOk = false, fshOk = false;
-            if (vcode.Contains(vshNeedle)) { prog.VertexShader.Code = vcode.Replace(vshNeedle, vshRepl); vshOk = true; }
+            bool vshOk = false, fshOk = false, fogOk = false;
+            string newV = vcode;
+            if (newV.Contains(vshNeedle)) { newV = newV.Replace(vshNeedle, vshRepl); vshOk = true; }
+            if (fogNeedle != null && fogRepl != null && newV.Contains(fogNeedle)) { newV = newV.Replace(fogNeedle, fogRepl); fogOk = true; }
+            if (vshOk || fogOk) prog.VertexShader.Code = newV;
             if (band > 0f && fcode.Contains(fshNeedle))
             {
                 prog.FragmentShader.Code = fcode.Replace(fshNeedle, fshKeep + DitherBlock(worldPosVar, band));
                 fshOk = true;
             }
-            if (vshOk || fshOk) prog.Compile();
-            return (true, vshOk, fshOk);
+            if (vshOk || fogOk || fshOk) prog.Compile();
+            return (true, vshOk, fshOk, fogOk);
         }
 
         private void PatchTerrainEdgeFade()
@@ -628,10 +640,17 @@ namespace TopoHorizon
             try
             {
                 float band = config.LodEdgeFadeBlocks;
+                string fogScale = Math.Max(0f, config.LodFogScale)
+                    .ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
+                string liquidFogRepl =
+                    "fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn) * " + fogScale +
+                    "; // TopoHorizon: match LOD water clarity";
+
                 var o = PatchProgram(EnumShaderProgram.Chunkopaque,
                     OpaqueFadeNeedle, OpaqueFadeReplacement, OpaqueDitherNeedle, OpaqueDitherKeep, "worldPos", band);
                 var l = PatchProgram(EnumShaderProgram.Chunkliquid,
-                    LiquidFadeNeedle, LiquidFadeReplacement, LiquidDitherNeedle, LiquidDitherKeep, "fWorldPos", band);
+                    LiquidFadeNeedle, LiquidFadeReplacement, LiquidDitherNeedle, LiquidDitherKeep, "fWorldPos", band,
+                    LiquidFogNeedle, liquidFogRepl);
 
                 if (!o.loaded || !l.loaded)
                 {
@@ -646,8 +665,8 @@ namespace TopoHorizon
 
                 edgeFadePatched = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(fade={2},dither={3}) band={4}m",
-                    o.vshOk, o.fshOk, l.vshOk, l.fshOk, band);
+                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(fade={2},dither={3},fog={4}) band={5}m fogScale={6}",
+                    o.vshOk, o.fshOk, l.vshOk, l.fshOk, l.fogOk, band, fogScale);
             }
             catch (Exception e)
             {
