@@ -565,73 +565,36 @@ namespace TopoHorizon
         private const string OpaqueDitherKeep = "if (aTest < alphaTest) discard;";
 
         // --- chunkliquid (water) ---
-        // Water has the SAME radial fade, capping its fresnel→alpha by d/viewDistance
-        // (chunkliquid.vsh) — that's the blue/grey "fog" band at the water edge. We
-        // drop the distance cap (keeping min(fresnel, 1.5), i.e. the near-player
-        // behaviour) so water renders to its true loaded edge, then dither-dissolve
-        // it into the LOD water behind. chunkliquid.fsh uses fWorldPos (not worldPos).
-        private const string LiquidFadeNeedle =
-            "fresnel = min(fresnel, clamp(20 * (1.05 - length(worldPos.xz) / viewDistance) - 5 + max(0.0, worldPos.y * 0.02), -1.0, 1.5));";
-        private const string LiquidFadeReplacement =
-            "fresnel = min(fresnel, 1.5); // TopoHorizon: water edge fade disabled (LOD horizon behind)";
-        private const string LiquidDitherNeedle = "if (rgba.a < 0.005) discard;";
-        private const string LiquidDitherKeep = "if (rgba.a < 0.005) discard;";
+        // Unlike opaque land, water is TRANSPARENT, so it doesn't need a dither — it
+        // cross-fades naturally: VS's own fresnel→alpha fade thins the real water as
+        // it nears its edge, revealing whatever is behind, which (with the void-fill
+        // pyramid) is the solid LOD water. So we leave that fade and the alpha STOCK
+        // (the R6/R7 fresnel-uncap + Bayer dither caused the screen-locked patches,
+        // and the vsh fog-scale thinned shallow-coast alpha into see-through blocky
+        // bottoms). We touch ONLY the COLOUR fog (chunkliquid.fsh line:
+        //   texColor = applyFog(texColor, fogAmount);
+        // scaling fogAmount by lodFogScale) so the fading water stays clear teal
+        // instead of hazing pale — alpha (line 310) is untouched.
+        private const string LiquidColorFogNeedle =
+            "texColor = applyFog(texColor, fogAmount);";
 
         private bool edgeFadePatched;
         private int edgeFadePatchTries;
         private const int EdgeFadePatchMaxTries = 600; // ~10 s @60fps before giving up
 
         // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded
-        // disc: as real geometry nears its true radial edge it stochastically
+        // disc: as opaque real terrain nears its true radial edge it stochastically
         // discards, revealing the matching LOD already drawn behind it — a real→LOD
-        // cross-fade with no grey and no hard circle. worldPosVar is the shader's
-        // camera-relative world-pos varying (worldPos for opaque, fWorldPos for liquid).
-        private static string DitherBlock(string worldPosVar, float band)
+        // cross-fade with no grey and no hard circle. (Land only; water uses its own
+        // alpha fade.)
+        private static string DitherBlock(float band)
         {
             string b = band.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
-            return " { float thzBand = " + b + "; float thzFade = clamp((length(" + worldPosVar +
-                ".xz) - (viewDistance - thzBand)) / max(1.0, thzBand), 0.0, 1.0); " +
+            return " { float thzBand = " + b + "; float thzFade = clamp((length(worldPos.xz)" +
+                " - (viewDistance - thzBand)) / max(1.0, thzBand), 0.0, 1.0); " +
                 "float thzB[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0); " +
                 "int thzI = (int(gl_FragCoord.x) & 3) + (int(gl_FragCoord.y) & 3) * 4; " +
                 "if (thzFade > (thzB[thzI] + 0.5) / 16.0) discard; } // TopoHorizon: dither cross-fade to LOD";
-        }
-
-        // chunkliquid.vsh computes the water fog here. Scaling it by lodFogScale
-        // makes distant real water as clear as our LOD water, so they haze
-        // identically and the dither blend has no pale band. (Land doesn't need
-        // this — chunkopaque's seam already reads clean.)
-        private const string LiquidFogNeedle =
-            "fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn);";
-
-        // Patch one engine program's vsh (kill fade, optional fog scale) + fsh
-        // (dither dissolve). Returns (loaded, vshOk, fshOk, fogOk); loaded=false
-        // means the program/code isn't ready yet.
-        private (bool loaded, bool vshOk, bool fshOk, bool fogOk) PatchProgram(
-            EnumShaderProgram which, string vshNeedle, string vshRepl,
-            string fshNeedle, string fshKeep, string worldPosVar, float band,
-            string fogNeedle = null, string fogRepl = null)
-        {
-            // Engine default programs are registered by EnumShaderProgram (into
-            // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
-            // GetProgramByName(...) is always null — must use the enum.
-            var prog = capi.Render.GetEngineShader(which);
-            string vcode = prog?.VertexShader?.Code;
-            string fcode = prog?.FragmentShader?.Code;
-            if (string.IsNullOrEmpty(vcode) || string.IsNullOrEmpty(fcode))
-                return (false, false, false, false);
-
-            bool vshOk = false, fshOk = false, fogOk = false;
-            string newV = vcode;
-            if (newV.Contains(vshNeedle)) { newV = newV.Replace(vshNeedle, vshRepl); vshOk = true; }
-            if (fogNeedle != null && fogRepl != null && newV.Contains(fogNeedle)) { newV = newV.Replace(fogNeedle, fogRepl); fogOk = true; }
-            if (vshOk || fogOk) prog.VertexShader.Code = newV;
-            if (band > 0f && fcode.Contains(fshNeedle))
-            {
-                prog.FragmentShader.Code = fcode.Replace(fshNeedle, fshKeep + DitherBlock(worldPosVar, band));
-                fshOk = true;
-            }
-            if (vshOk || fogOk || fshOk) prog.Compile();
-            return (true, vshOk, fshOk, fogOk);
         }
 
         private void PatchTerrainEdgeFade()
@@ -639,22 +602,15 @@ namespace TopoHorizon
             if (!config.LodPatchTerrainEdgeFade) { edgeFadePatched = true; return; }
             try
             {
-                float band = config.LodEdgeFadeBlocks;
-                string fogScale = Math.Max(0f, config.LodFogScale)
-                    .ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
-                string liquidFogRepl =
-                    "fogAmount = getFogLevel(worldPos, fogMinIn, fogDensityIn) * " + fogScale +
-                    "; // TopoHorizon: match LOD water clarity";
-
-                var o = PatchProgram(EnumShaderProgram.Chunkopaque,
-                    OpaqueFadeNeedle, OpaqueFadeReplacement, OpaqueDitherNeedle, OpaqueDitherKeep, "worldPos", band);
-                var l = PatchProgram(EnumShaderProgram.Chunkliquid,
-                    LiquidFadeNeedle, LiquidFadeReplacement, LiquidDitherNeedle, LiquidDitherKeep, "fWorldPos", band,
-                    LiquidFogNeedle, liquidFogRepl);
-
-                if (!o.loaded || !l.loaded)
+                // Engine default programs are registered by EnumShaderProgram (into
+                // shaderPrograms[]/shaderNames[]) but NOT into the by-name table, so
+                // GetProgramByName(...) is always null — must use the enum.
+                var opaque = capi.Render.GetEngineShader(EnumShaderProgram.Chunkopaque);
+                var liquid = capi.Render.GetEngineShader(EnumShaderProgram.Chunkliquid);
+                string ov = opaque?.VertexShader?.Code, of = opaque?.FragmentShader?.Code;
+                string lf = liquid?.FragmentShader?.Code;
+                if (string.IsNullOrEmpty(ov) || string.IsNullOrEmpty(of) || string.IsNullOrEmpty(lf))
                 {
-                    // One or both programs not loaded yet — retry, then give up quietly.
                     if (++edgeFadePatchTries >= EdgeFadePatchMaxTries)
                     {
                         edgeFadePatched = true;
@@ -663,10 +619,30 @@ namespace TopoHorizon
                     return;
                 }
 
+                float band = config.LodEdgeFadeBlocks;
+                string fogScale = Math.Max(0f, config.LodFogScale)
+                    .ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
+
+                // chunkopaque: kill the radial fade/sky-tint + dither-dissolve into LOD.
+                bool oFade = false, oDither = false;
+                if (ov.Contains(OpaqueFadeNeedle)) { opaque.VertexShader.Code = ov.Replace(OpaqueFadeNeedle, OpaqueFadeReplacement); oFade = true; }
+                if (band > 0f && of.Contains(OpaqueDitherNeedle)) { opaque.FragmentShader.Code = of.Replace(OpaqueDitherNeedle, OpaqueDitherKeep + DitherBlock(band)); oDither = true; }
+                if (oFade || oDither) opaque.Compile();
+
+                // chunkliquid: colour-fog clarity only (alpha + fade left stock).
+                bool lFog = false;
+                if (lf.Contains(LiquidColorFogNeedle))
+                {
+                    liquid.FragmentShader.Code = lf.Replace(LiquidColorFogNeedle,
+                        "texColor = applyFog(texColor, fogAmount * " + fogScale + "); // TopoHorizon: clear distant water");
+                    lFog = true;
+                }
+                if (lFog) liquid.Compile();
+
                 edgeFadePatched = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(fade={2},dither={3},fog={4}) band={5}m fogScale={6}",
-                    o.vshOk, o.fshOk, l.vshOk, l.fshOk, l.fogOk, band, fogScale);
+                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(colorFog={2}) band={3}m fogScale={4}",
+                    oFade, oDither, lFog, band, fogScale);
             }
             catch (Exception e)
             {
