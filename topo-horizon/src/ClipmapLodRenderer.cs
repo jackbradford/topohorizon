@@ -568,16 +568,23 @@ namespace TopoHorizon
         private const string OpaqueDitherKeep = "if (aTest < alphaTest) discard;";
 
         // --- chunkliquid (water) ---
-        // Unlike opaque land, water is TRANSPARENT, so it doesn't need a dither — it
-        // cross-fades naturally: VS's own fresnel→alpha fade thins the real water as
-        // it nears its edge, revealing whatever is behind, which (with the void-fill
-        // pyramid) is the solid LOD water. So we leave that fade and the alpha STOCK
-        // (the R6/R7 fresnel-uncap + Bayer dither caused the screen-locked patches,
-        // and the vsh fog-scale thinned shallow-coast alpha into see-through blocky
-        // bottoms). We touch ONLY the COLOUR fog (chunkliquid.fsh line:
-        //   texColor = applyFog(texColor, fogAmount);
-        // scaling fogAmount by lodFogScale) so the fading water stays clear teal
-        // instead of hazing pale — alpha (line 310) is untouched.
+        // (1) The radial fade in chunkliquid.vsh caps the water's fresnel→alpha by
+        // d/viewDistance — VS's "edge chunk" fade, the water analog of chunkopaque's
+        // line 95. It's why real water fades out in a circle at the loaded edge and
+        // the LOD shows through it (x-ray + lighter ring). We disable it (keep
+        // min(fresnel,1.5), the near-player behaviour) so distant water keeps its
+        // grazing-angle fresnel and renders opaque/reflective right to its loaded
+        // chunk edge — covering the LOD instead of revealing it, exactly like the
+        // patched land. NO Bayer dither (that, not the fresnel removal, is what
+        // caused the screen-locked green patches in R6/R7 — transparent water never
+        // needed it). Result is a hard seam at the chunk edge, which reads fine
+        // since the LOD is blocky anyway.
+        private const string LiquidFadeNeedle =
+            "fresnel = min(fresnel, clamp(20 * (1.05 - length(worldPos.xz) / viewDistance) - 5 + max(0.0, worldPos.y * 0.02), -1.0, 1.5));";
+        private const string LiquidFadeReplacement =
+            "fresnel = min(fresnel, 1.5); // TopoHorizon: water edge fade disabled (render to chunk edge like land)";
+        // (2) Colour-fog clarity only (alpha untouched) so distant water stays clear
+        // teal instead of hazing pale.
         private const string LiquidColorFogNeedle =
             "texColor = applyFog(texColor, fogAmount);";
 
@@ -632,20 +639,27 @@ namespace TopoHorizon
                 if (band > 0f && of.Contains(OpaqueDitherNeedle)) { opaque.FragmentShader.Code = of.Replace(OpaqueDitherNeedle, OpaqueDitherKeep + DitherBlock(band)); oDither = true; }
                 if (oFade || oDither) opaque.Compile();
 
-                // chunkliquid: colour-fog clarity only (alpha + fade left stock).
-                bool lFog = false;
+                // chunkliquid: (1) vsh — kill the radial fresnel fade so water renders
+                // to its loaded edge like land (covers the LOD); (2) fsh — colour-fog.
+                bool lFade = false, lFog = false;
+                string lv = liquid.VertexShader?.Code;
+                if (!string.IsNullOrEmpty(lv) && lv.Contains(LiquidFadeNeedle))
+                {
+                    liquid.VertexShader.Code = lv.Replace(LiquidFadeNeedle, LiquidFadeReplacement);
+                    lFade = true;
+                }
                 if (lf.Contains(LiquidColorFogNeedle))
                 {
                     liquid.FragmentShader.Code = lf.Replace(LiquidColorFogNeedle,
                         "texColor = applyFog(texColor, fogAmount * " + fogScale + "); // TopoHorizon: clear distant water");
                     lFog = true;
                 }
-                if (lFog) liquid.Compile();
+                if (lFade || lFog) liquid.Compile();
 
                 edgeFadePatched = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(colorFog={2}) band={3}m fogScale={4}",
-                    oFade, oDither, lFog, band, fogScale);
+                    "[TopoHorizon] chunk edge patch applied — opaque(fade={0},dither={1}) liquid(fade={2},colorFog={3}) band={4}m fogScale={5}",
+                    oFade, oDither, lFade, lFog, band, fogScale);
             }
             catch (Exception e)
             {
