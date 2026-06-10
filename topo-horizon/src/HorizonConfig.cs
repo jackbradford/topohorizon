@@ -244,14 +244,16 @@ namespace TopoHorizon
 
         /// <summary>
         /// M3/P4c: fraction of view distance out to which underwater LOD is culled
-        /// (see <see cref="LodCullUnderwaterInDisc"/>). VS's water fades to nothing
-        /// by ~0.8·viewDist (chunkliquid fresnel cap), so the LOD water should take
-        /// over just inside that. ~0.78 leaves a thin band where fading real water
-        /// and the emerging LOD water cross-fade. Too high → a sky gap over water
-        /// where real water is gone but LOD is still culled; too low → more LOD
-        /// shows through the real water.
+        /// (see <see cref="LodCullUnderwaterInDisc"/>). Since R10 the real water no
+        /// longer fades early — it renders opaque to its loaded chunk edge (≈ view
+        /// distance) — so the LOD water must be culled all the way out to that edge,
+        /// hence ~1.0 (the old 0.78 left a real-water-over-LOD band = the triangular
+        /// overlap patches). Tune to (real chunk extent / view distance): too low →
+        /// real water overlaps un-culled LOD (patches); too high → a gap ring where
+        /// the LOD is culled past the real water. Values &gt;1.0 are allowed (reach
+        /// past our view distance if the client loads real chunks further).
         /// </summary>
-        public float LodWaterCutoffFrac { get; set; } = 0.78f;
+        public float LodWaterCutoffFrac { get; set; } = 1.0f;
 
         /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.

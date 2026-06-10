@@ -1124,9 +1124,14 @@ void main() {
     // and no overlap.
     if (vXZDist < nearCutoff) discard;
     // Underwater cull (see uniform docs): in the overlap ring the real water
-    // covers the LOD, so drop LOD at/below sea level there and let the real
-    // lakebed/water show through instead of the coarse LOD.
-    if (waterCutoff > 0.0 && vWorldY <= seaLevel + 0.5 && vXZDist < waterCutoff) discard;
+    // covers the LOD, so drop LOD at/below the water SURFACE there and let the
+    // real lakebed/water show through instead of the coarse LOD. The mesher emits
+    // the top face at the segment's EXCLUSIVE TopY, so a water column whose top
+    // block is at sea level has its surface face at seaLevel+1 — the old
+    // seaLevel+0.5 threshold missed it, leaving the LOD water surface to tint the
+    // real water (the triangular overlap patches). +2.0 catches the surface (and a
+    // block of low shore, which the real terrain covers anyway).
+    if (waterCutoff > 0.0 && vWorldY <= seaLevel + 2.0 && vXZDist < waterCutoff) discard;
     // M2.8 dbg sides: drop non-top fragments when hideSides is on.
     if (hideSides > 0.5 && vIsTop < 0.5) discard;
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
