@@ -272,7 +272,16 @@ namespace TopoHorizon
                  .Translate((float)(originX - entity.CameraPos.X),
                             (float)(0 - entity.CameraPos.Y),
                             (float)(originZ - entity.CameraPos.Z));
-            float[] proj = capi.Render.CurrentProjectionMatrix;
+            // R21: the engine's projection far clip plane is sized for VS's normal
+            // view distance, far short of our ~48 km LOD horizon. Distant LOD past it
+            // gets clipped -- and our depth-bias clamp (clipPos.z = min(..)) FLATTENS
+            // the beyond-far part onto the far plane (a view-perpendicular grey
+            // "slice" that swings with the camera, since the far plane cuts by
+            // along-axis depth = dist*cos(angle), not Euclidean distance). Push the
+            // far plane out for the LOD pass so the whole horizon is contained. Used
+            // for BOTH the uniform and the frustum extraction (else we'd cull the very
+            // tiles we want to draw). LodFarPlaneBlocks <= 0 disables (engine proj).
+            float[] proj = ExtendFarPlane(capi.Render.CurrentProjectionMatrix, config.LodFarPlaneBlocks);
             MultiplyMat4(clipMat, proj, mvMat.Values);
             ExtractFrustumPlanes(clipMat);
 
@@ -538,6 +547,28 @@ namespace TopoHorizon
                     outM[c * 4 + r] =
                         a[0 * 4 + r] * b[c * 4 + 0] + a[1 * 4 + r] * b[c * 4 + 1] +
                         a[2 * 4 + r] * b[c * 4 + 2] + a[3 * 4 + r] * b[c * 4 + 3];
+        }
+
+        // Return a copy of a standard GL perspective matrix with its far clip plane
+        // pushed out to newFar (near/FOV/aspect unchanged), so the LOD horizon isn't
+        // sliced by the engine's shorter far plane. Returns the input unchanged if
+        // newFar <= 0, the matrix isn't a standard perspective (m[11]==-1, m[15]==0),
+        // or the engine far is already >= newFar. Standard perspective relations:
+        //   m[10] = -(f+n)/(f-n),  m[14] = -2fn/(f-n)
+        //   => near n = m[14]/(m[10]-1),  far f = m[14]/(m[10]+1).
+        private static float[] ExtendFarPlane(float[] m, float newFar)
+        {
+            if (newFar <= 0f || Math.Abs(m[11] + 1f) > 1e-3f || Math.Abs(m[15]) > 1e-3f)
+                return m;
+            float denom = m[10] - 1f;
+            if (Math.Abs(denom) < 1e-9f) return m;
+            float n = m[14] / denom;                 // near plane
+            float fCur = m[14] / (m[10] + 1f);       // current (engine) far plane
+            if (!(n > 0f) || newFar <= fCur) return m;
+            var r = (float[])m.Clone();
+            r[10] = -(newFar + n) / (newFar - n);
+            r[14] = -2f * newFar * n / (newFar - n);
+            return r;
         }
 
         private void ExtractFrustumPlanes(float[] m)

@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R20 (terrain-look: cuboid ambient occlusion, lodAmbientOcclusion=0.45; height-mesh still on lodHeightMesh); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R21 (extended LOD far clip plane, lodFarPlaneBlocks=60000 -- fixes view-dependent horizon slicing); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)

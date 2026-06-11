@@ -238,6 +238,18 @@ namespace TopoHorizon
         public float LodAmbientOcclusion { get; set; } = 0.45f;
 
         /// <summary>
+        /// M3 (R21): far clip-plane distance (blocks) for the LOD render pass. The
+        /// engine's projection far plane is sized for VS's normal view distance and
+        /// slices our distant LOD horizon (the geometry past it gets flattened onto a
+        /// view-perpendicular grey plane that swings with the camera). We render the
+        /// LOD with this extended far plane instead. Set it to comfortably exceed the
+        /// LOD horizon extent (portland2 is ~48 km, so 60000 leaves margin). Larger =
+        /// more depth-buffer compression in the far field (watch for z-fighting on
+        /// distant LOD); 0 or negative = use the engine projection unchanged.
+        /// </summary>
+        public float LodFarPlaneBlocks { get; set; } = 60000f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of
