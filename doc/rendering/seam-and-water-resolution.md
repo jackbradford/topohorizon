@@ -123,7 +123,8 @@ waterCutoff, seaLevel) — start there when something looks off.
 **Done:** the real↔LOD seam and all water artifacts. Land/forest seam clean, no grey
 fog, no x-ray, water edge clean, no overlap patches/gap, LOD water colour matched.
 
-**Not in this arc (next LOD polish):** the **terrain look** — cuboid columns read flat
-("flat tops") head-on; candidates are AO / slope shading, a hybrid mesh, or a finer
-near ring. P4b server streaming (multiplayer) and P5 far-depth pass remain deferred.
+**Not in this arc (next LOD polish):** the **terrain look** — flat vertical faces on
+coarse hills and grainy distant terrain. That arc has its own plan in
+`terrain-look-plan.md` (height-mesh + decoupling the categorical fold's appearance
+channels). P4b server streaming (multiplayer) and P5 far-depth pass remain deferred.
 See `clipmap-renderer-p4c.md §open-items`.
