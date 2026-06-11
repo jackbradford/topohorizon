@@ -62,7 +62,7 @@ namespace TopoHorizon
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors)
             => BuildMesh(grid, originX, originZ, colorOf, neighbors, default);
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered)
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null)
         {
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
@@ -79,6 +79,12 @@ namespace TopoHorizon
                 {
                     var segs = grid.Column(cx, cz);
                     if (segs.Length == 0) continue;
+
+                    // Tag the whole column (bit 12) when its topmost block is a
+                    // liquid — i.e. a water cell. The shader uses this to cull LOD
+                    // water (surface + lakebed below) where real water covers it,
+                    // independent of elevation (sea-level vs an upland lake/river).
+                    int waterBit = (isLiquid != null && isLiquid(segs[segs.Length - 1].BlockId)) ? (1 << 12) : 0;
 
                     int colWX = gox + cx * step;
                     int colWZ = goz + cz * step;
@@ -107,10 +113,10 @@ namespace TopoHorizon
                         //   (b) un-darken sides in flat debug mode by dividing
                         //       out the per-face shading factor exactly.
                         // Encoding: 0=bottom, 1=NS side, 2=EW side, 3=top.
-                        int lightFaceBot = lightPacked | (0 << 10);
-                        int lightFaceNS  = lightPacked | (1 << 10);
-                        int lightFaceEW  = lightPacked | (2 << 10);
-                        int lightFaceTop = lightPacked | (3 << 10);
+                        int lightFaceBot = lightPacked | (0 << 10) | waterBit;
+                        int lightFaceNS  = lightPacked | (1 << 10) | waterBit;
+                        int lightFaceEW  = lightPacked | (2 << 10) | waterBit;
+                        int lightFaceTop = lightPacked | (3 << 10) | waterBit;
 
                         // bottom — occluded by an adjacent segment directly below
                         if (!(i > 0 && segs[i - 1].TopY == b))

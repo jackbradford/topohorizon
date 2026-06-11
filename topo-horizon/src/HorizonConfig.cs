@@ -233,12 +233,13 @@ namespace TopoHorizon
         /// lakebed (reads as "x-ray tunnel networks") and the LOD's flat water
         /// surface (a lighter ring that tracks the camera). Confirmed via an
         /// LOD-off A/B: both vanish with the LOD disabled. So we discard LOD
-        /// fragments at/below sea level for <c>vXZDist &lt; viewDist *
-        /// LodWaterCutoffFrac</c> — i.e. the inner zone where real water is still
-        /// opaque enough to cover them — letting the real full-res lakebed/water
-        /// show there instead. LOD land above water (the dither cross-fade) and the
-        /// LOD water horizon beyond the real water are untouched. false = old
-        /// behavior (LOD drawn under real water → x-ray).
+        /// WATER-COLUMN fragments (mesher bit 12 = column whose top block is liquid)
+        /// for <c>vXZDist &lt; viewDist * LodWaterCutoffFrac</c> — the inner zone
+        /// where real water covers them — letting the real full-res lakebed/water
+        /// show there instead. Tagging by water column (not a sea-level Y test)
+        /// means it also works for upland lakes/rivers a few blocks above sea level.
+        /// LOD land (the dither cross-fade) and the LOD water horizon beyond the
+        /// real water are untouched. false = old behavior (LOD under real water).
         /// </summary>
         public bool LodCullUnderwaterInDisc { get; set; } = true;
 

@@ -80,6 +80,9 @@ namespace TopoHorizon
         private readonly SemaphoreSlim jobSem = new(0);
         private readonly HashSet<(int X, int Z, int L)> inFlight = new();   // main-thread only
         private readonly ConcurrentDictionary<int, int> colorCache = new();
+        // Liquid block ids, resolved on the main thread in WarmColors (before any
+        // worker meshes), then read-only — workers tag water columns with it.
+        private readonly HashSet<int> liquidIds = new();
         private Thread[] workers;
         private volatile bool workerStop;
         private bool colorsWarmed;
@@ -140,7 +143,7 @@ namespace TopoHorizon
                     // render as see-through interior gaps ("x-ray tunnels"). Close
                     // them before meshing. Higher levels are already void-filled.
                     var grid = job.L == 0 ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
-                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb);
+                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached);
                 }
                 catch { mesh = null; }
                 int minY = int.MaxValue, maxY = int.MinValue;
@@ -156,6 +159,7 @@ namespace TopoHorizon
         }
 
         private int ColorFromCache(int blockId) => colorCache.TryGetValue(blockId, out var c) ? c : 0x808080;
+        private bool IsLiquidCached(int blockId) => liquidIds.Contains(blockId);
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
@@ -326,6 +330,7 @@ namespace TopoHorizon
             {
                 if (b == null) continue;
                 try { colorCache[b.BlockId] = ColorFor(b.BlockId, pos); } catch { }
+                if (b.BlockMaterial == EnumBlockMaterial.Liquid) liquidIds.Add(b.BlockId);
             }
             colorsWarmed = true;
         }

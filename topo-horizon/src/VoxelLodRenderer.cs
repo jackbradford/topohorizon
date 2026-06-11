@@ -1027,6 +1027,10 @@ out float vXZDist;
 // Absolute world Y of the vertex (the mesher writes segment BottomY/TopY
 // straight into vertex.y), used by the fragment stage's underwater cull.
 out float vWorldY;
+// 1.0 when this vertex belongs to a water column (flags bit 12, set by the
+// mesher when the column's top block is liquid) -- the underwater cull uses
+// this instead of an elevation test so it works for upland water too.
+out float vWaterCol;
 // M2.8 debug visualization: per-vertex face type info passed to
 // fragment for hide-sides discard and flat-shade un-darkening.
 out float vIsTop;
@@ -1083,6 +1087,7 @@ void main() {
     vDepth  = length(viewPos.xyz);
     vXZDist = xzDist;
     vWorldY = vertex.y;
+    vWaterCol = float((flags >> 12) & 1u);
 }
 ";
 
@@ -1094,6 +1099,7 @@ in float vBlock;
 in float vDepth;
 in float vXZDist;
 in float vWorldY;
+in float vWaterCol;
 in float vIsTop;
 in float vShadeFactor;
 uniform float dayBrightness;
@@ -1123,15 +1129,13 @@ void main() {
     // reach the fragment stage and get cut here, so the seam has no gap
     // and no overlap.
     if (vXZDist < nearCutoff) discard;
-    // Underwater cull (see uniform docs): in the overlap ring the real water
-    // covers the LOD, so drop LOD at/below the water SURFACE there and let the
-    // real lakebed/water show through instead of the coarse LOD. The mesher emits
-    // the top face at the segment's EXCLUSIVE TopY, so a water column whose top
-    // block is at sea level has its surface face at seaLevel+1; the old
-    // seaLevel+0.5 threshold missed it, leaving the LOD water surface to tint the
-    // real water (the triangular overlap patches). +2.0 catches the surface (and a
-    // block of low shore, which the real terrain covers anyway).
-    if (waterCutoff > 0.0 && vWorldY <= seaLevel + 2.0 && vXZDist < waterCutoff) discard;
+    // Underwater cull: in the overlap ring the real (transparent) water covers the
+    // LOD, so the LOD water tints it (the triangular overlap patches). Drop LOD
+    // WATER COLUMNS there (vWaterCol, mesher bit 12) and let the real water/lakebed
+    // show through instead. This is by water-column tag, not elevation, so it works
+    // for upland lakes/rivers (the old seaLevel test missed water a few blocks
+    // above sea level). vWorldY/seaLevel are kept available but no longer gate it.
+    if (waterCutoff > 0.0 && vWaterCol > 0.5 && vXZDist < waterCutoff) discard;
     // M2.8 dbg sides: drop non-top fragments when hideSides is on.
     if (hideSides > 0.5 && vIsTop < 0.5) discard;
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
