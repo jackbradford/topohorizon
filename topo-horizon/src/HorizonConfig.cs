@@ -226,6 +226,18 @@ namespace TopoHorizon
         public bool LodHeightMesh { get; set; } = false;
 
         /// <summary>
+        /// M3 terrain-look (R20): ambient-occlusion strength (0..1) for the cuboid
+        /// LOD mesher -- the shaded crease where a cell meets a taller neighbour.
+        /// This is what makes a blocky staircase READ as cubic voxels instead of
+        /// flat slabs (the "flat face" complaint). Per-corner AO on surface top faces
+        /// (standard 3-neighbour voxel rule) plus a vertical darkening on riser
+        /// bottoms. Baked into the mesh, re-applies on RECONNECT. 0 = old flat cuboid
+        /// look. Ignored when <see cref="LodHeightMesh"/> is on (that path is the
+        /// smooth alternative). ~0.4–0.6 is a natural amount.
+        /// </summary>
+        public float LodAmbientOcclusion { get; set; } = 0.45f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

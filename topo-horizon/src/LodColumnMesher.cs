@@ -70,7 +70,7 @@ namespace TopoHorizon
         // Clamp the per-column slope multiplier so a cliff can't blow out / crush.
         private const float SlopeMin = 0.55f, SlopeMax = 1.35f;
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false)
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false, float ambientOcclusion = 0f)
         {
             // R19 terrain-look prototype: a continuous triangulated surface instead
             // of the cuboid staircase (see BuildHeightMesh). Replaces tops AND sides.
@@ -147,6 +147,33 @@ namespace TopoHorizon
                     float z0 = (float)(colWZ - originZ);
                     float z1 = z0 + step;
 
+                    // R20 terrain-look: ambient occlusion. This is what makes a
+                    // blocky staircase READ as cubes rather than flat slabs -- the
+                    // shaded crease where a cell meets a taller neighbour. Per-corner
+                    // AO on the surface top face (standard voxel 3-neighbour rule:
+                    // darker where the two edge neighbours and/or the diagonal are
+                    // taller), plus a vertical darkening on riser faces (their base
+                    // sits against lower terrain). Neighbour surface heights via
+                    // SurfaceHeightAt (cross-node aware). aoStrength 0 = old flat look.
+                    int surfTop = segs[segs.Length - 1].TopY;
+                    float aoNW = 1f, aoNE = 1f, aoSE = 1f, aoSW = 1f, aoBot = 1f;
+                    if (ambientOcclusion > 0f)
+                    {
+                        int hW  = SurfaceHeightAt(grid, neighbors, cx - 1, cz);
+                        int hE  = SurfaceHeightAt(grid, neighbors, cx + 1, cz);
+                        int hN  = SurfaceHeightAt(grid, neighbors, cx,     cz - 1);
+                        int hS  = SurfaceHeightAt(grid, neighbors, cx,     cz + 1);
+                        int hNW = SurfaceHeightAt(grid, neighbors, cx - 1, cz - 1);
+                        int hNE = SurfaceHeightAt(grid, neighbors, cx + 1, cz - 1);
+                        int hSW = SurfaceHeightAt(grid, neighbors, cx - 1, cz + 1);
+                        int hSE = SurfaceHeightAt(grid, neighbors, cx + 1, cz + 1);
+                        aoNW = AoCorner(surfTop, hW, hN, hNW, ambientOcclusion); // (x0,z0)
+                        aoNE = AoCorner(surfTop, hE, hN, hNE, ambientOcclusion); // (x1,z0)
+                        aoSE = AoCorner(surfTop, hE, hS, hSE, ambientOcclusion); // (x1,z1)
+                        aoSW = AoCorner(surfTop, hW, hS, hSW, ambientOcclusion); // (x0,z1)
+                        aoBot = 1.0f - ambientOcclusion * 0.5f;
+                    }
+
                     for (int i = 0; i < segs.Length; i++)
                     {
                         var s = segs[i];
@@ -175,9 +202,15 @@ namespace TopoHorizon
                         // bottom — occluded by an adjacent segment directly below
                         if (!(i > 0 && segs[i - 1].TopY == b))
                             AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom), lightFaceBot);
-                        // top — occluded by an adjacent segment directly above
+                        // top — occluded by an adjacent segment directly above. The
+                        // surface (topmost) top face carries per-corner AO; interior
+                        // overhang tops (rare) stay flat (ao 1.0).
                         if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
-                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop * topSlope), lightFaceTop);
+                        {
+                            bool isSurface = i == segs.Length - 1;
+                            AddQuadAO(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop * topSlope), lightFaceTop,
+                                isSurface ? aoNW : 1f, isSurface ? aoNE : 1f, isSurface ? aoSE : 1f, isSurface ? aoSW : 1f);
+                        }
 
                         // sides — in-grid for interior columns, the corresponding
                         // cardinal-neighbor grid for edge columns. SolidInRect
@@ -186,19 +219,20 @@ namespace TopoHorizon
                         // covered" (emit), unless assumeCovered overrides
                         // (e.g., the missing neighbor is inside the real-
                         // chunks disc where the renderer trusts real chunks
-                        // to render the seam-facing geometry).
+                        // to render the seam-facing geometry). Riser AO: bottom two
+                        // verts darkened (aoBot), top two left bright.
                         var westG = cx > 0 ? grid : neighbors.West;
                         if (!(westG == null ? assumeCovered.West : SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightFaceEW); // west
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightFaceEW, aoBot, aoBot, 1f, 1f); // west
                         var eastG = cx < N - 1 ? grid : neighbors.East;
                         if (!(eastG == null ? assumeCovered.East : SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t)))
-                            AddQuad(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightFaceEW); // east
+                            AddQuadAO(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightFaceEW, aoBot, aoBot, 1f, 1f); // east
                         var northG = cz > 0 ? grid : neighbors.North;
                         if (!(northG == null ? assumeCovered.North : SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightFaceNS); // north
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightFaceNS, aoBot, aoBot, 1f, 1f); // north
                         var southG = cz < N - 1 ? grid : neighbors.South;
                         if (!(southG == null ? assumeCovered.South : SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t)))
-                            AddQuad(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightFaceNS); // south
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightFaceNS, aoBot, aoBot, 1f, 1f); // south
                     }
                 }
             }
@@ -432,6 +466,40 @@ namespace TopoHorizon
                 f.Add(light);
             }
             P(ax, ay, az); P(bx, by, bz); P(cx, cy, cz); P(dx, dy, dz);
+            idx.Add(baseIdx); idx.Add(baseIdx + 1); idx.Add(baseIdx + 2);
+            idx.Add(baseIdx); idx.Add(baseIdx + 2); idx.Add(baseIdx + 3);
+        }
+
+        // Standard voxel ambient-occlusion for one top-face corner. A neighbour
+        // whose surface is strictly taller than this face occludes ambient light at
+        // the corner. Both edge neighbours taller => fully dark (level 0); otherwise
+        // level = 3 - (occluding neighbours). Returns a brightness multiplier in
+        // [1 - strength, 1]. int.MinValue heights (air/missing) never occlude.
+        private static float AoCorner(int top, int hSide1, int hSide2, int hDiag, float strength)
+        {
+            bool o1 = hSide1 > top, o2 = hSide2 > top, od = hDiag > top;
+            int level = (o1 && o2) ? 0 : 3 - ((o1 ? 1 : 0) + (o2 ? 1 : 0) + (od ? 1 : 0));
+            return 1.0f - strength * ((3 - level) / 3.0f);
+        }
+
+        // Like AddQuad, but applies a per-vertex AO brightness multiplier (the quad's
+        // base rgb is already face-shaded; AO darkens each corner). ao all 1.0 ==
+        // AddQuad output exactly, so the AO-off path is unchanged.
+        private static void AddQuadAO(
+            List<float> v, List<byte> c, List<int> f, List<int> idx,
+            float ax, float ay, float az, float bx, float by, float bz,
+            float cx, float cy, float cz, float dx, float dy, float dz,
+            int rgb, int light, float ao0, float ao1, float ao2, float ao3)
+        {
+            int baseIdx = v.Count / 3;
+            void P(float x, float y, float z, float ao)
+            {
+                int s = Shade(rgb, ao);
+                v.Add(x); v.Add(y); v.Add(z);
+                c.Add((byte)((s >> 16) & 0xFF)); c.Add((byte)((s >> 8) & 0xFF)); c.Add((byte)(s & 0xFF)); c.Add(255);
+                f.Add(light);
+            }
+            P(ax, ay, az, ao0); P(bx, by, bz, ao1); P(cx, cy, cz, ao2); P(dx, dy, dz, ao3);
             idx.Add(baseIdx); idx.Add(baseIdx + 1); idx.Add(baseIdx + 2);
             idx.Add(baseIdx); idx.Add(baseIdx + 2); idx.Add(baseIdx + 3);
         }
