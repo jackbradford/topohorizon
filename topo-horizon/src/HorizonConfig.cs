@@ -210,6 +210,22 @@ namespace TopoHorizon
         public float LodSlopeShade { get; set; } = 0.6f;
 
         /// <summary>
+        /// M3 terrain-look (R19 prototype): render the far LOD surface as a
+        /// continuous triangulated HEIGHT-MESH instead of the cuboid flat-top +
+        /// vertical-riser staircase. Corner heights are shared between neighbouring
+        /// columns (averaged, reading cardinal neighbour grids at node edges), so a
+        /// slope renders as an actual incline and the "flat vertical faces" on
+        /// distant hills become steep ramps. Per-vertex shading uses the SMOOTHED
+        /// corner-height normal (the correct version of what R18 hillshade attempted),
+        /// driven by <see cref="LodSlopeShade"/> as its strength. Uses the existing
+        /// integer heights, so NO pyramid rebuild. Re-bakes on RECONNECT. Prototype:
+        /// no outer skirt yet (watch for under-see-through at grazing angles at the
+        /// region edge); colour still per-column (blended albedo is a later change).
+        /// false = the cuboid staircase mesher (pre-R19).
+        /// </summary>
+        public bool LodHeightMesh { get; set; } = false;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

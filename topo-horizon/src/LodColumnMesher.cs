@@ -70,8 +70,13 @@ namespace TopoHorizon
         // Clamp the per-column slope multiplier so a cliff can't blow out / crush.
         private const float SlopeMin = 0.55f, SlopeMax = 1.35f;
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f)
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false)
         {
+            // R19 terrain-look prototype: a continuous triangulated surface instead
+            // of the cuboid staircase (see BuildHeightMesh). Replaces tops AND sides.
+            if (heightMesh)
+                return BuildHeightMesh(grid, originX, originZ, colorOf, neighbors, isLiquid, slopeShade);
+
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
             var flags = new List<int>(4096);  // M2.6b: per-vertex packed sky+block light
@@ -218,6 +223,157 @@ namespace TopoHorizon
         {
             var segs = g.Column(cx, cz);
             return segs.Length == 0 ? int.MinValue : segs[segs.Length - 1].TopY;
+        }
+
+        // Surface height of the column at grid-column index (gx, gz), reading the
+        // cardinal neighbour grid (mapped by world coordinate, so cross-detail
+        // levels work) when the index is outside [0, N). int.MinValue when the
+        // column is air, the neighbour is absent, or the index is diagonally out
+        // (no cardinal neighbour covers a node corner). Used by the height-mesh to
+        // share corner heights across node boundaries so the surface is crack-free.
+        private static int SurfaceHeightAt(LodColumnGrid g, LodNeighbors nb, int gx, int gz)
+        {
+            int N = g.ColumnsPerEdge;
+            if (gx >= 0 && gx < N && gz >= 0 && gz < N) return SurfaceTopY(g, gx, gz);
+
+            LodColumnGrid ng = null;
+            if (gx < 0 && gz >= 0 && gz < N) ng = nb.West;
+            else if (gx >= N && gz >= 0 && gz < N) ng = nb.East;
+            else if (gz < 0 && gx >= 0 && gx < N) ng = nb.North;
+            else if (gz >= N && gx >= 0 && gx < N) ng = nb.South;
+            if (ng == null) return int.MinValue; // diagonal or missing neighbour
+
+            int worldX = g.OriginBlockX + gx * g.BlockStep;
+            int worldZ = g.OriginBlockZ + gz * g.BlockStep;
+            int ncx = (worldX - ng.OriginBlockX) / ng.BlockStep;
+            int ncz = (worldZ - ng.OriginBlockZ) / ng.BlockStep;
+            if (ncx < 0 || ncx >= ng.ColumnsPerEdge || ncz < 0 || ncz >= ng.ColumnsPerEdge)
+                return int.MinValue;
+            return SurfaceTopY(ng, ncx, ncz);
+        }
+
+        // R19 terrain-look prototype: render the LOD surface as a continuous
+        // triangulated height-mesh instead of the cuboid flat-top + vertical-riser
+        // staircase. Corner heights are SHARED between neighbouring columns (the
+        // mean of the up-to-4 columns meeting at each lattice corner, reading the
+        // cardinal neighbour grids at node edges), so the surface is crack-free and
+        // a slope renders as an actual incline -- the fix for the "flat vertical
+        // faces" the staircase produced (a cliff becomes a steep ramp, not a wall).
+        // Per-vertex normals come from the SMOOTHED corner-height field (not the
+        // quantised column heights -- the R18 mistake), giving clean Gouraud slope
+        // shading. Uses the existing integer heights, so NO pyramid rebuild.
+        // Prototype limitations, all deferred: no outer skirt (possible
+        // under-see-through at a grazing angle along the region boundary); colour is
+        // still per-column (block-id mode -- area-averaged albedo is the later,
+        // rebuild-gated change); node CORNER lattice points (diagonal neighbours,
+        // absent from LodNeighbors) clamp to in-node data.
+        private static MeshData BuildHeightMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, Func<int, bool> isLiquid, float slopeShade)
+        {
+            int N = grid.ColumnsPerEdge;
+            int step = grid.BlockStep;
+            int gox = grid.OriginBlockX, goz = grid.OriginBlockZ;
+
+            // Corner heights for lattice points i,j in [-1 .. N+1] (the surface uses
+            // [0..N]; the normal central-difference needs one extra ring). cH/cV are
+            // indexed [cj*M + ci] with ci = i+1, cj = j+1.
+            int M = N + 3;
+            var cH = new float[M * M];
+            var cV = new bool[M * M];
+            for (int cj = 0; cj < M; cj++)
+            {
+                int j = cj - 1;
+                for (int ci = 0; ci < M; ci++)
+                {
+                    int i = ci - 1;
+                    int sum = 0, cnt = 0, h;
+                    h = SurfaceHeightAt(grid, neighbors, i - 1, j - 1); if (h != int.MinValue) { sum += h; cnt++; }
+                    h = SurfaceHeightAt(grid, neighbors, i,     j - 1); if (h != int.MinValue) { sum += h; cnt++; }
+                    h = SurfaceHeightAt(grid, neighbors, i - 1, j    ); if (h != int.MinValue) { sum += h; cnt++; }
+                    h = SurfaceHeightAt(grid, neighbors, i,     j    ); if (h != int.MinValue) { sum += h; cnt++; }
+                    if (cnt > 0) { cH[cj * M + ci] = (float)sum / cnt; cV[cj * M + ci] = true; }
+                }
+            }
+
+            var verts = new List<float>(4096);
+            var cols = new List<byte>(4096);
+            var flags = new List<int>(4096);
+            var idx = new List<int>(6144);
+            float inv2step = 1.0f / (2.0f * step);
+
+            for (int cz = 0; cz < N; cz++)
+            {
+                for (int cx = 0; cx < N; cx++)
+                {
+                    var segs = grid.Column(cx, cz);
+                    if (segs.Length == 0) continue;
+                    var top = segs[segs.Length - 1];
+                    int rgb = colorOf(top.BlockId);
+                    int lightPacked = (top.SkyLight & 0x1F) | ((top.BlockLight & 0x1F) << 5);
+                    int waterBit = (isLiquid != null && isLiquid(top.BlockId)) ? (1 << 12) : 0;
+                    int light = lightPacked | (3 << 10) | waterBit; // face-type 3 = top
+
+                    float x0 = (float)(gox + cx * step - originX);
+                    float x1 = x0 + step;
+                    float z0 = (float)(goz + cz * step - originZ);
+                    float z1 = z0 + step;
+
+                    // Quad over this column's footprint, winding to match the cuboid
+                    // top face (upward-facing, not back-culled).
+                    int baseIdx = verts.Count / 3;
+                    EmitCorner(verts, cols, flags, cH, cV, M, cx,     cz,     x0, z0, rgb, light, inv2step, slopeShade);
+                    EmitCorner(verts, cols, flags, cH, cV, M, cx + 1, cz,     x1, z0, rgb, light, inv2step, slopeShade);
+                    EmitCorner(verts, cols, flags, cH, cV, M, cx + 1, cz + 1, x1, z1, rgb, light, inv2step, slopeShade);
+                    EmitCorner(verts, cols, flags, cH, cV, M, cx,     cz + 1, x0, z1, rgb, light, inv2step, slopeShade);
+                    idx.Add(baseIdx); idx.Add(baseIdx + 1); idx.Add(baseIdx + 2);
+                    idx.Add(baseIdx); idx.Add(baseIdx + 2); idx.Add(baseIdx + 3);
+                }
+            }
+
+            int vc = verts.Count / 3;
+            if (vc == 0) return null;
+            return new MeshData(vc, idx.Count, withNormals: false, withUv: false, withRgba: true, withFlags: true)
+            {
+                xyz = verts.ToArray(),
+                Rgba = cols.ToArray(),
+                Flags = flags.ToArray(),
+                Indices = idx.ToArray(),
+                VerticesCount = vc,
+                IndicesCount = idx.Count,
+            };
+        }
+
+        // Emit one height-mesh vertex at lattice corner (li, lj), world-relative XZ
+        // (rx, rz). Height and a smooth normal come from the precomputed corner-height
+        // field; the normal drives slope shading baked into the vertex colour (so the
+        // shared LOD shader is unchanged -- still no geometric normals on the wire).
+        private static void EmitCorner(List<float> verts, List<byte> cols, List<int> flags,
+            float[] cH, bool[] cV, int M, int li, int lj, float rx, float rz, int rgb, int light, float inv2step, float slopeShade)
+        {
+            int ci = li + 1, cj = lj + 1;
+            float y = cH[cj * M + ci];
+            // Central-difference normal from the smoothed field; clamp to this
+            // corner's height where a neighbour corner is missing (zero local slope).
+            float hL = cV[cj * M + (ci - 1)] ? cH[cj * M + (ci - 1)] : y;
+            float hR = cV[cj * M + (ci + 1)] ? cH[cj * M + (ci + 1)] : y;
+            float hD = cV[(cj - 1) * M + ci] ? cH[(cj - 1) * M + ci] : y;
+            float hU = cV[(cj + 1) * M + ci] ? cH[(cj + 1) * M + ci] : y;
+            float nx = -(hR - hL) * inv2step;
+            float nz = -(hU - hD) * inv2step;
+            float ny = 1.0f;
+            float invn = 1.0f / (float)Math.Sqrt(nx * nx + ny * ny + nz * nz);
+            float lambert = (nx * SunX + ny * SunY + nz * SunZ) * invn;
+            if (lambert < 0f) lambert = 0f;
+            float rel = lambert / SunY;          // flat ground -> 1.0
+            if (rel < SlopeMin) rel = SlopeMin;
+            else if (rel > SlopeMax) rel = SlopeMax;
+            float factor = 1.0f + (rel - 1.0f) * slopeShade;
+            int shaded = Shade(rgb, ShTop * factor);
+            verts.Add(rx); verts.Add(y); verts.Add(rz);
+            cols.Add((byte)((shaded >> 16) & 0xFF));
+            cols.Add((byte)((shaded >> 8) & 0xFF));
+            cols.Add((byte)(shaded & 0xFF));
+            cols.Add(255);
+            flags.Add(light);
         }
 
         // True if every column of `g` whose horizontal footprint intersects
