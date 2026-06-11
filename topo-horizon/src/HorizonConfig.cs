@@ -264,11 +264,13 @@ namespace TopoHorizon
         /// (e.g. "2E6E78"; "#"/"0x" prefixes ok). The LOD water is a flat mesh
         /// colour with no fresnel/animation, so even VS's own water colour reads a
         /// bit off against the reflective real water at the seam; this lets you dial
-        /// the teal to taste. Empty/invalid = auto (the block's GetColor, else the
+        /// the teal to taste. Set "" for auto (the block's GetColor, else the
         /// liquid palette). Baked into the mesh, so it re-applies on RECONNECT (not
         /// the reload-shaders hotkey). Affects only blocks of material Liquid.
+        /// Default "215044" (dark teal) verified to match real water at distance in
+        /// portland2; tune per world/lighting.
         /// </summary>
-        public string LodWaterColorHex { get; set; } = "";
+        public string LodWaterColorHex { get; set; } = "215044";
 
         /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
