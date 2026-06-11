@@ -62,7 +62,15 @@ namespace TopoHorizon
         public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors)
             => BuildMesh(grid, originX, originZ, colorOf, neighbors, default);
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null)
+        // Hillshade sun direction (NW azimuth, ~50 deg elevation), normalized.
+        // North is -Z, west is -X. A surface normal facing this gets brightened;
+        // facing away gets darkened. Flat ground's normal is (0,1,0), so flat
+        // shading == SunDir.y (SunY) — we normalize against that so flats stay 1.0.
+        private const float SunX = -0.455f, SunY = 0.766f, SunZ = -0.455f;
+        // Clamp the per-column slope multiplier so a cliff can't blow out / crush.
+        private const float SlopeMin = 0.55f, SlopeMax = 1.35f;
+
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f)
         {
             var verts = new List<float>(4096);
             var cols = new List<byte>(4096);
@@ -85,6 +93,47 @@ namespace TopoHorizon
                     // water (surface + lakebed below) where real water covers it,
                     // independent of elevation (sea-level vs an upland lake/river).
                     int waterBit = (isLiquid != null && isLiquid(segs[segs.Length - 1].BlockId)) ? (1 << 12) : 0;
+
+                    // R18 terrain-look: per-column hillshade. The LOD's top quads are
+                    // all horizontal, so without this a sloped staircase reads as flat
+                    // as level ground. Derive a fake surface normal from the column's
+                    // neighbour surface heights and shade it by the sun direction,
+                    // normalised so flat ground (normal up) stays at 1.0. Applied to
+                    // top faces only (sides already carry directional relief). In-grid
+                    // neighbours only; at the grid border we clamp to this column's own
+                    // height (zero local gradient) -- a 1-column flat seam per node, a
+                    // follow-up can read the neighbour grids for cross-node slope.
+                    float topSlope = 1.0f;
+                    if (slopeShade > 0f)
+                    {
+                        int h  = SurfaceTopY(grid, cx, cz);
+                        int hW = SurfaceTopY(grid, cx > 0     ? cx - 1 : cx, cz);
+                        int hE = SurfaceTopY(grid, cx < N - 1 ? cx + 1 : cx, cz);
+                        int hN = SurfaceTopY(grid, cx, cz > 0     ? cz - 1 : cz);
+                        int hS = SurfaceTopY(grid, cx, cz < N - 1 ? cz + 1 : cz);
+                        // Empty (no segments) neighbour -> treat as same height (flat).
+                        if (hW == int.MinValue) hW = h;
+                        if (hE == int.MinValue) hE = h;
+                        if (hN == int.MinValue) hN = h;
+                        if (hS == int.MinValue) hS = h;
+                        if (h != int.MinValue)
+                        {
+                            // Central-difference gradient (blocks of height per block
+                            // of horizontal run). step = the column's block pitch.
+                            float dhx = (hE - hW) / (2.0f * step);
+                            float dhz = (hS - hN) / (2.0f * step);
+                            // Heightfield normal = normalize(-dhx, 1, -dhz).
+                            float nx = -dhx, ny = 1.0f, nz = -dhz;
+                            float inv = 1.0f / (float)Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                            float lambert = (nx * SunX + ny * SunY + nz * SunZ) * inv;
+                            if (lambert < 0f) lambert = 0f;
+                            // Normalise so flat ground (lambert == SunY) maps to 1.0.
+                            float rel = lambert / SunY;
+                            if (rel < SlopeMin) rel = SlopeMin;
+                            else if (rel > SlopeMax) rel = SlopeMax;
+                            topSlope = 1.0f + (rel - 1.0f) * slopeShade;
+                        }
+                    }
 
                     int colWX = gox + cx * step;
                     int colWZ = goz + cz * step;
@@ -123,7 +172,7 @@ namespace TopoHorizon
                             AddQuad(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, bf, z1, x0, bf, z1, Shade(rgb, ShBottom), lightFaceBot);
                         // top — occluded by an adjacent segment directly above
                         if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
-                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop), lightFaceTop);
+                            AddQuad(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop * topSlope), lightFaceTop);
 
                         // sides — in-grid for interior columns, the corresponding
                         // cardinal-neighbor grid for edge columns. SolidInRect
@@ -160,6 +209,15 @@ namespace TopoHorizon
                 VerticesCount = vc,
                 IndicesCount = idx.Count,
             };
+        }
+
+        // Surface height (world Y of the topmost segment's exclusive TopY) of the
+        // column at (cx, cz). int.MinValue if the column is empty (all air). Used by
+        // the R18 hillshade to estimate a local slope from neighbouring heights.
+        private static int SurfaceTopY(LodColumnGrid g, int cx, int cz)
+        {
+            var segs = g.Column(cx, cz);
+            return segs.Length == 0 ? int.MinValue : segs[segs.Length - 1].TopY;
         }
 
         // True if every column of `g` whose horizontal footprint intersects

@@ -195,6 +195,21 @@ namespace TopoHorizon
         public float LodFogScale { get; set; } = 0.6f;
 
         /// <summary>
+        /// M3 terrain-look: strength (0..1) of hillshade (slope) shading baked into
+        /// the LOD's top faces. The LOD is a staircase of horizontal top quads, all
+        /// lit by the same constant top factor, so a tilted hillside renders as flat
+        /// as level ground ("flat tops head-on"). This derives a fake surface normal
+        /// per column from its neighbours' surface heights and applies sun-direction
+        /// lighting, normalised so flat ground stays unchanged (factor 1.0) and only
+        /// slopes get relief (sun-facing brighter, away darker). Unlike cranking the
+        /// side-face contrast (which made a per-step "fishnet"), the tint is coherent
+        /// across a slope, so it reads as a slope. Baked into the mesh, so a change
+        /// re-applies on RECONNECT (not reload-shaders), like <see cref="LodWaterColorHex"/>.
+        /// 0 = off (pre-R18 look); ~0.5–0.7 is a moderate, natural amount.
+        /// </summary>
+        public float LodSlopeShade { get; set; } = 0.6f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

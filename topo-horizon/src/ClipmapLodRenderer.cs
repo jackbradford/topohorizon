@@ -144,7 +144,7 @@ namespace TopoHorizon
                     // render as see-through interior gaps ("x-ray tunnels"). Close
                     // them before meshing. Higher levels are already void-filled.
                     var grid = job.L == 0 ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
-                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached);
+                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached, config.LodSlopeShade);
                 }
                 catch { mesh = null; }
                 int minY = int.MaxValue, maxY = int.MinValue;
