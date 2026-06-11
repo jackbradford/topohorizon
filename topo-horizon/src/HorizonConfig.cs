@@ -260,6 +260,17 @@ namespace TopoHorizon
         public float LodWaterCutoffFrac { get; set; } = 0.8f;
 
         /// <summary>
+        /// M3/P4c colour pass: override the LOD water colour as a hex RGB string
+        /// (e.g. "2E6E78"; "#"/"0x" prefixes ok). The LOD water is a flat mesh
+        /// colour with no fresnel/animation, so even VS's own water colour reads a
+        /// bit off against the reflective real water at the seam; this lets you dial
+        /// the teal to taste. Empty/invalid = auto (the block's GetColor, else the
+        /// liquid palette). Baked into the mesh, so it re-applies on RECONNECT (not
+        /// the reload-shaders hotkey). Affects only blocks of material Liquid.
+        /// </summary>
+        public string LodWaterColorHex { get; set; } = "";
+
+        /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
         /// PushColumns runs an O(N) nearest-K scan over the whole Pending set
         /// every drain tick; left unbounded it grew to ~190k entries after

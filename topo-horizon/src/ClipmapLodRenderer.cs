@@ -110,6 +110,7 @@ namespace TopoHorizon
             this.pyramid = pyramid;
             this.maxLevel = Math.Max(1, maxLevel);
             this.ringWidthNodes = Math.Max(2, ringWidthNodes);
+            waterColorOverride = ParseHexColor(config.LodWaterColorHex);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
             StartWorkers();
@@ -473,11 +474,29 @@ namespace TopoHorizon
             return dx * dx + dz * dz < ncSq;
         }
 
+        // Parsed once from config.LodWaterColorHex; -1 = auto (no override).
+        private readonly int waterColorOverride;
+
+        // Parse a hex RGB string ("2E6E78", "#2E6E78", "0x2E6E78") to 0xRRGGBB,
+        // or -1 if empty/invalid.
+        private static int ParseHexColor(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return -1;
+            s = s.Trim();
+            if (s.StartsWith("#")) s = s.Substring(1);
+            else if (s.StartsWith("0x") || s.StartsWith("0X")) s = s.Substring(2);
+            return int.TryParse(s, System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out int v) ? (v & 0xFFFFFF) : -1;
+        }
+
         private int ColorFor(int blockId, BlockPos pos)
         {
             var block = capi.World?.GetBlock(blockId);
             if (block != null)
             {
+                // Colour pass: let the config override the flat LOD water colour.
+                if (waterColorOverride >= 0 && block.BlockMaterial == EnumBlockMaterial.Liquid)
+                    return waterColorOverride;
                 int rgba = block.GetColor(capi, pos);
                 if ((rgba & 0xFFFFFF) != 0)
                 {
