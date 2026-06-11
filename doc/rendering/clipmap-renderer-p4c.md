@@ -1,7 +1,11 @@
 # M3 / P4c — Clipmap LOD Renderer: work log, diagnoses & open items
 
-*Last updated: 2026-06-09. Companion to `doc/planning.clipmap-horizon.md` (M3 design)
-and `doc/planning.clipmap-horizon.md §13` (pyramid size/build).*
+*Last updated: 2026-06-09 (covers R1–R4e). Companion to
+`doc/planning.clipmap-horizon.md` (M3 design) and `§13` (pyramid size/build).*
+
+> **The real↔LOD seam & water resolution (R4f–R17) is in
+> [`seam-and-water-resolution.md`](seam-and-water-resolution.md).** This file stops
+> at R4e.
 
 ## 1. What this is
 
