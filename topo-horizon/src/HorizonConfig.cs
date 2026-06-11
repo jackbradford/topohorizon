@@ -253,8 +253,11 @@ namespace TopoHorizon
         /// real water overlaps un-culled LOD (patches); too high → a gap ring where
         /// the LOD is culled past the real water. Values &gt;1.0 are allowed (reach
         /// past our view distance if the client loads real chunks further).
+        /// Default 0.8: in practice the loaded real-water edge sits ~0.8·viewDist
+        /// (the frontier falls short of the approved view distance), so 0.8 lands
+        /// the cull on it — verified in portland2 at viewDist 512.
         /// </summary>
-        public float LodWaterCutoffFrac { get; set; } = 1.0f;
+        public float LodWaterCutoffFrac { get; set; } = 0.8f;
 
         /// <summary>
         /// M2.9: hard cap on a player's server-side Pending column-push set.
