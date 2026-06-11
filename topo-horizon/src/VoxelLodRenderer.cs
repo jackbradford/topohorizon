@@ -1048,8 +1048,7 @@ void main() {
     // rasterization right up to the disc edge, leaving a fog-colored 'gap'
     // ring between real foreground and the visible LOD ring past viewDist.
     // Threshold ~0.85*viewDist marks roughly where chunkopaque.vsh's alpha
-    // term starts dipping into the fog territory. Far-clamp prevents the
-    // bias from pushing LOD past the degenerate infinite-far clip plane.
+    // term starts dipping into the fog territory.
     float threshold = biasThreshold;
     float fadeWidth = biasFadeWidth;
     float t = smoothstep(threshold - fadeWidth, threshold + fadeWidth, xzDist);
@@ -1079,7 +1078,14 @@ void main() {
     // to real chunks at the same depth wherever they exist.
     biasMul = mix(biasMul, sideBias, realOverLod);
     clipPos.z += clipPos.w * biasMul * 0.0001;
-    clipPos.z = min(clipPos.z, clipPos.w * 0.99999);
+    // R22: no NDC clamp here. The old min(clipPos.z, w * 0.99999) flattened any
+    // geometry past NDC 0.99999 onto the far plane, and with the engine's tiny near
+    // plane that threshold is reached ~15 km out -- far short of the R21 extended
+    // far plane -- so distant LOD got sliced onto a view-perpendicular grey plane
+    // (worse the more head-on you looked, since the far plane cuts by along-axis
+    // depth). The finite extended far plane now clips correctly; far tops carry
+    // NEGATIVE bias (pulled toward the camera, away from the far plane), so nothing
+    // the bias touches can cross it. ASCII only.
     gl_Position = clipPos;
     vColor  = color;
     vSky    = float(flags & 0x1Fu) / 31.0;
