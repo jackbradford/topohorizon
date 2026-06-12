@@ -123,8 +123,14 @@ column-hillshade as a fallback (it is replaced outright by step 2's meshed norma
 
 ## 6. Status
 
-- R18 hillshade shipped (`lodSlopeShade`, default 0.6); confirmed a partial/again
-  minor lever, superseded by the height-mesh plan.
-- Next action: **step 2**, the integer-height height-mesh prototype.
+**Superseded — see `terrain-look-resolution.md` (R18–R23, tag `m3-clipmap-r23`).**
+The plan above framed the look as a height-mesh problem; in practice the height-mesh
+(R19) was the wrong aesthetic (too smooth — lost the blocky voxel look), and the
+cubic-voxel look came from **ambient occlusion** (R20) on the cuboid mesher instead.
+The arc then turned out to be dominated by a stack of three **far-field depth** bugs
+(extended far plane, an NDC clamp, and depth-bias clipping) — all documented in the
+resolution file. The fold-decoupling fixes from this plan (blended albedo = fix 1,
+fractional height = fix 2) remain the open, rebuild-gated work on **distant grain**.
+
 - Deferred unchanged: P4b server streaming (multiplayer), P5 far-depth pass
   (`clipmap-renderer-p4c.md` §open-items).
