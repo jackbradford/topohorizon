@@ -70,7 +70,7 @@ namespace TopoHorizon
         // Clamp the per-column slope multiplier so a cliff can't blow out / crush.
         private const float SlopeMin = 0.55f, SlopeMax = 1.35f;
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false, float ambientOcclusion = 0f)
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false, float ambientOcclusion = 0f, float fractionalHeight = 0f)
         {
             // R19 terrain-look prototype: a continuous triangulated surface instead
             // of the cuboid staircase (see BuildHeightMesh). Replaces tops AND sides.
@@ -180,7 +180,15 @@ namespace TopoHorizon
                         int b = s.BottomY;
                         int t = s.TopY;
                         float bf = b, tf = t;
-                        int rgb = colorOf(s.BlockId);
+                        // R24: fractional surface top (lerped by fractionalHeight) so
+                        // near-tie cells don't disagree by a whole block -- reduces the
+                        // distant height shimmer while keeping flat tops. Surface seg only.
+                        if (fractionalHeight > 0f && s.TopFrac > 0 && i == segs.Length - 1)
+                        {
+                            float fracTop = (t - 1) + s.TopFrac / 255f;
+                            tf = t + (fracTop - t) * fractionalHeight;
+                        }
+                        int rgb = ColorOfSeg(s, colorOf);
                         // Pack the segment's captured light into the vertex
                         // flags attribute (5 bits sky, 5 bits block — matches
                         // VS's MaxLightLevel of 32). The fragment shader
@@ -341,7 +349,7 @@ namespace TopoHorizon
                     var segs = grid.Column(cx, cz);
                     if (segs.Length == 0) continue;
                     var top = segs[segs.Length - 1];
-                    int rgb = colorOf(top.BlockId);
+                    int rgb = ColorOfSeg(top, colorOf);
                     int lightPacked = (top.SkyLight & 0x1F) | ((top.BlockLight & 0x1F) << 5);
                     int waterBit = (isLiquid != null && isLiquid(top.BlockId)) ? (1 << 12) : 0;
                     int light = lightPacked | (3 << 10) | waterBit; // face-type 3 = top
@@ -502,6 +510,24 @@ namespace TopoHorizon
             P(ax, ay, az, ao0); P(bx, by, bz, ao1); P(cx, cy, cz, ao2); P(dx, dy, dz, ao3);
             idx.Add(baseIdx); idx.Add(baseIdx + 1); idx.Add(baseIdx + 2);
             idx.Add(baseIdx); idx.Add(baseIdx + 2); idx.Add(baseIdx + 3);
+        }
+
+        // R24: a segment's surface colour. Folded levels carry a 2nd block id + weight
+        // (the anti-aliased blend); the client resolves BOTH from its own colour table
+        // and mixes them, so distant material speckle (the fold's mode flips) smooths
+        // out -- and water override / climate tint still apply since colours stay
+        // client-resolved. Level-0 / pre-R24 segments (MixWeight 0) = the pure colour.
+        private static int ColorOfSeg(in LodSegment s, Func<int, int> colorOf)
+        {
+            int c1 = colorOf(s.BlockId);
+            int w = s.MixWeight;
+            if (w == 0) return c1;
+            int c2 = colorOf(s.BlockId2);
+            int iw = 255 - w;
+            int r = (((c1 >> 16) & 0xFF) * iw + ((c2 >> 16) & 0xFF) * w) / 255;
+            int g = (((c1 >> 8) & 0xFF) * iw + ((c2 >> 8) & 0xFF) * w) / 255;
+            int bl = ((c1 & 0xFF) * iw + (c2 & 0xFF) * w) / 255;
+            return (r << 16) | (g << 8) | bl;
         }
 
         private static int Shade(int rgb, float f)

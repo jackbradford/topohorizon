@@ -33,9 +33,15 @@ namespace TopoHorizon
     {
         public ushort BottomY;   // world Y of the bottom face (inclusive)
         public ushort TopY;      // world Y of the top face (exclusive)
-        public int BlockId;      // representative block id; color derived at render
+        public int BlockId;      // representative (majority) block id; color derived at render
         public byte BlockLight;  // 0..MaxLight, captured in M2.2
         public byte SkyLight;    // 0..MaxLight, captured in M2.2
+
+        // R24 distant-grain fix (folded levels >=1 only; level-0 leaves these 0):
+        // anti-aliased surface appearance, kept separate from the categorical BlockId.
+        public int BlockId2;     // 2nd-most-common contributing block id at this cell's surface
+        public byte MixWeight;   // weight of BlockId2 in the surface colour blend, 0..255 (0 = pure BlockId, no blend)
+        public byte TopFrac;     // fractional surface top: rendered top = (TopY-1) + TopFrac/255 (0 = use integer TopY)
 
         public int Height => TopY - BottomY;
     }

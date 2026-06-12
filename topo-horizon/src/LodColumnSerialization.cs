@@ -10,6 +10,14 @@ namespace TopoHorizon
     /// (protobuf packs these compactly):
     ///   PackedY = (BottomY &lt;&lt; 16) | TopY      (both fit in 16 bits)
     ///   PackedLight = (BlockLight &lt;&lt; 8) | SkyLight
+    ///
+    /// **R24 distant-grain fields** (members 11-12, optional/back-compat): the
+    /// anti-aliased surface appearance for folded levels. <c>SegBlockId2</c> is the
+    /// 2nd-most-common contributing block id per segment; <c>SegMix</c> packs
+    /// <c>(MixWeight &lt;&lt; 8) | TopFrac</c>. Old files lack these arrays (null) and
+    /// decode to MixWeight/TopFrac 0 = today's behaviour (pure colour, integer top),
+    /// so a not-yet-rebuilt pyramid still renders. Colour is still resolved on the
+    /// CLIENT from the ids (id-mix), so no colour is baked here.
     /// </summary>
     [ProtoContract]
     public class LodColumnGridMsg
@@ -24,6 +32,8 @@ namespace TopoHorizon
         [ProtoMember(8)] public int[] SegPackedY;
         [ProtoMember(9)] public int[] SegBlockId;
         [ProtoMember(10)] public int[] SegPackedLight;
+        [ProtoMember(11)] public int[] SegBlockId2;   // R24: null on pre-R24 files
+        [ProtoMember(12)] public int[] SegMix;        // R24: (MixWeight << 8) | TopFrac; null on pre-R24 files
 
         public static LodColumnGridMsg From(int chunkX, int chunkZ, LodColumnGrid grid)
         {
@@ -31,12 +41,18 @@ namespace TopoHorizon
             var packedY = new int[n];
             var blockId = new int[n];
             var light = new int[n];
+            var blockId2 = new int[n];
+            var mix = new int[n];
+            bool anyMix = false;
             for (int i = 0; i < n; i++)
             {
                 var s = grid.Segments[i];
                 packedY[i] = (s.BottomY << 16) | s.TopY;
                 blockId[i] = s.BlockId;
                 light[i] = (s.BlockLight << 8) | s.SkyLight;
+                blockId2[i] = s.BlockId2;
+                mix[i] = (s.MixWeight << 8) | s.TopFrac;
+                if (mix[i] != 0) anyMix = true;
             }
             return new LodColumnGridMsg
             {
@@ -50,6 +66,10 @@ namespace TopoHorizon
                 SegPackedY = packedY,
                 SegBlockId = blockId,
                 SegPackedLight = light,
+                // Omit the grain arrays entirely when nothing is set (level-0 grids),
+                // so they cost zero bytes and stay byte-identical to pre-R24 output.
+                SegBlockId2 = anyMix ? blockId2 : null,
+                SegMix = anyMix ? mix : null,
             };
         }
 
@@ -57,10 +77,12 @@ namespace TopoHorizon
         {
             int n = SegPackedY.Length;
             var segs = new LodSegment[n];
+            bool hasMix = SegBlockId2 != null && SegMix != null;
             for (int i = 0; i < n; i++)
             {
                 int py = SegPackedY[i];
                 int pl = SegPackedLight[i];
+                int mx = hasMix ? SegMix[i] : 0;
                 segs[i] = new LodSegment
                 {
                     BottomY = (ushort)((py >> 16) & 0xFFFF),
@@ -68,6 +90,9 @@ namespace TopoHorizon
                     BlockId = SegBlockId[i],
                     BlockLight = (byte)((pl >> 8) & 0xFF),
                     SkyLight = (byte)(pl & 0xFF),
+                    BlockId2 = hasMix ? SegBlockId2[i] : 0,
+                    MixWeight = (byte)((mx >> 8) & 0xFF),
+                    TopFrac = (byte)(mx & 0xFF),
                 };
             }
             return new LodColumnGrid

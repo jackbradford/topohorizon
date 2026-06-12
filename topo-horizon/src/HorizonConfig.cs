@@ -250,6 +250,17 @@ namespace TopoHorizon
         public float LodFarPlaneBlocks { get; set; } = 60000f;
 
         /// <summary>
+        /// M3 distant-grain fix (R24): how much of the stored fractional surface height
+        /// to apply (0..1). The pyramid bakes a sub-block surface top (where the solid
+        /// fraction crosses 0.5) so near-tie coarse cells don't disagree by a whole
+        /// block; this lerps the rendered top between the integer top (0) and that
+        /// fractional top (1). Reduces distant height shimmer while keeping flat tops.
+        /// Requires a rebuilt pyramid (older nodes have no fractional data -> no effect).
+        /// 0 = integer tops (pre-R24). 1 = full.
+        /// </summary>
+        public float LodFractionalHeight { get; set; } = 1.0f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

@@ -228,6 +228,27 @@ namespace TopoHorizon
                         runSolidCount += solidCountAtY[y];
                     }
 
+                    // R24 distant-grain fix: anti-alias the SURFACE cell's appearance
+                    // (the topmost run, flushed below). The categorical vote stays the
+                    // BlockId; separately we capture the top-2 contributing ids + ratio
+                    // (a 2-colour blend the client resolves) and a sub-block top from the
+                    // solid fraction (the 0.5 crossing). Both kill the cell-to-cell flips
+                    // that mode/threshold filters cause -- the distant grain. Computed
+                    // from the existing per-Y counts at the surface level lastH.
+                    int surfBid2 = 0, surfMixW = 0, surfTopFrac = 0;
+                    {
+                        int b1 = -1, c1 = -1, b2 = -1, c2 = -1;
+                        foreach (var kv in blockCountsByY[lastH])
+                        {
+                            if (kv.Value > c1 || (kv.Value == c1 && kv.Key < b1)) { b2 = b1; c2 = c1; b1 = kv.Key; c1 = kv.Value; }
+                            else if (kv.Value > c2 || (kv.Value == c2 && kv.Key < b2)) { b2 = kv.Key; c2 = kv.Value; }
+                        }
+                        if (c2 > 0) { surfBid2 = b2; surfMixW = (int)Math.Round(255.0 * c2 / (c1 + c2)); }
+                        float solidFracTop = (float)solidCountAtY[lastH] / totalCols;
+                        if (solidFracTop > 1f) solidFracTop = 1f; else if (solidFracTop < 0f) solidFracTop = 0f;
+                        surfTopFrac = (int)Math.Round(255.0 * solidFracTop);
+                    }
+
                     if (prevBid != 0 && runBottomY >= 0)
                     {
                         int denom = runSolidCount > 0 ? runSolidCount : 1;
@@ -238,6 +259,9 @@ namespace TopoHorizon
                             BlockId = prevBid,
                             BlockLight = (byte)(runBlkSum / denom),
                             SkyLight = (byte)(runSkySum / denom),
+                            BlockId2 = surfBid2,
+                            MixWeight = (byte)surfMixW,
+                            TopFrac = (byte)surfTopFrac,
                         });
                     }
 
