@@ -1077,6 +1077,16 @@ void main() {
     // overriding whatever the top/side branches chose. LOD always loses
     // to real chunks at the same depth wherever they exist.
     biasMul = mix(biasMul, sideBias, realOverLod);
+    // R23: the +/-0.0001 bias only matters in the LOD<->real-chunk overlap band
+    // (out to ~viewDist) -- beyond the loaded disc there are no real chunks to
+    // order against. Out there the natural far NDC is already ~0.99999, so the
+    // positive SIDE bias (+1) would push it past 1.0 and the GPU clips those riser
+    // faces, leaving gaps that show sky through distant hills (worse head-on, since
+    // NDC works on along-axis depth). Fade the bias to 0 just past the disc so far
+    // geometry keeps its natural sub-1.0 depth. viewDist = biasThreshold / 0.85.
+    float viewDistApprox = biasThreshold / 0.85;
+    float biasFar = 1.0 - smoothstep(viewDistApprox, viewDistApprox * 1.15, xzDist);
+    biasMul *= biasFar;
     clipPos.z += clipPos.w * biasMul * 0.0001;
     // R22: no NDC clamp here. The old min(clipPos.z, w * 0.99999) flattened any
     // geometry past NDC 0.99999 onto the far plane, and with the engine's tiny near
