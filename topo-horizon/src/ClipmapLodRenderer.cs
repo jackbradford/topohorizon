@@ -5,6 +5,8 @@ using System.Threading;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
+using Vintagestory.Client;         // R28: ScreenManager.Platform (public static)
+using Vintagestory.Client.NoObf;   // R28: ClientPlatformAbstract (depth-equipped FBO)
 
 namespace TopoHorizon
 {
@@ -107,6 +109,18 @@ namespace TopoHorizon
         private bool demoActive;
         private int demoLevel, demoRadius;
         private readonly List<MeshRef> demoMeshes = new();
+
+        // --- R28 far-depth decouple via a depth-equipped offscreen FBO ---
+        // The far LOD renders into farFbo with a pushed-out near plane (clean far
+        // precision), then a composite pass draws it into the primary buffer, writing
+        // engine-scale gl_FragDepth so the hardware depth-test against the scene
+        // (real terrain) occludes it correctly -- no scene-depth sampling, no feedback.
+        // The platform (depth-FBO API) is reached via the public static ScreenManager.Platform.
+        private FrameBufferRef farFbo;
+        private int farFboW, farFboH;
+        private IShaderProgram compositeProg;
+        private MeshRef screenQuad;
+        private static readonly float[] ClearTransparent = { 0f, 0f, 0f, 0f };
 
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
@@ -301,7 +315,7 @@ namespace TopoHorizon
             // farBoundary sits just past the real edge so the far pass never has to
             // depth-order against real terrain. Frustum side planes are FOV-only, so
             // the near-pass frustum culls both passes fine.
-            bool decouple = config.LodFarDepthDecouple;
+            bool decouple = config.LodFarDepthDecouple && ScreenManager.Platform != null;
             float farBoundary = decouple ? viewDist * Math.Max(1.0f, config.LodFarDepthBoundaryFrac) : 0f;
             float[] projFar = decouple
                 ? SetNearFar(capi.Render.CurrentProjectionMatrix, config.LodFarNearPlane, config.LodFarPlaneBlocks)
@@ -350,10 +364,19 @@ namespace TopoHorizon
                 drawn++;
             }
 
-            // R27 far pass: same tiles, pushed-near projection, only beyond farBoundary
-            // (shader nearCutoff = farBoundary). Better depth precision out there.
-            if (decouple && projFar != null)
+            // R28 far pass: render the far LOD (beyond farBoundary) into our own
+            // depth-FBO with the pushed-near projection (clean far precision), then
+            // composite it into the primary with a hardware depth-test so real terrain
+            // occludes it correctly. Replaces the R27 shared-buffer attempt (whose
+            // pushed depth was incomparable to the scene -> the grey overdraw band).
+            if (decouple && projFar != null && compositeProg != null && screenQuad != null && EnsureFarFbo())
             {
+                var platform = ScreenManager.Platform;
+                platform.LoadFrameBuffer(farFbo);
+                platform.ClearFrameBuffer(farFbo, ClearTransparent, clearDepthBuffer: true, clearColorBuffers: true);
+                capi.Render.GLEnableDepthTest();
+                capi.Render.GLDepthMask(true);
+                capi.Render.GlToggleBlend(false);
                 shaderProg.UniformMatrix("projectionMatrix", projFar);
                 shaderProg.Uniform("nearCutoff", farBoundary);
                 shaderProg.Uniform("farCutoff", 0f);
@@ -365,6 +388,10 @@ namespace TopoHorizon
                     capi.Render.RenderMesh(t.Ref);
                     drawn++;
                 }
+                shaderProg.Stop();
+                platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
+                CompositeFarFbo();
+                shaderProg.Use();   // re-bind the LOD shader for the demo pass below
             }
 
             // demo-lod overlay: draw the chosen-level nodes around the player ON TOP
@@ -574,6 +601,10 @@ namespace TopoHorizon
             demoMeshes.Clear();
             nodeCache.Clear();
             pyramid?.Shutdown();
+            DisposeFarFbo();
+            if (screenQuad != null) { capi.Render.DeleteMesh(screenQuad); screenQuad = null; }
+            compositeProg?.Dispose();
+            compositeProg = null;
             shaderProg?.Dispose();
             shaderProg = null;
         }
@@ -692,6 +723,112 @@ namespace TopoHorizon
             return r;
         }
 
+        // R28 composite shader: a fullscreen quad that reads the far-LOD FBO (color +
+        // its own pushed-near depth), re-encodes the LOD's eye distance into
+        // ENGINE-scale window depth, and lets the hardware depth-test it against the
+        // primary buffer (real terrain) -- so no scene-depth sampling / feedback loop.
+        // ASCII only (verbatim string).
+        private const string CompositeVsh = @"
+#version 330 core
+layout(location = 0) in vec3 vertex;
+out vec2 uv;
+void main() {
+    uv = vertex.xy * 0.5 + 0.5;
+    gl_Position = vec4(vertex.xy, 0.0, 1.0);
+}
+";
+        private const string CompositeFsh = @"
+#version 330 core
+in vec2 uv;
+uniform sampler2D lodColor;
+uniform sampler2D lodDepth;
+uniform float nearE;   // engine (scene) near/far
+uniform float farE;
+uniform float nearL;   // far-pass pushed near/far
+uniform float farL;
+out vec4 outColor;
+void main() {
+    float dl = texture(lodDepth, uv).r;
+    if (dl >= 0.999999) discard;            // cleared -> no far LOD at this pixel
+    vec4 c = texture(lodColor, uv);
+    if (c.a < 0.01) discard;                // no coverage
+    // linear eye distance of the LOD fragment from its own (clean) projection
+    float distL = nearL * farL / (farL - dl * (farL - nearL));
+    // re-encode to engine-scale window depth; hardware LEQUAL test vs the primary
+    // depth buffer then makes real terrain occlude the far LOD correctly.
+    gl_FragDepth = clamp((farE / (farE - nearE)) * (1.0 - nearE / distL), 0.0, 1.0);
+    outColor = vec4(c.rgb, 1.0);
+}
+";
+
+        // Create/resize the far-LOD FBO to match the primary buffer (so the composite
+        // is 1:1). Color = Rgba8, Depth = DepthComponent32; the platform allocates both
+        // (TextureId 0). Returns false if the platform/primary isn't available.
+        private bool EnsureFarFbo()
+        {
+            var prim = capi.Render.FrameBuffers?[(int)EnumFrameBuffer.Primary];
+            if (ScreenManager.Platform == null || prim == null || prim.Width <= 0 || prim.Height <= 0) return false;
+            if (farFbo != null && farFboW == prim.Width && farFboH == prim.Height) return true;
+            DisposeFarFbo();
+            var attrs = new FramebufferAttrs("topohorizon-far", prim.Width, prim.Height)
+            {
+                Attachments = new[]
+                {
+                    new FramebufferAttrsAttachment
+                    {
+                        AttachmentType = EnumFramebufferAttachment.ColorAttachment0,
+                        Texture = new RawTexture
+                        {
+                            Width = prim.Width, Height = prim.Height,
+                            PixelFormat = EnumTexturePixelFormat.Rgba,
+                            PixelInternalFormat = EnumTextureInternalFormat.Rgba8,
+                            MinFilter = EnumTextureFilter.Nearest, MagFilter = EnumTextureFilter.Nearest,
+                        }
+                    },
+                    new FramebufferAttrsAttachment
+                    {
+                        AttachmentType = EnumFramebufferAttachment.DepthAttachment,
+                        Texture = new RawTexture
+                        {
+                            Width = prim.Width, Height = prim.Height,
+                            PixelFormat = EnumTexturePixelFormat.DepthComponent,
+                            PixelInternalFormat = EnumTextureInternalFormat.DepthComponent32,
+                            MinFilter = EnumTextureFilter.Nearest, MagFilter = EnumTextureFilter.Nearest,
+                        }
+                    },
+                }
+            };
+            farFbo = ScreenManager.Platform.CreateFramebuffer(attrs);
+            farFboW = prim.Width; farFboH = prim.Height;
+            return farFbo != null;
+        }
+
+        private void DisposeFarFbo()
+        {
+            if (farFbo != null) { ScreenManager.Platform?.DisposeFrameBuffer(farFbo, disposeTextures: true); farFbo = null; }
+            farFboW = farFboH = 0;
+        }
+
+        // Composite the far-LOD FBO into the (now-bound) primary buffer.
+        private void CompositeFarFbo()
+        {
+            var eng = capi.Render.CurrentProjectionMatrix;
+            float nearE = eng[14] / (eng[10] - 1f);
+            float farE = eng[14] / (eng[10] + 1f);
+            compositeProg.Use();
+            capi.Render.GLEnableDepthTest();
+            capi.Render.GLDepthMask(true);
+            capi.Render.GlToggleBlend(false);
+            compositeProg.BindTexture2D("lodColor", farFbo.ColorTextureIds[0], 0);
+            compositeProg.BindTexture2D("lodDepth", farFbo.DepthTextureId, 1);
+            compositeProg.Uniform("nearE", nearE);
+            compositeProg.Uniform("farE", farE);
+            compositeProg.Uniform("nearL", config.LodFarNearPlane);
+            compositeProg.Uniform("farL", config.LodFarPlaneBlocks);
+            capi.Render.RenderMesh(screenQuad);
+            compositeProg.Stop();
+        }
+
         // Like ExtendFarPlane, but sets BOTH the near and far plane (keeping FOV/aspect
         // in m[0]/m[5]). Used for the R27 far pass: a pushed-out near plane gives the
         // distant LOD far better depth precision. Returns the input unchanged if it's
@@ -742,6 +879,29 @@ namespace TopoHorizon
             capi.Shader.RegisterMemoryShaderProgram("clipmaplod", shaderProg);
             bool ok = shaderProg.Compile();
             capi.Logger.Notification("[TopoHorizon] ClipmapLOD shader compile {0}", ok ? "OK" : "FAILED");
+
+            // R28: composite shader for the far-depth FBO path (+ a fullscreen quad).
+            compositeProg?.Dispose();
+            compositeProg = capi.Shader.NewShaderProgram();
+            compositeProg.VertexShader = capi.Shader.NewShader(EnumShaderType.VertexShader);
+            compositeProg.FragmentShader = capi.Shader.NewShader(EnumShaderType.FragmentShader);
+            compositeProg.VertexShader.Code = CompositeVsh;
+            compositeProg.FragmentShader.Code = CompositeFsh;
+            capi.Shader.RegisterMemoryShaderProgram("clipmaplod-composite", compositeProg);
+            bool cok = compositeProg.Compile();
+            capi.Logger.Notification("[TopoHorizon] ClipmapLOD composite shader compile {0}", cok ? "OK" : "FAILED");
+            if (screenQuad == null)
+            {
+                var qm = new MeshData(4, 6, withNormals: false, withUv: false, withRgba: true, withFlags: false)
+                {
+                    xyz = new float[] { -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0 },
+                    Rgba = new byte[] { 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 },
+                    Indices = new int[] { 0, 1, 2, 0, 2, 3 },
+                    VerticesCount = 4,
+                    IndicesCount = 6,
+                };
+                screenQuad = capi.Render.UploadMesh(qm);
+            }
 
             // A manual shader reload (settings change / hotkey) disposes the old
             // chunkopaque and builds a fresh instance with stock code, so request a
