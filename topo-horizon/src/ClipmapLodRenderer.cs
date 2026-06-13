@@ -99,6 +99,15 @@ namespace TopoHorizon
 
         private int lastFrameDrawn, lastFrameCulled, lastFramePending, lastTiles;
 
+        // --- demo-lod debug overlay (.topohorizon demo-lod <level> [radius]) ---
+        // Renders the actual pyramid nodes around the player at a chosen level,
+        // in place and on top of the real terrain, so you can inspect exactly how
+        // a patch of world looks at LOD level N up close. World-anchored at call
+        // time (walk around it). Built once per command on the main thread.
+        private bool demoActive;
+        private int demoLevel, demoRadius;
+        private readonly List<MeshRef> demoMeshes = new();
+
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
 
@@ -314,6 +323,7 @@ namespace TopoHorizon
             shaderProg.Uniform("hideSides", 0.0f);
             shaderProg.Uniform("flatShade", 0.0f);
             shaderProg.Uniform("realOverLod", 0.0f);
+            shaderProg.Uniform("lodDepthPush", 0.0f);   // demo-lod only; 0 for the horizon
 
             int drawn = 0, culled = 0;
             foreach (var kv in tiles)
@@ -325,6 +335,19 @@ namespace TopoHorizon
                 capi.Render.RenderMesh(t.Ref);
                 drawn++;
             }
+
+            // demo-lod overlay: draw the chosen-level nodes around the player ON TOP
+            // of the real terrain (no near/water cull; pushed toward the camera so it
+            // wins the depth test). World-anchored, so the meshes use the same
+            // origin/mvMat as the horizon.
+            if (demoActive && demoMeshes.Count > 0)
+            {
+                shaderProg.Uniform("nearCutoff", 0f);
+                shaderProg.Uniform("waterCutoff", 0f);
+                shaderProg.Uniform("lodDepthPush", 0.0008f);
+                foreach (var mr in demoMeshes) if (mr != null) capi.Render.RenderMesh(mr);
+            }
+
             shaderProg.Stop();
             lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending; lastTiles = tiles.Count;
         }
@@ -344,6 +367,69 @@ namespace TopoHorizon
             }
             colorsWarmed = true;
         }
+
+        // Build (or clear) the demo-lod overlay: load the actual pyramid nodes in a
+        // (2*radius+1)^2 block at `level` around the player, mesh them with the real
+        // render pipeline, and upload. level < 0 clears it. Runs on the main thread
+        // (blocking disk loads + GL upload) -- a one-shot hitch on command, fine for
+        // a debug tool. Returns a status string for the chat result.
+        public string SetDemoLod(int level, int radius)
+        {
+            foreach (var mr in demoMeshes) if (mr != null) capi.Render.DeleteMesh(mr);
+            demoMeshes.Clear();
+            demoActive = false;
+            if (level < 0) return "demo-lod OFF";
+
+            level = Math.Min(level, maxLevel);
+            radius = Math.Max(0, Math.Min(radius, 8));   // cap so we don't mesh a huge block on the main thread
+
+            var entity = capi.World?.Player?.Entity;
+            if (entity == null || pyramid == null) return "demo-lod: no player/pyramid";
+            if (!originSet)
+            {
+                originX = Math.Floor(entity.CameraPos.X / 32.0) * 32.0;
+                originZ = Math.Floor(entity.CameraPos.Z / 32.0) * 32.0;
+                originSet = true;
+            }
+            if (!colorsWarmed) WarmColors(entity.Pos.AsBlockPos);
+
+            int pcx = (int)Math.Floor(entity.CameraPos.X / 32.0);
+            int pcz = (int)Math.Floor(entity.CameraPos.Z / 32.0);
+            int cnx = LodNodePyramid.ChunkToNode(pcx, level);
+            int cnz = LodNodePyramid.ChunkToNode(pcz, level);
+
+            int built = 0, missing = 0; long verts = 0;
+            for (int dz = -radius; dz <= radius; dz++)
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int nx = cnx + dx, nz = cnz + dz;
+                    if (!pyramid.TryGet(nx, nz, level, out var g) || g == null) { missing++; continue; }
+                    // Mirror the worker: void-fill the level-0 grid; neighbours are raw.
+                    var grid = level == 0 ? LodColumnDownsampler.FillVoids(g) : g;
+                    var nb = new LodNeighbors
+                    {
+                        West = DemoNeighbor(nx - 1, nz, level),
+                        East = DemoNeighbor(nx + 1, nz, level),
+                        North = DemoNeighbor(nx, nz - 1, level),
+                        South = DemoNeighbor(nx, nz + 1, level),
+                    };
+                    var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default,
+                        IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight);
+                    if (mesh == null || mesh.VerticesCount == 0) continue;
+                    demoMeshes.Add(capi.Render.UploadMesh(mesh));
+                    built++; verts += mesh.VerticesCount;
+                }
+
+            demoLevel = level; demoRadius = radius;
+            demoActive = built > 0;
+            int span = LodNodePyramid.NodeSpanBlocks(level);
+            return $"demo-lod L{level} r{radius}: {built} nodes built ({missing} missing/air), {verts} verts; "
+                 + $"node span {span} blocks ({LodNodePyramid.NodeChunks(level)} chunks); center node ({cnx},{cnz}). "
+                 + (demoActive ? "Drawn on top of real terrain. /topohorizon demo-lod -1 to clear." : "Nothing to draw here.");
+        }
+
+        private LodColumnGrid DemoNeighbor(int nx, int nz, int level)
+            => pyramid.TryGet(nx, nz, level, out var g) ? g : null;
 
         // True if a valid (matching neighbor-state) node mesh is cached.
         private bool NodeCacheValid(int x, int z, int L)
@@ -451,6 +537,8 @@ namespace TopoHorizon
             capi.Event.ReloadShader -= LoadShader;
             foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             tiles.Clear();
+            foreach (var mr in demoMeshes) if (mr != null) capi.Render.DeleteMesh(mr);
+            demoMeshes.Clear();
             nodeCache.Clear();
             pyramid?.Shutdown();
             shaderProg?.Dispose();

@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R24 (distant-grain fix: id-mix blended albedo + fractional surface height; NEEDS pyramid rebuild via /buildpyramid); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R25 (debug: .topohorizon demo-lod <level> [radius] renders pyramid nodes under you at level N, on top of real terrain); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -294,6 +294,19 @@ namespace TopoHorizon
             api.ChatCommands.Create("clipstat")
                 .WithDescription("TopoHorizon clipmap LOD stats")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.DumpStats()));
+
+            // Client-side debug command. Renders the actual pyramid nodes under the
+            // player at a chosen LOD level, on top of the real terrain, so you can
+            // inspect how a patch of world looks at level N up close. Separate
+            // namespace from the server's /topohorizon (client prefix dispatch).
+            api.ChatCommands.Create("topohorizon")
+                .WithDescription("TopoHorizon clipmap client debug")
+                .BeginSubCommand("demo-lod")
+                .WithDescription("Render the area under you as an LOD of [level], [radius=3] nodes around you. level<0 clears it. E.g. demo-lod 2 5")
+                .WithArgs(api.ChatCommands.Parsers.Int("level"), api.ChatCommands.Parsers.OptionalInt("radius", 3))
+                .HandleWith(args =>
+                    TextCommandResult.Success(clipmapRenderer.SetDemoLod((int)args[0], (int)args[1])))
+                .EndSubCommand();
         }
 
         private void StartDemRenderer(ICoreClientAPI api, HorizonConfig config)

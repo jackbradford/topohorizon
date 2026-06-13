@@ -1019,6 +1019,11 @@ uniform float topOnlyBias;
 // with the server emitall override so LOD streams inside the disc
 // for visualization, and real chunks render on top.
 uniform float realOverLod;
+// Debug demo-lod (.topohorizon demo-lod): a fixed negative NDC push so the demo
+// LOD draws ON TOP of the real terrain near the player (the normal distance bias
+// makes LOD lose up close). 0 for the normal horizon render; ~0.0008 for the demo
+// pass. Applied after the distance bias so it dominates it. ASCII only.
+uniform float lodDepthPush;
 out vec4 vColor;
 out float vSky;
 out float vBlock;
@@ -1096,6 +1101,7 @@ void main() {
     // depth). The finite extended far plane now clips correctly; far tops carry
     // NEGATIVE bias (pulled toward the camera, away from the far plane), so nothing
     // the bias touches can cross it. ASCII only.
+    clipPos.z -= clipPos.w * lodDepthPush;   // demo-lod: force-on-top (0 normally)
     gl_Position = clipPos;
     vColor  = color;
     vSky    = float(flags & 0x1Fu) / 31.0;
