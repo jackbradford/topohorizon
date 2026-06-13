@@ -1045,26 +1045,20 @@ void main() {
     vec4 clipPos = projectionMatrix * viewPos;
     vec2 worldRelXZ = vertex.xz + cameraOffsetXZ;
     float xzDist = length(worldRelXZ);
-    // Distance-dependent depth bias: LOD LOSES (positive bias, hidden behind
-    // real chunks) where real chunks render opaque-and-textured, but WINS
-    // (negative bias, drawn on top of real chunks) in the far ring where
-    // VS standard chunks render with heavy fog that looks like sky. Without
-    // the win, M2 voxels stay hidden behind real chunks' fog-colored
-    // rasterization right up to the disc edge, leaving a fog-colored 'gap'
-    // ring between real foreground and the visible LOD ring past viewDist.
-    // Threshold ~0.85*viewDist marks roughly where chunkopaque.vsh's alpha
-    // term starts dipping into the fog territory.
-    float threshold = biasThreshold;
-    float fadeWidth = biasFadeWidth;
-    float t = smoothstep(threshold - fadeWidth, threshold + fadeWidth, xzDist);
-    // Tops: distance-varying bias (negative past threshold so LOD wins
-    // over fog-colored real chunks). Sides/bottoms: fixed positive bias
-    // so LOD slightly loses to real chunks at the same depth -- the
-    // below-ground portion of a side face gets occluded by real ground,
-    // and only the above-ground stub peeks out where there is no real
-    // terrain to hide it. topOnlyBias=0 (inspect mode) forces top
-    // behavior for all faces.
-    float topBias  = mix(1.0, -1.0, t);
+    // Depth bias: the LOD must LOSE to real terrain everywhere real terrain
+    // exists (positive bias, hidden behind real chunks). It is neutralized past
+    // the real edge by biasFar (below), so beyond the loaded disc it renders at
+    // its true depth.
+    //
+    // R26: this used to be a distance-varying topBias = mix(1, -1, smoothstep(..))
+    // that let the LOD WIN (negative bias) in the ring ~[0.85,1.0]*viewDist, to
+    // cover real chunks that VS faded toward the fog/sky colour near the disc edge.
+    // But since R4f we patch chunkopaque so real chunks render OPAQUE to their edge
+    // -- there is no fog-fade left to cover -- so that win was obsolete and actively
+    // harmful: in that ring the coarse LOD drew OVER the real terrain (masking the
+    // real trees -> the clearing), and the bias zero-crossing at ~0.85*viewDist
+    // put LOD and real at equal depth -> z-fight shimmer. Always lose instead.
+    float topBias  = 1.0;
     float sideBias = 1.0;
     // 2-bit face-type field in flags bits 10-11: 0=bottom 1=NS 2=EW 3=top.
     uint faceType = (flags >> 10u) & 0x3u;
