@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R26 (fix real-edge clearing/z-fight: LOD no longer wins over real terrain in the ~0.85-1.0*viewDist ring -- obsolete since R4f opaque edge); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R27 (far-depth decouple prototype: lodFarDepthDecouple two-pass render, pushed near plane for far precision -- fixes km-scale z-fight); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)

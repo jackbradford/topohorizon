@@ -261,6 +261,36 @@ namespace TopoHorizon
         public float LodFractionalHeight { get; set; } = 1.0f;
 
         /// <summary>
+        /// M3 far-depth (R27): split the LOD render into a near 'seam' pass (engine
+        /// projection -- keeps the dither cross-fade + real-vs-LOD ordering) and a FAR
+        /// pass beyond the real edge that uses its own pushed-out near plane
+        /// (<see cref="LodFarNearPlane"/>) for far better depth precision. Fixes the
+        /// km-scale far-field z-fighting (thin LOD tree columns flickering/eaten
+        /// against the sky) that comes from sharing the engine's 0.1 m near plane.
+        /// The two passes meet at <see cref="LodFarDepthBoundaryFrac"/> * viewDist
+        /// (just past the real terrain, where nothing real competes). false = single
+        /// pass (pre-R27). Client-side, no rebuild.
+        /// </summary>
+        public bool LodFarDepthDecouple { get; set; } = false;
+
+        /// <summary>
+        /// M3 far-depth (R27): near-plane distance (blocks) for the FAR pass (see
+        /// <see cref="LodFarDepthDecouple"/>). Bigger = better far precision, but must
+        /// stay below the nearest far-pass geometry's along-axis depth or it clips at
+        /// screen edges; the far pass starts at ~viewDist, so a few hundred is safe.
+        /// 128 is ~1000x the precision of the engine's 0.1 m near plane.
+        /// </summary>
+        public float LodFarNearPlane { get; set; } = 128f;
+
+        /// <summary>
+        /// M3 far-depth (R27): where the near/seam pass hands off to the far pass, as
+        /// a fraction of view distance. Must be &gt;= 1.0 so the far (pushed-near) pass
+        /// stays strictly beyond the real terrain (which it can't depth-order against).
+        /// ~1.1 leaves a small margin past the loaded edge.
+        /// </summary>
+        public float LodFarDepthBoundaryFrac { get; set; } = 1.1f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

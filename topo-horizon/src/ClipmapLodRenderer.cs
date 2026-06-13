@@ -294,6 +294,19 @@ namespace TopoHorizon
             MultiplyMat4(clipMat, proj, mvMat.Values);
             ExtractFrustumPlanes(clipMat);
 
+            // R27 far-depth decouple: render the LOD in two passes -- a near 'seam'
+            // pass with the engine projection (keeps the dither + real-vs-LOD order)
+            // up to farBoundary, and a far pass beyond it with a pushed-out near plane
+            // (projFar) for far better depth precision (kills the km-scale z-fight).
+            // farBoundary sits just past the real edge so the far pass never has to
+            // depth-order against real terrain. Frustum side planes are FOV-only, so
+            // the near-pass frustum culls both passes fine.
+            bool decouple = config.LodFarDepthDecouple;
+            float farBoundary = decouple ? viewDist * Math.Max(1.0f, config.LodFarDepthBoundaryFrac) : 0f;
+            float[] projFar = decouple
+                ? SetNearFar(capi.Render.CurrentProjectionMatrix, config.LodFarNearPlane, config.LodFarPlaneBlocks)
+                : null;
+
             float dayBrightness = Math.Max(
                 capi.World?.Calendar?.DayLightStrength ?? 1f,
                 (capi.World?.Calendar?.MoonLightStrength ?? 0f) * 0.3f);
@@ -312,6 +325,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogDensity", capi.Render.FogDensity);
             shaderProg.Uniform("fogScale", Math.Max(0f, config.LodFogScale));
             shaderProg.Uniform("nearCutoff", nearCutoff);
+            shaderProg.Uniform("farCutoff", farBoundary);   // R27: near pass stops here (0 = off, single pass)
             shaderProg.Uniform("seaLevel", (float)(config.SeaLevelBlockOverride ?? 110));
             shaderProg.Uniform("waterCutoff",
                 config.LodCullUnderwaterInDisc ? viewDist * config.LodWaterCutoffFrac : 0f);
@@ -336,13 +350,32 @@ namespace TopoHorizon
                 drawn++;
             }
 
+            // R27 far pass: same tiles, pushed-near projection, only beyond farBoundary
+            // (shader nearCutoff = farBoundary). Better depth precision out there.
+            if (decouple && projFar != null)
+            {
+                shaderProg.UniformMatrix("projectionMatrix", projFar);
+                shaderProg.Uniform("nearCutoff", farBoundary);
+                shaderProg.Uniform("farCutoff", 0f);
+                foreach (var kv in tiles)
+                {
+                    var t = kv.Value;
+                    if (t.Ref == null) continue;
+                    if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) continue;
+                    capi.Render.RenderMesh(t.Ref);
+                    drawn++;
+                }
+            }
+
             // demo-lod overlay: draw the chosen-level nodes around the player ON TOP
             // of the real terrain (no near/water cull; pushed toward the camera so it
             // wins the depth test). World-anchored, so the meshes use the same
-            // origin/mvMat as the horizon.
+            // origin/mvMat as the horizon. Uses the near (engine) projection.
             if (demoActive && demoMeshes.Count > 0)
             {
+                shaderProg.UniformMatrix("projectionMatrix", proj);
                 shaderProg.Uniform("nearCutoff", 0f);
+                shaderProg.Uniform("farCutoff", 0f);
                 shaderProg.Uniform("waterCutoff", 0f);
                 shaderProg.Uniform("lodDepthPush", 0.0008f);
                 foreach (var mr in demoMeshes) if (mr != null) capi.Render.RenderMesh(mr);
@@ -656,6 +689,20 @@ namespace TopoHorizon
             var r = (float[])m.Clone();
             r[10] = -(newFar + n) / (newFar - n);
             r[14] = -2f * newFar * n / (newFar - n);
+            return r;
+        }
+
+        // Like ExtendFarPlane, but sets BOTH the near and far plane (keeping FOV/aspect
+        // in m[0]/m[5]). Used for the R27 far pass: a pushed-out near plane gives the
+        // distant LOD far better depth precision. Returns the input unchanged if it's
+        // not a standard perspective matrix or the values are invalid.
+        private static float[] SetNearFar(float[] m, float newNear, float newFar)
+        {
+            if (Math.Abs(m[11] + 1f) > 1e-3f || Math.Abs(m[15]) > 1e-3f) return m;
+            if (!(newNear > 0f) || !(newFar > newNear)) return m;
+            var r = (float[])m.Clone();
+            r[10] = -(newFar + newNear) / (newFar - newNear);
+            r[14] = -2f * newFar * newNear / (newFar - newNear);
             return r;
         }
 

@@ -1124,6 +1124,11 @@ uniform float fogMin;
 uniform float fogDensity;
 uniform float fogScale;
 uniform float nearCutoff;
+// R27 far-depth decouple: upper distance cutoff for the NEAR/seam pass. When the
+// two-pass split is on, the near pass (engine projection) discards beyond this so
+// the far pass (pushed-out near plane, better precision) takes over there. 0 = off
+// (single pass renders all distances). Pairs with nearCutoff as the lower bound.
+uniform float farCutoff;
 // Underwater cull: discard LOD fragments at/below sea level for
 // vXZDist < waterCutoff, so the transparent real water in the overlap ring
 // reveals the real full-res lakebed/water instead of the coarse LOD (which
@@ -1145,6 +1150,8 @@ void main() {
     // reach the fragment stage and get cut here, so the seam has no gap
     // and no overlap.
     if (vXZDist < nearCutoff) discard;
+    // R27: near/seam pass stops at farCutoff; the far pass renders beyond it.
+    if (farCutoff > 0.0 && vXZDist > farCutoff) discard;
     // Underwater cull: in the overlap ring the real (transparent) water covers the
     // LOD, so the LOD water tints it (the triangular overlap patches). Drop LOD
     // WATER COLUMNS there (vWaterCol, mesher bit 12) and let the real water/lakebed
