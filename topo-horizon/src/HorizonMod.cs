@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R28 (far-depth decouple via offscreen depth-FBO + depth-composite; lodFarDepthDecouple -- proper km-scale z-fight fix); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R29 (far-depth FBO: composite at a single backmost depth + lodFarDepthDebug; fixes far LOD missing from the engine-depth re-encode clamp); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)

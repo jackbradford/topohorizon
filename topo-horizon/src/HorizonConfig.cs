@@ -291,6 +291,15 @@ namespace TopoHorizon
         public float LodFarDepthBoundaryFrac { get; set; } = 1.1f;
 
         /// <summary>
+        /// M3 far-depth (R29) DEBUG: composite the far-LOD FBO with the depth test
+        /// OFF, so it paints over everything where it has coverage. If the far LOD
+        /// then appears (wrong occlusion, but visible), the FBO render is working and
+        /// any "missing" is a depth/composite issue; if it's still blank, the FBO far
+        /// pass itself is empty. Normal use: false.
+        /// </summary>
+        public bool LodFarDepthDebug { get; set; } = false;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

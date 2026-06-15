@@ -390,7 +390,7 @@ namespace TopoHorizon
                 }
                 shaderProg.Stop();
                 platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
-                CompositeFarFbo();
+                CompositeFarFbo(viewDist);
                 shaderProg.Use();   // re-bind the LOD shader for the demo pass below
             }
 
@@ -741,22 +741,17 @@ void main() {
 #version 330 core
 in vec2 uv;
 uniform sampler2D lodColor;
-uniform sampler2D lodDepth;
-uniform float nearE;   // engine (scene) near/far
-uniform float farE;
-uniform float nearL;   // far-pass pushed near/far
-uniform float farL;
+// The far LOD is ALWAYS behind every real chunk (it's the horizon past the real
+// edge), so it doesn't need per-fragment depth here -- its internal occlusion was
+// already resolved in the FBO. Draw it at one window-depth value just behind the
+// farthest near-pass geometry but in front of the sky; the hardware depth-test vs
+// the primary buffer then lets real terrain occlude it. Coverage = the FBO alpha.
+uniform float farLodDepth;
 out vec4 outColor;
 void main() {
-    float dl = texture(lodDepth, uv).r;
-    if (dl >= 0.999999) discard;            // cleared -> no far LOD at this pixel
     vec4 c = texture(lodColor, uv);
-    if (c.a < 0.01) discard;                // no coverage
-    // linear eye distance of the LOD fragment from its own (clean) projection
-    float distL = nearL * farL / (farL - dl * (farL - nearL));
-    // re-encode to engine-scale window depth; hardware LEQUAL test vs the primary
-    // depth buffer then makes real terrain occlude the far LOD correctly.
-    gl_FragDepth = clamp((farE / (farE - nearE)) * (1.0 - nearE / distL), 0.0, 1.0);
+    if (c.a < 0.5) discard;                 // no far LOD at this pixel (cleared)
+    gl_FragDepth = farLodDepth;
     outColor = vec4(c.rgb, 1.0);
 }
 ";
@@ -809,22 +804,28 @@ void main() {
             farFboW = farFboH = 0;
         }
 
-        // Composite the far-LOD FBO into the (now-bound) primary buffer.
-        private void CompositeFarFbo()
+        // Composite the far-LOD FBO into the (now-bound) primary buffer. The far LOD
+        // is drawn at a single window-depth just behind the farthest near-pass
+        // geometry (farBoundary) and in front of the sky, so the hardware depth-test
+        // lets real terrain occlude it. LodFarDepthDebug bypasses the depth test
+        // (paints the far LOD over everything where it has coverage) to confirm the
+        // FBO render itself is non-empty.
+        private void CompositeFarFbo(int viewDist)
         {
             var eng = capi.Render.CurrentProjectionMatrix;
-            float nearE = eng[14] / (eng[10] - 1f);
-            float farE = eng[14] / (eng[10] + 1f);
+            float nE = eng[14] / (eng[10] - 1f);
+            float fE = eng[14] / (eng[10] + 1f);
+            float refDist = viewDist * Math.Max(1f, config.LodFarDepthBoundaryFrac);
+            float dRef = (fE / (fE - nE)) * (1f - nE / refDist);   // window depth at farBoundary
+            float farLodDepth = Math.Min(0.999999f, dRef + (1f - dRef) * 0.5f);
+
             compositeProg.Use();
-            capi.Render.GLEnableDepthTest();
+            if (config.LodFarDepthDebug) capi.Render.GLDisableDepthTest();
+            else capi.Render.GLEnableDepthTest();
             capi.Render.GLDepthMask(true);
             capi.Render.GlToggleBlend(false);
             compositeProg.BindTexture2D("lodColor", farFbo.ColorTextureIds[0], 0);
-            compositeProg.BindTexture2D("lodDepth", farFbo.DepthTextureId, 1);
-            compositeProg.Uniform("nearE", nearE);
-            compositeProg.Uniform("farE", farE);
-            compositeProg.Uniform("nearL", config.LodFarNearPlane);
-            compositeProg.Uniform("farL", config.LodFarPlaneBlocks);
+            compositeProg.Uniform("farLodDepth", farLodDepth);
             capi.Render.RenderMesh(screenQuad);
             compositeProg.Stop();
         }
