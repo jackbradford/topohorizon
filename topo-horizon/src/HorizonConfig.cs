@@ -319,6 +319,20 @@ namespace TopoHorizon
         public string LodSnowColorHex { get; set; } = "F2F6FB";
 
         /// <summary>
+        /// M3 (R33) snow auto-mode: when true (default), the snowline tracks the live
+        /// world climate -- it's recomputed as the altitude where the season/day
+        /// temperature crosses <see cref="LodSnowTempThreshold"/>, so snow follows the
+        /// seasons with no fiddling (and vanishes in warm seasons). Any manual
+        /// `.topohorizon snow line` switches to manual; `.topohorizon snow auto`
+        /// returns to automatic.
+        /// </summary>
+        public bool LodSnowAuto { get; set; } = true;
+
+        /// <summary>R33 snow auto-mode: temperature (deg C) at/below which the LOD is
+        /// considered snowy. Tune so the LOD snowline matches the real terrain's.</summary>
+        public float LodSnowTempThreshold { get; set; } = 1.0f;
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

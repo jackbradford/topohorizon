@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R32 (LOD snow-whitening + .topohorizon snow controls); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R33 (snow auto-tracks the live climate; .topohorizon snow auto/threshold); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -319,6 +319,15 @@ namespace TopoHorizon
                     .EndSubCommand()
                     .BeginSubCommand("off")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetSnowStrength(0f)))
+                    .EndSubCommand()
+                    .BeginSubCommand("auto")
+                    .WithDescription("Snowline auto-tracks the live climate/season")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetSnowAuto()))
+                    .EndSubCommand()
+                    .BeginSubCommand("threshold")
+                    .WithDescription("Auto-mode snow temperature (deg C); tune to match the real snowline")
+                    .WithArgs(api.ChatCommands.Parsers.Double("celsius"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowThreshold((float)(double)a[0])))
                     .EndSubCommand()
                     .BeginSubCommand("strength")
                     .WithArgs(api.ChatCommands.Parsers.Double("value"))

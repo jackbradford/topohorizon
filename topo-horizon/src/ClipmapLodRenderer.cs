@@ -125,6 +125,10 @@ namespace TopoHorizon
         // --- R32 snow-whitening (live-tunable via `.topohorizon snow ...`) ---
         private float snowStrength, snowLine, snowBand;
         private float snowR, snowG, snowB;
+        // R33 auto-mode: snowline tracks the live climate (recomputed periodically).
+        private bool snowAuto;
+        private float snowTempThreshold;
+        private long lastAutoSnowFrame = long.MinValue;
 
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
@@ -141,6 +145,8 @@ namespace TopoHorizon
             snowStrength = Math.Clamp(config.LodSnowStrength, 0f, 1f);
             snowLine = config.LodSnowLine;
             snowBand = Math.Max(1f, config.LodSnowBand);
+            snowAuto = config.LodSnowAuto;
+            snowTempThreshold = config.LodSnowTempThreshold;
             SetSnowColorRgb(ParseHexColor(config.LodSnowColorHex) is int sc && sc >= 0 ? sc : 0xF2F6FB);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
@@ -209,6 +215,13 @@ namespace TopoHorizon
             int pcz = (int)Math.Floor(entity.CameraPos.Z / 32.0);
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
             if (!colorsWarmed) WarmColors(entity.Pos.AsBlockPos);
+
+            // R33: auto snow follows the live climate -- recompute the snowline ~1x/sec.
+            if (snowAuto && frameCounter - lastAutoSnowFrame >= 60)
+            {
+                UpdateAutoSnow(entity);
+                lastAutoSnowFrame = frameCounter;
+            }
 
             // Drain completed node meshes from the workers.
             while (doneQueue.TryDequeue(out var d))
@@ -985,10 +998,38 @@ void main() {
                 ? $"Real-terrain<->LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
                 : "Real-terrain<->LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
 
-        // --- R32 snow-whitening live controls (uniforms pushed each frame, no reload) ---
+        // --- R32/R33 snow-whitening live controls (uniforms pushed each frame, no reload) ---
         public string SetSnowStrength(float v) { snowStrength = Math.Clamp(v, 0f, 1f); return SnowStatus(); }
-        public string SetSnowLine(float y) { snowLine = y; return SnowStatus(); }
+        public string SetSnowLine(float y) { snowLine = y; snowAuto = false; return SnowStatus(); }  // manual snowline
         public string SetSnowBand(float b) { snowBand = Math.Max(1f, b); return SnowStatus(); }
+        public string SetSnowAuto() { snowAuto = true; lastAutoSnowFrame = long.MinValue; return SnowStatus(); }  // recompute next frame
+        public string SetSnowThreshold(float c) { snowTempThreshold = c; lastAutoSnowFrame = long.MinValue; return SnowStatus(); }
+
+        // R33: recompute the snowline from the live climate -- the altitude where the
+        // current (season/day) temperature crosses the snow threshold. Two climate
+        // samples give the altitude lapse; no gradient -> snow all-or-nothing by the
+        // sea-level temperature. Same temperature signal that drives the real snow.
+        private void UpdateAutoSnow(EntityPlayer entity)
+        {
+            try
+            {
+                var ba = capi.World?.BlockAccessor;
+                if (ba == null) return;
+                int seaLevel = config.SeaLevelBlockOverride ?? capi.World?.SeaLevel ?? 110;
+                int px = (int)entity.Pos.X, pz = (int)entity.Pos.Z;
+                var cSea = ba.GetClimateAt(new BlockPos(px, seaLevel, pz), EnumGetClimateMode.NowValues);
+                if (cSea == null) return;
+                var cHi = ba.GetClimateAt(new BlockPos(px, seaLevel + 256, pz), EnumGetClimateMode.NowValues);
+                float tSea = cSea.Temperature;
+                float tHi = cHi?.Temperature ?? tSea;
+                float lapse = (tHi - tSea) / 256f;     // deg C per block (negative as it cools with height)
+                if (lapse < -1e-4f)
+                    snowLine = seaLevel + (snowTempThreshold - tSea) / lapse;   // altitude where temp == threshold
+                else
+                    snowLine = (tSea <= snowTempThreshold) ? (seaLevel - 64f) : 100000f;  // flat: all or nothing
+            }
+            catch { }
+        }
         public string SetSnowColor(string hex)
         {
             int c = ParseHexColor(hex);
@@ -1005,9 +1046,12 @@ void main() {
         public string SnowStatus()
         {
             int hex = ((int)(snowR * 255) << 16) | ((int)(snowG * 255) << 8) | (int)(snowB * 255);
-            return $"LOD snow: {(snowStrength > 0f ? "ON" : "OFF")} strength={snowStrength:0.##}, "
-                 + $"snowline Y={snowLine:0}, band={snowBand:0}m, colour #{hex:X6}. "
-                 + "(snow <on|off|strength v|line Y|band m|color hex>)";
+            string lineDesc = snowAuto
+                ? $"AUTO snowline (climate, threshold {snowTempThreshold:0.#}C) -> Y={snowLine:0}"
+                : $"MANUAL snowline Y={snowLine:0}";
+            return $"LOD snow: {(snowStrength > 0f ? "ON" : "OFF")} strength={snowStrength:0.##}, {lineDesc}, "
+                 + $"band={snowBand:0}m, colour #{hex:X6}. "
+                 + "(snow <on|off|auto|strength v|line Y|band m|threshold C|color hex>)";
         }
 
         // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded
