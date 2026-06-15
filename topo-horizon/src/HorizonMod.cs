@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R31 (seam dither OFF by default + seamdither reports its state); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R32 (LOD snow-whitening + .topohorizon snow controls); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -310,6 +310,32 @@ namespace TopoHorizon
                 .BeginSubCommand("seamdither")
                 .WithDescription("Toggle the real-terrain<->LOD seam dither cross-fade (debug; off = hard edge)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamDither()))
+                .EndSubCommand()
+                .BeginSubCommand("snow")
+                .WithDescription("LOD snow-whitening: bare=status; on; off; strength <0..1>; line <Y>; band <blocks>; color <hex>")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SnowStatus()))
+                    .BeginSubCommand("on")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetSnowStrength(1f)))
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetSnowStrength(0f)))
+                    .EndSubCommand()
+                    .BeginSubCommand("strength")
+                    .WithArgs(api.ChatCommands.Parsers.Double("value"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowStrength((float)(double)a[0])))
+                    .EndSubCommand()
+                    .BeginSubCommand("line")
+                    .WithArgs(api.ChatCommands.Parsers.Int("y"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowLine((int)a[0])))
+                    .EndSubCommand()
+                    .BeginSubCommand("band")
+                    .WithArgs(api.ChatCommands.Parsers.Int("blocks"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowBand((int)a[0])))
+                    .EndSubCommand()
+                    .BeginSubCommand("color")
+                    .WithArgs(api.ChatCommands.Parsers.Word("hex"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowColor((string)a[0])))
+                    .EndSubCommand()
                 .EndSubCommand();
         }
 

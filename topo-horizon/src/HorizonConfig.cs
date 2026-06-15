@@ -300,6 +300,25 @@ namespace TopoHorizon
         public bool LodFarDepthDebug { get; set; } = false;
 
         /// <summary>
+        /// M3 (R32) snow-whitening: blend the LOD toward <see cref="LodSnowColorHex"/>
+        /// above <see cref="LodSnowLine"/> so the distant horizon reads snowy in
+        /// winter (VS snow is a render overlay the LOD's baked colours don't capture).
+        /// Strength 0..1; 0 = off. Tunable live via `.topohorizon snow ...`.
+        /// </summary>
+        public float LodSnowStrength { get; set; } = 1.0f;
+
+        /// <summary>R32 snow: world Y where snow begins; ramps to full over
+        /// <see cref="LodSnowBand"/> blocks above it. Tune to the climate/season.</summary>
+        public float LodSnowLine { get; set; } = 90f;
+
+        /// <summary>R32 snow: ramp width (blocks) from no snow at <see cref="LodSnowLine"/>
+        /// to full snow above it.</summary>
+        public float LodSnowBand { get; set; } = 25f;
+
+        /// <summary>R32 snow: snow tint (hex RGB).</summary>
+        public string LodSnowColorHex { get; set; } = "F2F6FB";
+
+        /// <summary>
         /// M3/P4c: patch VS's own <c>chunkopaque</c> vertex shader at load to
         /// disable the engine's distance fade-out of real chunks at the edge of
         /// the loaded area. VS fades real terrain to transparent over ~80–85% of

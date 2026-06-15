@@ -1143,6 +1143,13 @@ uniform float waterCutoff;
 // is shading or actual height-step geometry).
 uniform float hideSides;
 uniform float flatShade;
+// R32 snow-whitening: blend the LOD toward snowColor above snowLine (ramp over
+// snowBand), mostly on top faces, never on water. snowStrength 0 = off. Driven by
+// uniforms so the admin can tune/disable it live (no shader reload).
+uniform float snowStrength;
+uniform float snowLine;
+uniform float snowBand;
+uniform vec3 snowColor;
 out vec4 outColor;
 void main() {
     // M2.6e: trim the LOD ring exactly at the real-chunk disc edge. The
@@ -1176,6 +1183,15 @@ void main() {
     // factor into vColor at mesh time.
     float undark = mix(1.0, 1.0 / vShadeFactor, flatShade);
     litRgb *= undark;
+    // R32 snow-whitening: snow settles above the snowline, mostly on top faces,
+    // never on water. Blend toward snowColor*lit so it dims with day/night like the
+    // terrain. vWorldY is the fragment's absolute world height.
+    if (snowStrength > 0.0) {
+        float snowT = snowStrength * smoothstep(snowLine, snowLine + snowBand, vWorldY);
+        snowT *= mix(0.3, 1.0, vIsTop);    // sides catch less snow than tops
+        snowT *= (1.0 - vWaterCol);        // no snow on water columns
+        litRgb = mix(litRgb, snowColor * lit, clamp(snowT, 0.0, 1.0));
+    }
     // VS's getFogLevel: distance-fog clamped at 250 blocks (asymptote past
     // that), plus a flat fogMin offset.
     float clampedDepth = min(250.0, vDepth);

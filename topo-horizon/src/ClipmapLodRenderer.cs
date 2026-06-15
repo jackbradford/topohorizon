@@ -122,6 +122,10 @@ namespace TopoHorizon
         private MeshRef screenQuad;
         private static readonly float[] ClearTransparent = { 0f, 0f, 0f, 0f };
 
+        // --- R32 snow-whitening (live-tunable via `.topohorizon snow ...`) ---
+        private float snowStrength, snowLine, snowBand;
+        private float snowR, snowG, snowB;
+
         public double RenderOrder => 0.34;
         public int RenderRange => 9999;
 
@@ -134,6 +138,10 @@ namespace TopoHorizon
             this.maxLevel = Math.Max(1, maxLevel);
             this.ringWidthNodes = Math.Max(2, ringWidthNodes);
             waterColorOverride = ParseHexColor(config.LodWaterColorHex);
+            snowStrength = Math.Clamp(config.LodSnowStrength, 0f, 1f);
+            snowLine = config.LodSnowLine;
+            snowBand = Math.Max(1f, config.LodSnowBand);
+            SetSnowColorRgb(ParseHexColor(config.LodSnowColorHex) is int sc && sc >= 0 ? sc : 0xF2F6FB);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
             StartWorkers();
@@ -352,6 +360,10 @@ namespace TopoHorizon
             shaderProg.Uniform("flatShade", 0.0f);
             shaderProg.Uniform("realOverLod", 0.0f);
             shaderProg.Uniform("lodDepthPush", 0.0f);   // demo-lod only; 0 for the horizon
+            shaderProg.Uniform("snowStrength", snowStrength);   // R32 snow (persists for the far/demo passes too)
+            shaderProg.Uniform("snowLine", snowLine);
+            shaderProg.Uniform("snowBand", snowBand);
+            shaderProg.Uniform("snowColor", new Vec3f(snowR, snowG, snowB));
 
             int drawn = 0, culled = 0;
             foreach (var kv in tiles)
@@ -972,6 +984,31 @@ void main() {
             => seamDitherOn
                 ? $"Real-terrain<->LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
                 : "Real-terrain<->LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
+
+        // --- R32 snow-whitening live controls (uniforms pushed each frame, no reload) ---
+        public string SetSnowStrength(float v) { snowStrength = Math.Clamp(v, 0f, 1f); return SnowStatus(); }
+        public string SetSnowLine(float y) { snowLine = y; return SnowStatus(); }
+        public string SetSnowBand(float b) { snowBand = Math.Max(1f, b); return SnowStatus(); }
+        public string SetSnowColor(string hex)
+        {
+            int c = ParseHexColor(hex);
+            if (c < 0) return "Bad colour; use hex RGB like F2F6FB. " + SnowStatus();
+            SetSnowColorRgb(c);
+            return SnowStatus();
+        }
+        private void SetSnowColorRgb(int rgb)
+        {
+            snowR = ((rgb >> 16) & 0xFF) / 255f;
+            snowG = ((rgb >> 8) & 0xFF) / 255f;
+            snowB = (rgb & 0xFF) / 255f;
+        }
+        public string SnowStatus()
+        {
+            int hex = ((int)(snowR * 255) << 16) | ((int)(snowG * 255) << 8) | (int)(snowB * 255);
+            return $"LOD snow: {(snowStrength > 0f ? "ON" : "OFF")} strength={snowStrength:0.##}, "
+                 + $"snowline Y={snowLine:0}, band={snowBand:0}m, colour #{hex:X6}. "
+                 + "(snow <on|off|strength v|line Y|band m|color hex>)";
+        }
 
         // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded
         // disc: as opaque real terrain nears its true radial edge it stochastically
