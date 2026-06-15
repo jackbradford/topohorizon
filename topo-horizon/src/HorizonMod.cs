@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R29 (far-depth FBO: composite at a single backmost depth + lodFarDepthDebug; fixes far LOD missing from the engine-depth re-encode clamp); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R30 (debug: .topohorizon seamdither toggles the real-terrain<->LOD seam dither); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -306,6 +306,10 @@ namespace TopoHorizon
                 .WithArgs(api.ChatCommands.Parsers.Int("level"), api.ChatCommands.Parsers.OptionalInt("radius", 3))
                 .HandleWith(args =>
                     TextCommandResult.Success(clipmapRenderer.SetDemoLod((int)args[0], (int)args[1])))
+                .EndSubCommand()
+                .BeginSubCommand("seamdither")
+                .WithDescription("Toggle the real-terrain<->LOD seam dither cross-fade (debug; off = hard edge)")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamDither()))
                 .EndSubCommand();
         }
 
