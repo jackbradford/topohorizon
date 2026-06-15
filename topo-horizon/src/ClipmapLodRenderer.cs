@@ -954,19 +954,24 @@ void main() {
         private bool edgeFadePatched;
         private int edgeFadePatchTries;
         private const int EdgeFadePatchMaxTries = 600; // ~10 s @60fps before giving up
-        private bool dbgDitherOff;   // debug: force the real<->LOD seam dither off (hard edge)
+        // Real-terrain<->LOD seam dither (the chunkopaque cross-fade over the outer
+        // LodEdgeFadeBlocks). Default OFF -> a hard opaque edge at the loaded-chunk
+        // boundary (the LOD still renders behind it); toggle with `.topohorizon
+        // seamdither`. (rgba.a=1.0 / no engine fog-fade still applies either way.)
+        private bool seamDitherOn;   // default false = dither off
 
-        // Debug: toggle the real-terrain<->LOD seam dither (the chunkopaque cross-fade
-        // over the outer LodEdgeFadeBlocks). OFF = a hard opaque edge at the loaded
-        // chunk boundary (the LOD still renders behind it). Reloads engine shaders so
-        // the edge-fade patch re-applies from stock with the new setting.
         public string ToggleSeamDither()
         {
-            dbgDitherOff = !dbgDitherOff;
+            seamDitherOn = !seamDitherOn;
             capi.Shader.ReloadShaders();
-            edgeFadePatched = false;   // re-patch next frame (band = dbgDitherOff ? 0 : LodEdgeFadeBlocks)
-            return "real-terrain<->LOD seam dither " + (dbgDitherOff ? "OFF (hard edge)" : "ON") + " -- shaders reloaded";
+            edgeFadePatched = false;   // re-patch next frame (band = seamDitherOn ? LodEdgeFadeBlocks : 0)
+            return SeamDitherStatus() + " -- shaders reloaded.";
         }
+
+        private string SeamDitherStatus()
+            => seamDitherOn
+                ? $"Real-terrain<->LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
+                : "Real-terrain<->LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
 
         // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded
         // disc: as opaque real terrain nears its true radial edge it stochastically
@@ -1005,7 +1010,7 @@ void main() {
                     return;
                 }
 
-                float band = dbgDitherOff ? 0f : config.LodEdgeFadeBlocks;
+                float band = seamDitherOn ? config.LodEdgeFadeBlocks : 0f;
                 string fogScale = Math.Max(0f, config.LodFogScale)
                     .ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture);
 
