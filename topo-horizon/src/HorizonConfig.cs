@@ -214,16 +214,19 @@ namespace TopoHorizon
         /// Blend of the aerial model over the legacy flat-fog path (0..1).
         /// 1 = pure aerial, 0 = exactly the old flat fog (bit-identical). The
         /// live on/off toggle drives the uniform between this value and 0.
+        /// Tuned in-game to 0.2 -- a subtle blue veil layered over the flat fog
+        /// rather than a full replacement (full strength read as too heavy).
         /// </summary>
-        public float LodAerialStrength { get; set; } = 1.0f;
+        public float LodAerialStrength { get; set; } = 0.2f;
 
         /// <summary>
-        /// Optical density per block (overall haze strength). At the default
-        /// 0.0001 the blue channel reaches optical depth ~1 (transmittance ~0.37)
-        /// at ~10 km and ~1.4 at 14 km -- strong blue shift, terrain still
-        /// readable. Larger = hazier sooner.
+        /// Optical density per block (overall haze strength). At the tuned
+        /// 0.0006 the blue channel reaches optical depth ~1 (transmittance ~0.37)
+        /// at ~1.7 km, so the blue shift ramps in much closer; paired with the
+        /// low 0.2 strength it reads as a gentle, near-field-graduated veil.
+        /// Larger = hazier sooner.
         /// </summary>
-        public float LodAerialDensity { get; set; } = 0.0001f;
+        public float LodAerialDensity { get; set; } = 0.0006f;
 
         /// <summary>
         /// Per-channel extinction ratio (R,G,B). Default is the Rayleigh
@@ -235,11 +238,11 @@ namespace TopoHorizon
 
         /// <summary>
         /// How far the inscattered airlight colour is pushed from the engine
-        /// FogColor toward sky-blue (0..1). Kept small (0.15) so the far horizon
-        /// still matches the real sky; the graduated blue shift itself comes from
-        /// the per-channel extinction, not from this tint.
+        /// FogColor toward sky-blue (0..1). Tuned to 0.25 for a slightly more
+        /// noticeable blue cast; the graduated blue shift itself still comes
+        /// mostly from the per-channel extinction, not from this tint.
         /// </summary>
-        public float LodAerialTint { get; set; } = 0.15f;
+        public float LodAerialTint { get; set; } = 0.25f;
 
         /// <summary>
         /// Exponential air-density falloff per block of altitude (haze pools low,

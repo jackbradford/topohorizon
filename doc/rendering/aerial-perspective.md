@@ -91,10 +91,10 @@ distance (correct — distant snow really does go blue).
 | Param (`config` / command)        | Default            | Why |
 |-----------------------------------|--------------------|-----|
 | `LodAerialPerspective` / on,off   | `true`             | feature on by default |
-| `LodAerialStrength` / `strength`  | `1.0`              | full aerial over flat fog (0 = legacy) |
-| `LodAerialDensity` / `density`    | `0.0001` /block    | blue optical depth ~1 (T~0.37) at ~10 km, ~1.4 at 14 km |
+| `LodAerialStrength` / `strength`  | `0.2`              | subtle blue veil layered over the flat fog (1 = full, 0 = legacy). In-game-tuned |
+| `LodAerialDensity` / `density`    | `0.0006` /block    | blue optical depth ~1 (T~0.37) at ~1.7 km, so the shift ramps in near-field. In-game-tuned |
 | `LodAerialBeta`                   | `[0.23,0.45,1.0]`  | Rayleigh `lambda^-4` ratio (650/550/450 nm), blue=1 |
-| `LodAerialTint` / `tint`          | `0.15`             | mild blue nudge; far horizon still matches sky |
+| `LodAerialTint` / `tint`          | `0.25`             | blue nudge of the airlight; far horizon still ~matches sky. In-game-tuned |
 | `LodAerialHeightFalloff`/`height` | `0.00083` (1/1200) | aerosol scale height; summits poke through. 0 = uniform |
 | `LodAerialBaseY`                  | `null` -> sea level| altitude of full density |
 
@@ -129,8 +129,10 @@ construction, so there's no visible colour discontinuity.
 
 ## Tuning notes
 
-- **Too blue / too far-looking** -> lower `density` (e.g. `0.00006`) or `tint`.
-- **Not enough depth** -> raise `density` (e.g. `0.00015`).
+- **Too blue / too far-looking** -> lower `strength` (e.g. `0.1`), `density`, or
+  `tint`.
+- **Not enough depth** -> raise `strength` (toward `1`) or `density` (e.g.
+  `0.001`).
 - **Want flat valleys to clear but keep peaks crisp** -> raise `height` falloff.
 - **Faint terrain/sky edge at the horizon** -> lower `tint` toward `0` (airlight
   then matches `FogColor` exactly).

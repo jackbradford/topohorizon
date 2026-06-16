@@ -342,12 +342,12 @@ summits poke through). **On by default.** See
 - **`.topohorizon aerial`** — print status (strength, density, beta, tint,
   height falloff, base Y).
 - **`on`** / **`off`** — enable / disable the tint (back to flat fog).
-- **`strength <0..1>`** — blend of the aerial model over flat fog (0 also turns
-  it off).
+- **`strength <0..1>`** — blend of the aerial model over flat fog (default
+  `0.2` = a subtle veil; 0 also turns it off).
 - **`density <v>`** — optical density per block (overall haze strength; default
-  `0.0001`, ≈ blue 1/e at 10 km).
+  `0.0006`, ≈ blue 1/e at ~1.7 km).
 - **`tint <0..1>`** — blue nudge of the airlight away from the engine fog colour
-  (default `0.15`; the graduated shift itself comes from the per-channel
+  (default `0.25`; the graduated shift itself comes from the per-channel
   extinction, not this).
 - **`height <falloff>`** — air-density falloff per block of altitude (haze pools
   low; `0` = uniform density).

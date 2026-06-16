@@ -85,12 +85,12 @@
 
   // Blend of the aerial model over the flat-fog path (0..1). 1 = pure aerial,
   // 0 = exactly the old flat fog. The on/off toggle drives this between the
-  // configured value and 0.
-  "lodAerialStrength": 1.0,
+  // configured value and 0. Tuned to 0.2 = a subtle blue veil over the fog.
+  "lodAerialStrength": 0.2,
 
-  // Optical density per block (overall haze strength). At 0.0001 the blue
-  // channel reaches transmittance ~0.37 at ~10 km. Larger = hazier sooner.
-  "lodAerialDensity": 0.0001,
+  // Optical density per block (overall haze strength). At 0.0006 the blue
+  // channel reaches transmittance ~0.37 at ~1.7 km. Larger = hazier sooner.
+  "lodAerialDensity": 0.0006,
 
   // Per-channel extinction ratio [R, G, B]. Default is the Rayleigh lambda^-4
   // ratio (blue scattered ~4.3x more than red) -- this is what makes distant
@@ -98,8 +98,8 @@
   "lodAerialBeta": [ 0.23, 0.45, 1.0 ],
 
   // Blue nudge of the airlight colour away from the engine fog colour (0..1).
-  // Kept small so the far horizon still matches the real sky.
-  "lodAerialTint": 0.15,
+  // 0.25 = a slightly more noticeable blue cast; the far horizon still ~matches sky.
+  "lodAerialTint": 0.25,
 
   // Air-density falloff per block of altitude (haze pools low, summits poke
   // through). 1/1200 ~= aerosol scale height. 0 = uniform density.
