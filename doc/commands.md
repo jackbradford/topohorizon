@@ -15,6 +15,9 @@ the engine dispatches on the prefix, so they never collide.
 `/frustumtest` is a top-level client command kept from the M1 era (see end
 of this doc).
 
+Camera **zoom** is on hotkeys, not chat commands — `L` toggles, `[` / `]`
+adjust. See [Hotkeys (camera zoom)](#hotkeys-camera-zoom) below.
+
 ---
 
 ## Server commands (`/topohorizon`)
@@ -149,11 +152,54 @@ Typical workflow on an existing world:
    (the actually missing data; hours).
 3. Wait for `m2store`'s `peek queue: 0 candidates pending` then restart.
 
+### `/topohorizon emitall <chunks>`
+
+M2.8 experiment. Emit LOD chunks for every chunk within `<chunks>` Chebyshev
+radius **regardless of the real-chunk disc** — so LOD streams inside the disc
+too, where real chunks also render. `0` restores normal disc-cull behaviour.
+Pair with `.topohorizon dbg realover on` on the client to keep real chunks
+rendering over the LOD (LOD shows only in the gaps). Sets `LodTestEmitAllRadius`.
+
+### `/topohorizon fillbase <radius>`
+
+M3/P3. Load every **pre-generated** chunk within `<radius>` from the savegame
+(NOT worldgen) and extract its detail-0 into the column store, so `buildpyramid`
+has a complete level-0 base. Run as the sole activity; progress logs every 5 s.
+(Worldgen peeking is `pregen`'s job; this only reads chunks the world already
+has on disk.)
+
+### `/topohorizon buildpyramid <radius>`
+
+M3/P3. Fold the clipmap node pyramid (levels 1..`LodMaxNodeLevel`) from detail-0
+within `<radius>` chunks of the caller. Run `fillbase` first if the level-0 base
+is sparse. Runs in the background; progress in the log. This is what populates
+the `nodes/` files the clipmap renderer reads.
+
+### `/topohorizon recompress`
+
+M3 size fix / one-time migration. Rewrite every detail-0 column region file
+through the compressed codec (lossless, ~2.5–3× smaller). Run with the server
+idle, before `buildpyramid`. Background; progress in the log.
+
+### `/topohorizon m2fold`
+
+M3 test. Fold the 4 loaded chunks of the caller's level-1 node and report the
+resulting node — validates the stitch + fold path in-game.
+
 ---
 
 ## Client commands (`.topohorizon`)
 
 No privilege check. Type with a `.` prefix in chat.
+
+**Which client commands exist depends on `DataSource`** — each renderer
+registers its own command tree, so they're mutually exclusive:
+
+- **`voxel`** → `vstat`, `inspect`, `dbg`, `cache`.
+- **`clipmap`** → `.clipstat` and `.topohorizon demo-lod / seamdither /
+  seamcomposite / snow` (the "Clipmap-mode" group below). This is what portland2
+  runs.
+- **`summaries`** → `/frustumtest` (legacy, top-level, at the end).
 
 ### `.topohorizon vstat`
 
@@ -218,6 +264,73 @@ What to flag: missing top faces, vertical walls at chunk boundaries,
 empty chunks, wrong colors. See the M2.7-inspect commit for the
 expected-vs-broken visual list.
 
+### `.topohorizon dbg sides on|off`
+### `.topohorizon dbg over on|off`
+### `.topohorizon dbg flat on|off`
+### `.topohorizon dbg realover on|off`
+### `.topohorizon dbg status`
+
+M2.8 voxel-renderer debug visualisation toggles (`DataSource=voxel`). Each
+isolates one rendering cause; `status` prints the current state of all four.
+
+- **`sides`** — hide the side/bottom faces of LOD columns (tests whether an
+  artifact comes from side geometry vs. the height steps).
+- **`over`** — force LOD to win the depth test everywhere (LOD covers real
+  chunks).
+- **`flat`** — un-darken side/bottom faces so every face renders at top-face
+  brightness (tests whether a "webby" look is the directional shading vs. the
+  geometry).
+- **`realover`** — force LOD to a positive depth bias so **real** chunks win the
+  depth test (pairs with the server's `emitall`: LOD shows only where real
+  chunks don't cover).
+
+### `.topohorizon cache stats`
+### `.topohorizon cache clear`
+
+M2.9 client LOD disk-cache controls (`DataSource=voxel`).
+
+- **`stats`** — print the client's on-disk LOD cache stats.
+- **`clear`** — delete the on-disk LOD cache (purges stale `emitall` data;
+  rejoin to fully clear resident chunks too).
+
+### `.clipstat` *(clipmap-mode, top-level)*
+
+Clipmap LOD renderer stats (`DataSource=clipmap`) — the clipmap equivalent of
+`vstat`. Top-level command with its own prefix, not under `.topohorizon`.
+
+### `.topohorizon demo-lod <level> [radius=3]`
+
+Clipmap-mode. Render the area under you as an LOD at quadtree `level`, for
+`radius` nodes around you, drawn on top of the real terrain so you can inspect
+how a patch looks at that level up close. `level < 0` clears it. E.g.
+`.topohorizon demo-lod 2 5`.
+
+### `.topohorizon seamdither`
+
+Clipmap-mode. Toggle the real-terrain↔LOD seam **dither cross-fade** (off = a
+hard edge at the disc boundary). Debug toggle for the seam-blend approach.
+
+### `.topohorizon seamcomposite`
+
+Clipmap-mode. Toggle the R34 **unified seam depth-composite** (render the whole
+LOD into a depth-FBO, then composite with a per-fragment depth re-encode). See
+`doc/rendering/seam-composite-plan.md`.
+
+### `.topohorizon snow ...`
+
+Clipmap-mode. LOD snow-whitening controls — VS snow is a render overlay the
+LOD's baked colours don't capture, so the horizon is whitened separately.
+
+- **`.topohorizon snow`** — print status (line, band, strength, auto/manual).
+- **`on`** / **`off`** — full strength / off.
+- **`auto`** — snowline auto-tracks the live climate/season.
+- **`threshold <°C>`** — auto-mode snow temperature; tune to match the real
+  snowline.
+- **`strength <0..1>`** — whitening strength.
+- **`line <Y>`** — manual snowline (world Y); switches off auto.
+- **`band <blocks>`** — ramp width from no-snow to full above the line.
+- **`color <hex>`** — snow tint (hex RGB).
+
 ### `/frustumtest` (legacy client command, top-level)
 
 M1 / `summaries` renderer only. Runs one snapshot of the LOD tile frustum
@@ -225,6 +338,40 @@ test in the next render frame: per-plane signed distances for a probe point
 100 blocks in front of the camera, total tile count, frustum-culled count,
 near-disc-culled count, and drawn count. Output goes to the chat UI and
 `client-chat.log`. Not relevant when `DataSource=voxel`.
+
+---
+
+## Hotkeys (camera zoom)
+
+The spyglass zoom is bound to **hotkeys**, not chat commands. All three are
+registered through VS's hotkey system, so they appear in **Settings > Controls**
+and are rebindable. Defaults:
+
+| Key | Action |
+| --- | --- |
+| **`L`** | Toggle zoom on/off |
+| **`[`** | Zoom out (wider FOV) — only while zoom is on |
+| **`]`** | Zoom in (narrower FOV) — only while zoom is on |
+
+Behaviour:
+
+- Works by driving VS's `fieldOfView` client setting — no heightmap or LOD data
+  needed, so the keys are live regardless of `DataSource`.
+- While on, FOV is clamped between **1°** (most zoomed; `zoomMaxFovDegrees`) and
+  **~95% of your normal FOV** (least zoomed; `round(baseFov * zoomMinFovFactor)`).
+  Each `[` / `]` press steps proportionally (`zoomStepFactor`, ~15%), so the steps
+  shrink as you zoom in.
+- Movement and mouse-look are unaffected — only a projection parameter changes,
+  no input is captured.
+- Enable/disable print status to **chat and `client-main.log`** (e.g.
+  `[TopoHorizon] Zoom ON — FOV 67° (base 70°)`); `[` / `]` log only.
+- Your FOV is captured on enable and restored on disable, world-exit, and mod
+  dispose, so the saved setting never sticks at a zoom value.
+
+Config (client `topohorizon.json`): `zoomFeatureEnabled` (default true),
+`zoomMinFovFactor` (0.95), `zoomMaxFovDegrees` (1), `zoomStepFactor` (0.15),
+`zoomRememberLevel` (true). Implemented in `topo-horizon/src/CameraZoomMod.cs`;
+see `doc/rendering/distant-peak-height-illusion.md` for why it exists.
 
 ---
 
@@ -265,6 +412,8 @@ have to re-derive:
   (dead end — see the postscript for why).
 - `doc/notes.missing-terrain.md` — the structural cuboid-vs-continuous
   problem behind the visible "vertical cliff" at the LOD seam.
+- `doc/rendering/distant-peak-height-illusion.md` — why distant peaks look
+  squashed/too-far (not a bug) and the camera-zoom remediation.
 - `doc/notes.lag-and-close-lod.md` — heap-K O(N) lag on long walks +
   LOD-on-top-of-real artifact at close range; option matrices and
   combined recommendation for the M2.9 round.
