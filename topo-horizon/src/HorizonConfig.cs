@@ -583,6 +583,44 @@ namespace TopoHorizon
         /// `.topohorizon dbg realover on/off`.</summary>
         public bool LodDbgRealOverLod { get; set; } = false;
 
+        // --- Camera zoom (spyglass-style FOV zoom; client-side) --------------
+
+        /// <summary>
+        /// Register the camera-zoom hotkeys (L toggle, [ out, ] in). The zoom works
+        /// by driving VS's fieldOfView setting, so it needs no heightmap and no LOD
+        /// data -- it loads independently of DataSource (see CameraZoomMod).
+        /// false = don't register the keys at all.
+        /// </summary>
+        public bool ZoomFeatureEnabled { get; set; } = true;
+
+        /// <summary>
+        /// Least-zoomed FOV as a fraction of your normal FOV setting. When zoom is
+        /// on, the widest it goes is round(yourFov * this), so there's always at
+        /// least a slight zoom while active (0.95 = 5% in). Captured fresh from your
+        /// current FOV each time zoom turns on.
+        /// </summary>
+        public float ZoomMinFovFactor { get; set; } = 0.95f;
+
+        /// <summary>
+        /// Most-zoomed FOV in degrees (the floor). 1 deg is an extreme telephoto for
+        /// picking distant peaks out of the horizon. Clamped to &gt;= 1.
+        /// </summary>
+        public int ZoomMaxFovDegrees { get; set; } = 1;
+
+        /// <summary>
+        /// Proportional step per [ / ] press: each press changes FOV by
+        /// max(1, round(currentFov * this)) degrees, so steps shrink as you zoom in
+        /// (a natural, roughly-logarithmic feel). 0.15 = ~15% per press.
+        /// </summary>
+        public float ZoomStepFactor { get; set; } = 0.15f;
+
+        /// <summary>
+        /// Remember the zoom level across toggles within a session: re-enabling zoom
+        /// returns to the last level instead of the gentle start. false = always
+        /// start at the least-zoomed (ZoomMinFovFactor) end.
+        /// </summary>
+        public bool ZoomRememberLevel { get; set; } = true;
+
         /// <summary>True when this world drives the far horizon with the M3 clipmap
         /// renderer: clients read the node pyramid from disk, so the server skips
         /// the old summary/voxel streaming and the client skips the voxel store.</summary>

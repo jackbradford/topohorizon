@@ -71,5 +71,29 @@
   // chunks; left unbounded it grows to ~190k after long walks and the scan
   // dominates the tick. Adds past the cap are dropped and re-added by a
   // later rescan once the backlog drains. 0 = unbounded.
-  "lodMaxPendingPerPlayer": 30000
+  "lodMaxPendingPerPlayer": 30000,
+
+  // --- Camera zoom (spyglass-style FOV zoom; client-side) --------------
+  // Keys (rebindable in Settings > Controls): L toggles zoom, [ zooms out
+  // (wider), ] zooms in (narrower). Works by driving VS's fieldOfView, so it
+  // needs no heightmap/LOD data. Your FOV is captured on enable and restored
+  // on disable / world-exit.
+
+  // Register the zoom hotkeys at all. false = feature off.
+  "zoomFeatureEnabled": true,
+
+  // Least-zoomed FOV as a fraction of your normal FOV (the widest zoom-on
+  // value). 0.95 = always at least 5% zoomed while active.
+  "zoomMinFovFactor": 0.95,
+
+  // Most-zoomed FOV in degrees (the floor). 1 = extreme telephoto.
+  "zoomMaxFovDegrees": 1,
+
+  // Proportional [ / ] step: FOV changes by max(1, round(fov * this)) per
+  // press, so steps shrink as you zoom in. 0.15 = ~15% per press.
+  "zoomStepFactor": 0.15,
+
+  // Remember the zoom level across toggles this session (vs. always starting
+  // at the gentle end).
+  "zoomRememberLevel": true
 }
