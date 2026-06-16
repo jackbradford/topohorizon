@@ -122,6 +122,12 @@ namespace TopoHorizon
         private MeshRef screenQuad;
         private static readonly float[] ClearTransparent = { 0f, 0f, 0f, 0f };
 
+        // --- Aerial perspective (live-tunable via `.topohorizon aerial ...`) ---
+        private bool aerialOn;
+        private float aerialStrength, aerialDensity, aerialTint, aerialHeightFalloff;
+        private float aerialBetaR, aerialBetaG, aerialBetaB;
+        private float? aerialBaseY;
+
         // --- R32 snow-whitening (live-tunable via `.topohorizon snow ...`) ---
         private float snowStrength, snowLine, snowBand;
         private float snowR, snowG, snowB;
@@ -148,6 +154,16 @@ namespace TopoHorizon
             snowAuto = config.LodSnowAuto;
             snowTempThreshold = config.LodSnowTempThreshold;
             seamCompositeOn = config.LodSeamDepthComposite;
+            aerialOn = config.LodAerialPerspective;
+            aerialStrength = Math.Clamp(config.LodAerialStrength, 0f, 1f);
+            aerialDensity = Math.Max(0f, config.LodAerialDensity);
+            aerialTint = Math.Clamp(config.LodAerialTint, 0f, 1f);
+            aerialHeightFalloff = Math.Max(0f, config.LodAerialHeightFalloff);
+            aerialBaseY = config.LodAerialBaseY;
+            var beta = config.LodAerialBeta;
+            aerialBetaR = beta != null && beta.Length > 0 ? Math.Max(0f, beta[0]) : 0.23f;
+            aerialBetaG = beta != null && beta.Length > 1 ? Math.Max(0f, beta[1]) : 0.45f;
+            aerialBetaB = beta != null && beta.Length > 2 ? Math.Max(0f, beta[2]) : 1.0f;
             SetSnowColorRgb(ParseHexColor(config.LodSnowColorHex) is int sc && sc >= 0 ? sc : 0xF2F6FB);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
@@ -383,6 +399,22 @@ namespace TopoHorizon
             shaderProg.Uniform("snowLine", snowLine);
             shaderProg.Uniform("snowBand", snowBand);
             shaderProg.Uniform("snowColor", new Vec3f(snowR, snowG, snowB));
+            // Aerial perspective: airlight derived from the engine fog colour (tracks
+            // day/night/weather) nudged toward blue so distant terrain melts into a
+            // realistic haze rather than a flat grey. Set before the seam-composite
+            // branch so it persists into the FBO + demo passes.
+            float aerialT = aerialOn ? aerialStrength : 0f;
+            float airR = fogR * (1f - aerialTint * 0.30f);
+            float airG = fogG * (1f - aerialTint * 0.10f);
+            float airB = fogB * (1f + aerialTint * 0.40f);
+            float aerialBase = aerialBaseY ?? (config.SeaLevelBlockOverride ?? 110);
+            shaderProg.Uniform("aerialStrength", aerialT);
+            shaderProg.Uniform("aerialDensity", aerialDensity);
+            shaderProg.Uniform("aerialBeta", new Vec3f(aerialBetaR, aerialBetaG, aerialBetaB));
+            shaderProg.Uniform("aerialAirColor", new Vec3f(airR, airG, airB));
+            shaderProg.Uniform("aerialHeightFalloff", aerialHeightFalloff);
+            shaderProg.Uniform("aerialBaseY", aerialBase);
+            shaderProg.Uniform("camY", (float)entity.CameraPos.Y);
 
             int drawn = 0, culled = 0;
             if (seamComposite)
@@ -1116,6 +1148,26 @@ void main() {
             => seamCompositeOn
                 ? "Unified seam depth-composite is ON (whole LOD -> depth-FBO -> per-fragment composite; near plane decoupled from the scene buffer)."
                 : "Unified seam depth-composite is OFF (R4f..R33 shared-buffer seam: engine-projection near pass + per-vertex depth bias).";
+
+        // --- Aerial perspective live controls (uniforms pushed each frame, no reload) ---
+        public string SetAerial(bool on) { aerialOn = on; return AerialStatus(); }
+        public string ToggleAerial() { aerialOn = !aerialOn; return AerialStatus(); }
+        public string SetAerialStrength(float v) { aerialStrength = Math.Clamp(v, 0f, 1f); aerialOn = aerialStrength > 0f; return AerialStatus(); }
+        public string SetAerialDensity(float v) { aerialDensity = Math.Max(0f, v); return AerialStatus(); }
+        public string SetAerialTint(float v) { aerialTint = Math.Clamp(v, 0f, 1f); return AerialStatus(); }
+        public string SetAerialHeight(float falloff) { aerialHeightFalloff = Math.Max(0f, falloff); return AerialStatus(); }
+        public string AerialStatus()
+        {
+            float baseY = aerialBaseY ?? (config.SeaLevelBlockOverride ?? 110);
+            // Blue 1/e distance in metres (transmittance ~0.37) at base density.
+            float oneOverE = aerialDensity > 0f && aerialBetaB > 0f
+                ? 1f / (aerialDensity * aerialBetaB) : 0f;
+            return $"LOD aerial perspective: {(aerialOn ? "ON" : "OFF")} strength={aerialStrength:0.##}, "
+                 + $"density={aerialDensity:0.#####}/block (blue 1/e ~= {oneOverE:0}m), "
+                 + $"beta=({aerialBetaR:0.##},{aerialBetaG:0.##},{aerialBetaB:0.##}), tint={aerialTint:0.##}, "
+                 + $"heightFalloff={aerialHeightFalloff:0.#####}/block (base Y={baseY:0}). "
+                 + "(aerial <on|off|strength v|density v|tint 0..1|height falloff>)";
+        }
 
         // --- R32/R33 snow-whitening live controls (uniforms pushed each frame, no reload) ---
         public string SetSnowStrength(float v) { snowStrength = Math.Clamp(v, 0f, 1f); return SnowStatus(); }

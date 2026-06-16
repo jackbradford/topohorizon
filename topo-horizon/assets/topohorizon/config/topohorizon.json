@@ -73,6 +73,41 @@
   // later rescan once the backlog drains. 0 = unbounded.
   "lodMaxPendingPerPlayer": 30000,
 
+  // --- Aerial perspective (atmospheric distance tint; client-side) -----
+  // Replaces the flat fog blend on the distant LOD with realistic, graduated
+  // blue-shift haze: distant terrain goes blue-grey and softens with TRUE
+  // distance (no 250 m clamp), valleys haze more than summits, and the airlight
+  // tracks the engine's time-of-day fog colour. Toggle/tune live in-game with
+  // `.topohorizon aerial <on|off|strength v|density v|tint 0..1|height f>`.
+
+  // Master on/off (default on). false = legacy flat fog.
+  "lodAerialPerspective": true,
+
+  // Blend of the aerial model over the flat-fog path (0..1). 1 = pure aerial,
+  // 0 = exactly the old flat fog. The on/off toggle drives this between the
+  // configured value and 0.
+  "lodAerialStrength": 1.0,
+
+  // Optical density per block (overall haze strength). At 0.0001 the blue
+  // channel reaches transmittance ~0.37 at ~10 km. Larger = hazier sooner.
+  "lodAerialDensity": 0.0001,
+
+  // Per-channel extinction ratio [R, G, B]. Default is the Rayleigh lambda^-4
+  // ratio (blue scattered ~4.3x more than red) -- this is what makes distant
+  // terrain go BLUE rather than flat grey.
+  "lodAerialBeta": [ 0.23, 0.45, 1.0 ],
+
+  // Blue nudge of the airlight colour away from the engine fog colour (0..1).
+  // Kept small so the far horizon still matches the real sky.
+  "lodAerialTint": 0.15,
+
+  // Air-density falloff per block of altitude (haze pools low, summits poke
+  // through). 1/1200 ~= aerosol scale height. 0 = uniform density.
+  "lodAerialHeightFalloff": 0.00083,
+
+  // World Y of full density. null = use the LOD sea level.
+  "lodAerialBaseY": null,
+
   // --- Camera zoom (spyglass-style FOV zoom; client-side) --------------
   // Keys (rebindable in Settings > Controls): L toggles zoom, [ zooms out
   // (wider), ] zooms in (narrower). Works by driving VS's fieldOfView, so it

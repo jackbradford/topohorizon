@@ -194,6 +194,68 @@ namespace TopoHorizon
         /// </summary>
         public float LodFogScale { get; set; } = 0.6f;
 
+        // --- Aerial perspective (atmospheric distance tint) ------------------
+        // Physically-motivated haze that REPLACES the flat fog blend on the LOD
+        // when LodAerialStrength > 0. Per-channel Rayleigh extinction (blue
+        // scatters most) shifts distant terrain toward blue-grey as a graduated
+        // function of the TRUE (unclamped) slant range, so a 14 km peak reads
+        // bluer and softer than a 2 km ridge -- the way real hills do. The
+        // airlight colour is derived each frame from the engine's FogColor (so
+        // it tracks day/night/weather) with a small blue nudge.
+
+        /// <summary>
+        /// Master on/off for the aerial-perspective distance tint (load-time
+        /// default; toggle live with `.topohorizon aerial on|off`). true =
+        /// realistic per-channel haze; false = the legacy flat fog blend.
+        /// </summary>
+        public bool LodAerialPerspective { get; set; } = true;
+
+        /// <summary>
+        /// Blend of the aerial model over the legacy flat-fog path (0..1).
+        /// 1 = pure aerial, 0 = exactly the old flat fog (bit-identical). The
+        /// live on/off toggle drives the uniform between this value and 0.
+        /// </summary>
+        public float LodAerialStrength { get; set; } = 1.0f;
+
+        /// <summary>
+        /// Optical density per block (overall haze strength). At the default
+        /// 0.0001 the blue channel reaches optical depth ~1 (transmittance ~0.37)
+        /// at ~10 km and ~1.4 at 14 km -- strong blue shift, terrain still
+        /// readable. Larger = hazier sooner.
+        /// </summary>
+        public float LodAerialDensity { get; set; } = 0.0001f;
+
+        /// <summary>
+        /// Per-channel extinction ratio (R,G,B). Default is the Rayleigh
+        /// lambda^-4 ratio for 650/550/450 nm normalised to blue=1, i.e. blue is
+        /// scattered ~4.3x more than red -- this is what makes distant terrain go
+        /// BLUE rather than flat grey.
+        /// </summary>
+        public float[] LodAerialBeta { get; set; } = { 0.23f, 0.45f, 1.0f };
+
+        /// <summary>
+        /// How far the inscattered airlight colour is pushed from the engine
+        /// FogColor toward sky-blue (0..1). Kept small (0.15) so the far horizon
+        /// still matches the real sky; the graduated blue shift itself comes from
+        /// the per-channel extinction, not from this tint.
+        /// </summary>
+        public float LodAerialTint { get; set; } = 0.15f;
+
+        /// <summary>
+        /// Exponential air-density falloff per block of altitude (haze pools low,
+        /// so summits poke through). 1/1200 m ~= aerosol scale height; a 328 m
+        /// peak then reads ~24% clearer than the valley in front of it. 0 =
+        /// uniform density (no height falloff).
+        /// </summary>
+        public float LodAerialHeightFalloff { get; set; } = 0.00083f;
+
+        /// <summary>
+        /// Altitude (world Y) of full air density. null = use the LOD sea level
+        /// (SeaLevelBlockOverride). Density falls off above this per
+        /// <see cref="LodAerialHeightFalloff"/>.
+        /// </summary>
+        public float? LodAerialBaseY { get; set; } = null;
+
         /// <summary>
         /// M3 terrain-look: strength (0..1) of hillshade (slope) shading baked into
         /// the LOD's top faces. The LOD is a staircase of horizontal top quads, all

@@ -1150,6 +1150,20 @@ uniform float snowStrength;
 uniform float snowLine;
 uniform float snowBand;
 uniform vec3 snowColor;
+// Aerial perspective (atmospheric distance tint). When aerialStrength > 0 the
+// flat fog blend above is replaced by a physically-motivated single-scatter
+// haze: per-channel Rayleigh extinction (aerialBeta, blue >> red) extinguishes
+// the terrain's own light and fills in bluish airlight (aerialAirColor) as a
+// graduated function of the TRUE, unclamped slant range -- so distant terrain
+// goes blue-grey and softens with distance the way real hills do (no 250 m
+// clamp). aerialHeightFalloff makes haze pool low so summits poke through.
+uniform float aerialStrength;      // 0 = legacy flat fog; 1 = pure aerial
+uniform float aerialDensity;       // optical density per block
+uniform vec3 aerialBeta;           // per-channel extinction ratio (R<G<B)
+uniform vec3 aerialAirColor;       // inscattered airlight (~horizon sky colour)
+uniform float aerialHeightFalloff; // density falloff per block of altitude (0=uniform)
+uniform float aerialBaseY;         // altitude of full density
+uniform float camY;                // camera world Y, for the true slant path length
 out vec4 outColor;
 void main() {
     // M2.6e: trim the LOD ring exactly at the real-chunk disc edge. The
@@ -1197,7 +1211,21 @@ void main() {
     float clampedDepth = min(250.0, vDepth);
     float distanceFog = 1.0 - 1.0 / exp(clampedDepth * fogDensity);
     float fog = clamp((distanceFog + fogMin) * fogScale, 0.0, 1.0);
-    outColor = vec4(mix(litRgb, fogColor, fog), 1.0);
+    vec3 flatRgb = mix(litRgb, fogColor, fog);   // legacy flat-fog path (unchanged)
+
+    // Aerial perspective: single-scatter haze over the TRUE slant range (no
+    // 250 m clamp). Per-channel transmittance T = exp(-beta*dist*density);
+    // out = litRgb*T + airlight*(1-T). Blue's larger beta means the terrain's
+    // own colour fades fastest in blue while bluish airlight fills in -- a
+    // green-brown hill at distance turns blue-grey, graduated with range.
+    float dy = vWorldY - camY;
+    float dist = sqrt(vXZDist * vXZDist + dy * dy);
+    float avgY = 0.5 * (vWorldY + camY);
+    float densH = exp(-max(0.0, avgY - aerialBaseY) * aerialHeightFalloff);
+    vec3 trans = exp(-aerialBeta * (dist * aerialDensity * densH));
+    vec3 aerialRgb = litRgb * trans + aerialAirColor * (1.0 - trans);
+
+    outColor = vec4(mix(flatRgb, aerialRgb, aerialStrength), 1.0);
 }
 ";
     }

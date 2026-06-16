@@ -197,8 +197,8 @@ registers its own command tree, so they're mutually exclusive:
 
 - **`voxel`** → `vstat`, `inspect`, `dbg`, `cache`.
 - **`clipmap`** → `.clipstat` and `.topohorizon demo-lod / seamdither /
-  seamcomposite / snow` (the "Clipmap-mode" group below). This is what portland2
-  runs.
+  seamcomposite / snow / aerial` (the "Clipmap-mode" group below). This is what
+  portland2 runs.
 - **`summaries`** → `/frustumtest` (legacy, top-level, at the end).
 
 ### `.topohorizon vstat`
@@ -331,6 +331,30 @@ LOD's baked colours don't capture, so the horizon is whitened separately.
 - **`band <blocks>`** — ramp width from no-snow to full above the line.
 - **`color <hex>`** — snow tint (hex RGB).
 
+### `.topohorizon aerial ...`
+
+Clipmap-mode. **Aerial-perspective distance tint** — replaces the LOD's flat fog
+blend with realistic, graduated blue-shift haze (per-channel Rayleigh extinction
+over the true, unclamped slant range, plus a low-pooling height falloff so
+summits poke through). **On by default.** See
+`doc/rendering/aerial-perspective.md`.
+
+- **`.topohorizon aerial`** — print status (strength, density, beta, tint,
+  height falloff, base Y).
+- **`on`** / **`off`** — enable / disable the tint (back to flat fog).
+- **`strength <0..1>`** — blend of the aerial model over flat fog (0 also turns
+  it off).
+- **`density <v>`** — optical density per block (overall haze strength; default
+  `0.0001`, ≈ blue 1/e at 10 km).
+- **`tint <0..1>`** — blue nudge of the airlight away from the engine fog colour
+  (default `0.15`; the graduated shift itself comes from the per-channel
+  extinction, not this).
+- **`height <falloff>`** — air-density falloff per block of altitude (haze pools
+  low; `0` = uniform density).
+
+Note: this *increases* apparent distance (the realistic depth cue), the opposite
+of the camera zoom below — they're complementary.
+
 ### `/frustumtest` (legacy client command, top-level)
 
 M1 / `summaries` renderer only. Runs one snapshot of the LOD tile frustum
@@ -414,6 +438,8 @@ have to re-derive:
   problem behind the visible "vertical cliff" at the LOD seam.
 - `doc/rendering/distant-peak-height-illusion.md` — why distant peaks look
   squashed/too-far (not a bug) and the camera-zoom remediation.
+- `doc/rendering/aerial-perspective.md` — the realistic blue-shift distance
+  tint that replaces the flat LOD fog (`.topohorizon aerial`).
 - `doc/notes.lag-and-close-lod.md` — heap-K O(N) lag on long walks +
   LOD-on-top-of-real artifact at close range; option matrices and
   combined recommendation for the M2.9 round.
