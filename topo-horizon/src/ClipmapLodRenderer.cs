@@ -147,6 +147,7 @@ namespace TopoHorizon
             snowBand = Math.Max(1f, config.LodSnowBand);
             snowAuto = config.LodSnowAuto;
             snowTempThreshold = config.LodSnowTempThreshold;
+            seamCompositeOn = config.LodSeamDepthComposite;
             SetSnowColorRgb(ParseHexColor(config.LodSnowColorHex) is int sc && sc >= 0 ? sc : 0xF2F6FB);
             capi.Event.ReloadShader += LoadShader;
             LoadShader();
@@ -336,9 +337,14 @@ namespace TopoHorizon
             // farBoundary sits just past the real edge so the far pass never has to
             // depth-order against real terrain. Frustum side planes are FOV-only, so
             // the near-pass frustum culls both passes fine.
-            bool decouple = config.LodFarDepthDecouple && ScreenManager.Platform != null;
+            // R34 unified seam composite (takes precedence over R27 decouple): render
+            // the WHOLE LOD into the FBO and composite per-fragment. EnsureFarFbo() is
+            // gated last so a not-yet-ready platform falls back to the shared-buffer path.
+            bool seamComposite = seamCompositeOn && ScreenManager.Platform != null
+                && compositeProg != null && screenQuad != null && EnsureFarFbo();
+            bool decouple = !seamComposite && config.LodFarDepthDecouple && ScreenManager.Platform != null;
             float farBoundary = decouple ? viewDist * Math.Max(1.0f, config.LodFarDepthBoundaryFrac) : 0f;
-            float[] projFar = decouple
+            float[] projFar = (decouple || seamComposite)
                 ? SetNearFar(capi.Render.CurrentProjectionMatrix, config.LodFarNearPlane, config.LodFarPlaneBlocks)
                 : null;
 
@@ -379,23 +385,15 @@ namespace TopoHorizon
             shaderProg.Uniform("snowColor", new Vec3f(snowR, snowG, snowB));
 
             int drawn = 0, culled = 0;
-            foreach (var kv in tiles)
+            if (seamComposite)
             {
-                var t = kv.Value;
-                if (t.Ref == null) continue;
-                if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
-                if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
-                capi.Render.RenderMesh(t.Ref);
-                drawn++;
-            }
-
-            // R28 far pass: render the far LOD (beyond farBoundary) into our own
-            // depth-FBO with the pushed-near projection (clean far precision), then
-            // composite it into the primary with a hardware depth-test so real terrain
-            // occludes it correctly. Replaces the R27 shared-buffer attempt (whose
-            // pushed depth was incomparable to the scene -> the grey overdraw band).
-            if (decouple && projFar != null && compositeProg != null && screenQuad != null && EnsureFarFbo())
-            {
+                // R34: render the WHOLE LOD into the depth-FBO with the pushed-near
+                // projection (clean far precision, isolated from the scene depth), then
+                // composite per-fragment so the hardware depth-test interleaves it with
+                // real terrain at the seam. No engine-projection near pass and no
+                // per-vertex depth bias -- the composite owns real-vs-LOD ordering. Keep
+                // the inner-disc hole (nearCutoff) and the water cull (set above); they
+                // are about coverage, not depth.
                 var platform = ScreenManager.Platform;
                 platform.LoadFrameBuffer(farFbo);
                 platform.ClearFrameBuffer(farFbo, ClearTransparent, clearDepthBuffer: true, clearColorBuffers: true);
@@ -403,20 +401,63 @@ namespace TopoHorizon
                 capi.Render.GLDepthMask(true);
                 capi.Render.GlToggleBlend(false);
                 shaderProg.UniformMatrix("projectionMatrix", projFar);
-                shaderProg.Uniform("nearCutoff", farBoundary);
-                shaderProg.Uniform("farCutoff", 0f);
+                shaderProg.Uniform("farCutoff", 0f);          // no split; whole horizon into the FBO
+                shaderProg.Uniform("biasThreshold", 0.001f);  // tiny +ve -> biasFar fades the per-vertex bias to 0 (clean FBO depth for recovery)
                 foreach (var kv in tiles)
                 {
                     var t = kv.Value;
                     if (t.Ref == null) continue;
-                    if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) continue;
+                    if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
+                    if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
                     capi.Render.RenderMesh(t.Ref);
                     drawn++;
                 }
                 shaderProg.Stop();
                 platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
-                CompositeFarFbo(viewDist);
+                CompositeSeam(viewDist, projFar);
                 shaderProg.Use();   // re-bind the LOD shader for the demo pass below
+            }
+            else
+            {
+                foreach (var kv in tiles)
+                {
+                    var t = kv.Value;
+                    if (t.Ref == null) continue;
+                    if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
+                    if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
+                    capi.Render.RenderMesh(t.Ref);
+                    drawn++;
+                }
+
+                // R28 far pass: render the far LOD (beyond farBoundary) into our own
+                // depth-FBO with the pushed-near projection (clean far precision), then
+                // composite it into the primary with a hardware depth-test so real terrain
+                // occludes it correctly. Replaces the R27 shared-buffer attempt (whose
+                // pushed depth was incomparable to the scene -> the grey overdraw band).
+                if (decouple && projFar != null && compositeProg != null && screenQuad != null && EnsureFarFbo())
+                {
+                    var platform = ScreenManager.Platform;
+                    platform.LoadFrameBuffer(farFbo);
+                    platform.ClearFrameBuffer(farFbo, ClearTransparent, clearDepthBuffer: true, clearColorBuffers: true);
+                    capi.Render.GLEnableDepthTest();
+                    capi.Render.GLDepthMask(true);
+                    capi.Render.GlToggleBlend(false);
+                    shaderProg.UniformMatrix("projectionMatrix", projFar);
+                    shaderProg.Uniform("nearCutoff", farBoundary);
+                    shaderProg.Uniform("farCutoff", 0f);
+                    foreach (var kv in tiles)
+                    {
+                        var t = kv.Value;
+                        if (t.Ref == null) continue;
+                        if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) continue;
+                        capi.Render.RenderMesh(t.Ref);
+                        drawn++;
+                    }
+                    shaderProg.Stop();
+                    platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
+                    CompositeFarFbo(viewDist);
+                    shaderProg.Use();   // re-bind the LOD shader for the demo pass below
+                }
             }
 
             // demo-lod overlay: draw the chosen-level nodes around the player ON TOP
@@ -766,17 +807,42 @@ void main() {
 #version 330 core
 in vec2 uv;
 uniform sampler2D lodColor;
-// The far LOD is ALWAYS behind every real chunk (it's the horizon past the real
-// edge), so it doesn't need per-fragment depth here -- its internal occlusion was
-// already resolved in the FBO. Draw it at one window-depth value just behind the
-// farthest near-pass geometry but in front of the sky; the hardware depth-test vs
-// the primary buffer then lets real terrain occlude it. Coverage = the FBO alpha.
+uniform sampler2D lodDepth;
+// 0 = R29 far-only composite: the far LOD is ALWAYS behind every real chunk, so it
+//     doesn't need per-fragment depth (its internal occlusion was resolved in the
+//     FBO) -- draw it at one window-depth value (farLodDepth) just behind the
+//     farthest near geometry but in front of the sky.
+// 1 = R34 unified seam composite: the FBO holds the WHOLE LOD (near band included),
+//     so recover each fragment's eye distance from the FBO depth and re-encode it to
+//     ENGINE-scale window depth, so the hardware depth-test interleaves it correctly
+//     with real terrain at the seam. farLodDepth is then the FAR CLAMP (window depth
+//     at the far boundary) that keeps genuinely-far LOD off the sky.
+uniform float useFboDepth;
 uniform float farLodDepth;
+// Pushed-near planes the FBO was rendered with (recover eye distance from its depth).
+uniform float farN;
+uniform float farF;
+// Engine projection planes (re-encode to the scene's window-depth scale).
+uniform float engN;
+uniform float engF;
+// Tie-break: small positive bias so real terrain wins ties in the overlap band.
+uniform float depthBias;
 out vec4 outColor;
 void main() {
     vec4 c = texture(lodColor, uv);
-    if (c.a < 0.5) discard;                 // no far LOD at this pixel (cleared)
-    gl_FragDepth = farLodDepth;
+    if (c.a < 0.5) discard;                 // no LOD at this pixel (cleared)
+    float zw;
+    if (useFboDepth > 0.5) {
+        float zf = texture(lodDepth, uv).r;
+        if (zf >= 1.0) discard;             // FBO background (no LOD geometry here)
+        float ndc = 2.0 * zf - 1.0;         // NDC depth in the pushed-near projection
+        float d   = 2.0 * farF * farN / ((farF + farN) - ndc * (farF - farN)); // eye dist
+        float ze  = (engF / (engF - engN)) * (1.0 - engN / d);   // engine window depth
+        zw = min(ze + depthBias, farLodDepth);   // tie-break, then clamp the far field
+    } else {
+        zw = farLodDepth;                   // R29 constant-depth far composite
+    }
+    gl_FragDepth = zw;
     outColor = vec4(c.rgb, 1.0);
 }
 ";
@@ -850,7 +916,44 @@ void main() {
             capi.Render.GLDepthMask(true);
             capi.Render.GlToggleBlend(false);
             compositeProg.BindTexture2D("lodColor", farFbo.ColorTextureIds[0], 0);
+            compositeProg.BindTexture2D("lodDepth", farFbo.DepthTextureId, 1);   // unused at useFboDepth=0; bound to avoid a stale sampler unit
+            compositeProg.Uniform("useFboDepth", 0f);   // R29: constant-depth far composite
             compositeProg.Uniform("farLodDepth", farLodDepth);
+            capi.Render.RenderMesh(screenQuad);
+            compositeProg.Stop();
+        }
+
+        // R34 unified seam composite: the FBO holds the WHOLE LOD, so re-encode each
+        // fragment's depth to engine scale (recover eye distance from the FBO depth,
+        // re-encode under the engine planes) and let the hardware depth-test interleave
+        // it with real terrain at the seam. Genuinely-far LOD (beyond the engine far
+        // plane) is clamped to the far-boundary window depth so it stays in front of
+        // the sky and behind all real terrain. See doc/rendering/seam-composite-plan.md.
+        private void CompositeSeam(int viewDist, float[] projFar)
+        {
+            var eng = capi.Render.CurrentProjectionMatrix;
+            float nE = eng[14] / (eng[10] - 1f);
+            float fE = eng[14] / (eng[10] + 1f);
+            // The pushed-near planes the FBO was rendered with (recover eye distance).
+            float nF = projFar[14] / (projFar[10] - 1f);
+            float fF = projFar[14] / (projFar[10] + 1f);
+            float refDist = viewDist * Math.Max(1f, config.LodFarDepthBoundaryFrac);
+            float farClamp = Math.Min(0.999999f, (fE / (fE - nE)) * (1f - nE / refDist));
+
+            compositeProg.Use();
+            if (config.LodFarDepthDebug) capi.Render.GLDisableDepthTest();
+            else capi.Render.GLEnableDepthTest();
+            capi.Render.GLDepthMask(true);
+            capi.Render.GlToggleBlend(false);
+            compositeProg.BindTexture2D("lodColor", farFbo.ColorTextureIds[0], 0);
+            compositeProg.BindTexture2D("lodDepth", farFbo.DepthTextureId, 1);
+            compositeProg.Uniform("useFboDepth", 1f);
+            compositeProg.Uniform("farLodDepth", farClamp);
+            compositeProg.Uniform("farN", nF);
+            compositeProg.Uniform("farF", fF);
+            compositeProg.Uniform("engN", nE);
+            compositeProg.Uniform("engF", fE);
+            compositeProg.Uniform("depthBias", Math.Max(0f, config.LodSeamCompositeBias));
             capi.Render.RenderMesh(screenQuad);
             compositeProg.Stop();
         }
@@ -997,6 +1100,22 @@ void main() {
             => seamDitherOn
                 ? $"Real-terrain<->LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
                 : "Real-terrain<->LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
+
+        // R34 unified seam depth-composite: render the WHOLE LOD into the offscreen
+        // depth-FBO and composite per-fragment (see doc/rendering/seam-composite-plan.md).
+        // Runtime toggle so it can be A/B'd in-game against the shared-buffer seam.
+        private bool seamCompositeOn;   // initialised from config in the ctor
+
+        public string ToggleSeamComposite()
+        {
+            seamCompositeOn = !seamCompositeOn;
+            return SeamCompositeStatus();
+        }
+
+        private string SeamCompositeStatus()
+            => seamCompositeOn
+                ? "Unified seam depth-composite is ON (whole LOD -> depth-FBO -> per-fragment composite; near plane decoupled from the scene buffer)."
+                : "Unified seam depth-composite is OFF (R4f..R33 shared-buffer seam: engine-projection near pass + per-vertex depth bias).";
 
         // --- R32/R33 snow-whitening live controls (uniforms pushed each frame, no reload) ---
         public string SetSnowStrength(float v) { snowStrength = Math.Clamp(v, 0f, 1f); return SnowStatus(); }

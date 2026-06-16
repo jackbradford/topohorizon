@@ -33,7 +33,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R33 (snow auto-tracks the live climate; .topohorizon snow auto/threshold); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R34 (unified seam depth-composite, DEFAULT ON; toggle .topohorizon seamcomposite); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             if (config.EnableDebugCube)
@@ -310,6 +310,10 @@ namespace TopoHorizon
                 .BeginSubCommand("seamdither")
                 .WithDescription("Toggle the real-terrain<->LOD seam dither cross-fade (debug; off = hard edge)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamDither()))
+                .EndSubCommand()
+                .BeginSubCommand("seamcomposite")
+                .WithDescription("Toggle the R34 unified seam depth-composite (whole LOD -> depth-FBO -> per-fragment composite)")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamComposite()))
                 .EndSubCommand()
                 .BeginSubCommand("snow")
                 .WithDescription("LOD snow-whitening: bare=status; on; off; strength <0..1>; line <Y>; band <blocks>; color <hex>")

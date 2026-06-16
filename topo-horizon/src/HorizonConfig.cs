@@ -300,6 +300,39 @@ namespace TopoHorizon
         public bool LodFarDepthDebug { get; set; } = false;
 
         /// <summary>
+        /// M3 seam unification (R34): render the ENTIRE LOD into the offscreen
+        /// depth-FBO with the pushed-out near plane (<see cref="LodFarNearPlane"/>),
+        /// then composite it into the primary buffer with a PER-FRAGMENT engine-scale
+        /// depth re-encode, so the hardware depth-test occludes it with real terrain
+        /// across the whole range -- the near/seam band included. This folds the
+        /// real-&gt;near transition into the same FBO + composite machinery the
+        /// near-&gt;far transition got in R28-R29, so the LOD never touches the scene
+        /// depth buffer directly: the per-vertex depth bias and the engine-projection
+        /// near pass are bypassed, the near-plane constraint that pinned far precision
+        /// is lifted, and the near/far split collapses into one pass. Supersedes
+        /// <see cref="LodFarDepthDecouple"/> when on (whole LOD goes through the FBO).
+        /// Still relies on the <see cref="LodPatchTerrainEdgeFade"/> patch so real
+        /// terrain renders opaque-to-edge (a faded/discarded real edge writes no depth
+        /// and would let the composited LOD show through). The analytic cross-fade
+        /// that would retire the patch is a follow-up. See
+        /// doc/rendering/seam-composite-plan.md and seam-composite-resolution.md.
+        /// false = the R4f..R33 shared-buffer seam. Client-side, no rebuild. Live
+        /// toggle: <c>.topohorizon seamcomposite</c>. R34a: DEFAULT ON -- in-game eval
+        /// found it a clear improvement over the shared-buffer seam at every distance.
+        /// </summary>
+        public bool LodSeamDepthComposite { get; set; } = true;
+
+        /// <summary>
+        /// R34 seam composite: small positive window-depth bias (0..1 scale) added to
+        /// the LOD's re-encoded depth in the composite so real terrain wins ties in the
+        /// overlap band (the composite-side analog of the old per-vertex +0.0001 depth
+        /// bias). Only needs to exceed the primary depth buffer's quantization at
+        /// overlap range (~256-512 m); negligible elsewhere. Raise if seam z-fight
+        /// shimmer appears; 0 = no tie-break. See <see cref="LodSeamDepthComposite"/>.
+        /// </summary>
+        public float LodSeamCompositeBias { get; set; } = 0.00003f;
+
+        /// <summary>
         /// M3 (R32) snow-whitening: blend the LOD toward <see cref="LodSnowColorHex"/>
         /// above <see cref="LodSnowLine"/> so the distant horizon reads snowy in
         /// winter (VS snow is a render overlay the LOD's baked colours don't capture).
