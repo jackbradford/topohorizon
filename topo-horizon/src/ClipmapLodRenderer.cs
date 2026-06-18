@@ -248,8 +248,12 @@ namespace TopoHorizon
             if (!originSet) { originX = pcx * 32.0; originZ = pcz * 32.0; originSet = true; }
             if (!colorsWarmed) WarmColors(entity.Pos.AsBlockPos);
 
-            // R33: auto snow follows the live climate -- recompute the snowline ~1x/sec.
-            if (snowAuto && frameCounter - lastAutoSnowFrame >= 60)
+            // R33: auto snow follows the live climate -- recompute the snowline ~1x/sec
+            // (and immediately on connect / after a force-sentinel). The sentinel is
+            // negative (long.MinValue), so test it BEFORE the subtraction: frameCounter
+            // - long.MinValue overflows to a negative value, which made the >= 60 gate
+            // never fire -- auto-snow never ran and the snowline stuck at the default.
+            if (snowAuto && (lastAutoSnowFrame < 0 || frameCounter - lastAutoSnowFrame >= 60))
             {
                 UpdateAutoSnow(entity);
                 lastAutoSnowFrame = frameCounter;
