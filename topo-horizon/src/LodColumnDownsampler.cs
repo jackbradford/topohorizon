@@ -92,10 +92,9 @@ namespace TopoHorizon
             var solidCountAtY = new int[ySpan];
             var skySumAtY = new int[ySpan];
             var blkSumAtY = new int[ySpan];
-            // Per-Y decision arrays (reused): the solid-vs-air majority result
-            // (0 = air majority) and the best solid id present at that Y.
+            // Per-Y decision array (reused): the solid-vs-air majority result
+            // (0 = air majority, else the winning block id).
             var outBidByY = new int[ySpan];
-            var bestSolidByY = new int[ySpan];
 
             for (int cz = 0; cz < coarseEdge; cz++)
             {
@@ -152,7 +151,7 @@ namespace TopoHorizon
                     for (int y = 0; y < ySpan; y++)
                     {
                         int solidCount = solidCountAtY[y];
-                        if (solidCount == 0) { outBidByY[y] = 0; bestSolidByY[y] = 0; continue; }
+                        if (solidCount == 0) { outBidByY[y] = 0; continue; }
                         int majority = 0, bestCount = -1;
                         foreach (var kv in blockCountsByY[y])
                         {
@@ -165,7 +164,6 @@ namespace TopoHorizon
                                 majority = kv.Key;
                             }
                         }
-                        bestSolidByY[y] = majority;
                         // Air vs solid: air wins only on strict majority, so the
                         // SURFACE height is unchanged from the old per-Y vote
                         // (no LOD-taller-than-real regression).
@@ -180,25 +178,22 @@ namespace TopoHorizon
 
                     if (firstH < 0) { b.EndColumn(); continue; } // all-air cell
 
-                    // Phase 3: VOID-FILL. A distant LOD is only ever seen from the
-                    // outside, so interior air gaps serve no purpose — and the old
-                    // per-Y vote left them, which the mesher's wall-culling turned
-                    // into see-through "x-ray" tunnels. Make [firstH, lastH] fully
-                    // solid: keep the per-Y block where the level is solid-majority,
-                    // fall back to the best solid present, else carry the block from
-                    // below. This only ADDS solid *below* the surface, so the
-                    // silhouette/height is unchanged. RLE adjacent same-id Y.
+                    // Phase 3: emit the column's solid runs, PRESERVING interior air gaps
+                    // (exterior shell). The per-Y majority vote (outBidByY) is
+                    // authoritative: solid where a block wins, AIR -- a gap, no segment --
+                    // where air wins. This keeps overhangs (the air under a branch) and
+                    // caves, instead of the old void-fill that made [firstH, lastH] fully
+                    // solid. The whole LOD renders through the depth-FBO, whose hardware
+                    // depth test resolves the now-visible cave interiors (self-occlusion),
+                    // so the fill is no longer needed to avoid x-ray. RLE adjacent same-id
+                    // Y into one segment; an air Y just breaks the run. Surface (topmost)
+                    // run still carries the R24 albedo blend, flushed after the loop.
                     int prevBid = 0;
                     int runBottomY = -1;
                     int runSkySum = 0, runBlkSum = 0, runSolidCount = 0;
-                    int carry = bestSolidByY[firstH];
                     for (int y = firstH; y <= lastH; y++)
                     {
-                        int finalBid;
-                        if (outBidByY[y] != 0) finalBid = outBidByY[y];
-                        else if (solidCountAtY[y] > 0) finalBid = bestSolidByY[y];
-                        else finalBid = carry; // full void at this Y → carry from below
-                        carry = finalBid;
+                        int finalBid = outBidByY[y];   // 0 = air gap (no fill)
 
                         if (finalBid != prevBid)
                         {

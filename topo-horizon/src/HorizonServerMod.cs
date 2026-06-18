@@ -127,6 +127,7 @@ namespace TopoHorizon
         private int fillTotal, fillDone, fillSkipped;
         private long fillLastLogMs;
         private IServerPlayer fillCaller;
+        private bool fillForce;                        // re-extract chunks that already have detail-0
 
         // Initial-sync jobs: the full store can be tens of MB serialized,
         // which exceeds VS's non-creative 1 MB packet cap. Each joining player
@@ -331,8 +332,8 @@ namespace TopoHorizon
                 .HandleWith(OnEmitAllCommand)
                 .EndSubCommand()
                 .BeginSubCommand("fillbase")
-                .WithDescription("M3/P3: load every pre-generated chunk in <radius> from the savegame (NOT worldgen) and extract its detail-0 into the column store, so /buildpyramid has a complete level-0 base. Run as the sole activity; progress logs every 5s.")
-                .WithArgs(api.ChatCommands.Parsers.Int("radius"))
+                .WithDescription("M3/P3: load every pre-generated chunk in <radius> from the savegame (NOT worldgen) and extract its detail-0 into the column store, so /buildpyramid has a complete level-0 base. Add 'force' to RE-extract chunks that already have detail-0 (e.g. to replace terrain-only peek captures with the savegame's trees). Run as the sole activity; progress logs every 5s.")
+                .WithArgs(api.ChatCommands.Parsers.Int("radius"), api.ChatCommands.Parsers.OptionalWord("force"))
                 .HandleWith(OnFillBaseCommand)
                 .EndSubCommand()
                 .BeginSubCommand("buildpyramid")
@@ -1787,7 +1788,7 @@ namespace TopoHorizon
             while (fillInFlight < FillMaxInFlight && fillQueue.Count > 0)
             {
                 var (cx, cz) = fillQueue.Dequeue();
-                if (columnStore.Has(cx, cz)) { fillDone++; continue; }   // already captured
+                if (!fillForce && columnStore.Has(cx, cz)) { fillDone++; continue; }   // already captured (force re-extracts)
                 fillInFlight++;
                 int ccx = cx, ccz = cz;
                 sapi.WorldManager.LoadChunkColumnPriority(cx, cz, new ChunkLoadOptions
@@ -1826,11 +1827,13 @@ namespace TopoHorizon
             if (fillActive) return TextCommandResult.Error("A fillbase sweep is already running.");
             int radius = (int)args[0];
             if (radius < 1) return TextCommandResult.Error("radius must be >= 1");
+            bool force = (args[1] as string)?.ToLowerInvariant() == "force";
             var (pcx, pcz) = CommandCenterChunk(args);   // caller pos, or world spawn if headless
 
             fillQueue.Clear();
             while (fillReady.TryDequeue(out _)) { }
             fillInFlight = 0; fillDone = 0; fillSkipped = 0;
+            fillForce = force;
             // NOTE: no existence pre-check — BlockingTestMapChunkExists is
             // pre-RunGame only (throws at runtime). For full-world fills add an
             // async TestMapChunkExists guard so chunks outside the pregenerated
@@ -1842,7 +1845,7 @@ namespace TopoHorizon
                 for (int dx = -radius; dx <= radius; dx++)
                 {
                     int cx = pcx + dx, cz = pcz + dz;
-                    if (columnStore.Has(cx, cz)) { existing++; continue; }
+                    if (columnStore.Has(cx, cz)) { existing++; if (!force) continue; }
                     fillQueue.Enqueue((cx, cz));
                 }
             fillTotal = fillQueue.Count;
@@ -1850,9 +1853,10 @@ namespace TopoHorizon
             fillActive = fillTotal > 0;
             fillLastLogMs = sapi.World.ElapsedMilliseconds;
             string msg = string.Format(
-                "[topohorizon fillbase] radius={0}, center chunk ({1},{2}): {3} chunks to load from the "
-                + "savegame ({4} already have detail-0). Run WITHIN the pre-generated area; progress logs every 5s.",
-                radius, pcx, pcz, fillTotal, existing);
+                "[topohorizon fillbase] radius={0}, center chunk ({1},{2}), mode={5}: {3} chunks to load from the "
+                + "savegame ({4} already have detail-0{6}). Run WITHIN the pre-generated area; progress logs every 5s.",
+                radius, pcx, pcz, fillTotal, existing, force ? "FORCE" : "skip-present",
+                force ? ", being RE-extracted" : ", skipped");
             sapi.Logger.Notification(msg);
             return TextCommandResult.Success(msg);
         }

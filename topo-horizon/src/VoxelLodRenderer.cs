@@ -1040,6 +1040,8 @@ out float vWaterCol;
 // fragment for hide-sides discard and flat-shade un-darkening.
 out float vIsTop;
 out float vShadeFactor;
+// Origin-relative world XZ (vertex.xz) for the world-edge box fade/cull in the fsh.
+out vec2 vOriginRelXZ;
 void main() {
     vec4 viewPos = modelViewMatrix * vec4(vertex, 1.0);
     vec4 clipPos = projectionMatrix * viewPos;
@@ -1104,6 +1106,7 @@ void main() {
     vXZDist = xzDist;
     vWorldY = vertex.y;
     vWaterCol = float((flags >> 12) & 1u);
+    vOriginRelXZ = vertex.xz;
 }
 ";
 
@@ -1118,6 +1121,7 @@ in float vWorldY;
 in float vWaterCol;
 in float vIsTop;
 in float vShadeFactor;
+in vec2 vOriginRelXZ;
 uniform float dayBrightness;
 uniform vec3 fogColor;
 uniform float fogMin;
@@ -1164,6 +1168,15 @@ uniform vec3 aerialAirColor;       // inscattered airlight (~horizon sky colour)
 uniform float aerialHeightFalloff; // density falloff per block of altitude (0=uniform)
 uniform float aerialBaseY;         // altitude of full density
 uniform float camY;                // camera world Y, for the true slant path length
+// World-edge fade/cull (bounded-world horizon). worldEdgeOn 0 = off. Fragments
+// outside an axis-aligned world box (origin-relative) are discarded -- culling the
+// hard edge wall where the heightmap ends; within worldEdgeFade blocks of the box
+// edge the colour ramps to aerialAirColor so terrain DISSOLVES into the horizon
+// haze instead of showing a wall. worldEdgeFade 0 = hard cut, no dissolve.
+uniform float worldEdgeOn;
+uniform vec2 worldEdgeMin;          // box min XZ, relative to the mesh origin
+uniform vec2 worldEdgeMax;          // box max XZ, relative to the mesh origin
+uniform float worldEdgeFade;        // dissolve margin in blocks (0 = hard cut)
 out vec4 outColor;
 void main() {
     // M2.6e: trim the LOD ring exactly at the real-chunk disc edge. The
@@ -1225,7 +1238,20 @@ void main() {
     vec3 trans = exp(-aerialBeta * (dist * aerialDensity * densH));
     vec3 aerialRgb = litRgb * trans + aerialAirColor * (1.0 - trans);
 
-    outColor = vec4(mix(flatRgb, aerialRgb, aerialStrength), 1.0);
+    vec3 finalRgb = mix(flatRgb, aerialRgb, aerialStrength);
+    // World-edge fade/cull. edgeDist = blocks inside the nearest box edge (negative
+    // = outside). Outside -> discard the bounded-world edge wall. Within the fade
+    // margin -> ramp toward the horizon airlight so the edge dissolves, no hard wall.
+    if (worldEdgeOn > 0.5) {
+        float edgeDist = min(min(vOriginRelXZ.x - worldEdgeMin.x, worldEdgeMax.x - vOriginRelXZ.x),
+                             min(vOriginRelXZ.y - worldEdgeMin.y, worldEdgeMax.y - vOriginRelXZ.y));
+        if (edgeDist < 0.0) discard;
+        if (worldEdgeFade > 0.0) {
+            float t = clamp(edgeDist / worldEdgeFade, 0.0, 1.0);
+            finalRgb = mix(aerialAirColor, finalRgb, t);
+        }
+    }
+    outColor = vec4(finalRgb, 1.0);
 }
 ";
     }

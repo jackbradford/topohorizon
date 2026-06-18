@@ -61,6 +61,7 @@ namespace TopoHorizon
             public MeshRef Ref;
             public int MinY, MaxY, Level;
             public float MinX, MaxX, MinZ, MaxZ;
+            public int Verts, Tris;        // geometry of the stitched mesh (perf accounting)
             public readonly HashSet<(int X, int Z)> BuiltFrom = new();
         }
         private readonly Dictionary<(int TX, int TZ, int L), Tile> tiles = new();
@@ -100,6 +101,7 @@ namespace TopoHorizon
         private int ringsSeam = -1;
 
         private int lastFrameDrawn, lastFrameCulled, lastFramePending, lastTiles;
+        private long lastFrameVerts, lastFrameTris;   // LOD geometry submitted this frame
 
         // --- demo-lod debug overlay (.topohorizon demo-lod <level> [radius]) ---
         // Renders the actual pyramid nodes around the player at a chosen level,
@@ -127,6 +129,10 @@ namespace TopoHorizon
         private float aerialStrength, aerialDensity, aerialTint, aerialHeightFalloff;
         private float aerialBetaR, aerialBetaG, aerialBetaB;
         private float? aerialBaseY;
+        // --- World-edge fade/cull (live-tunable via `.topohorizon worldedge`) ---
+        private bool worldEdgeOn;
+        private double worldExtMinX, worldExtMinZ, worldExtMaxX, worldExtMaxZ;
+        private float worldEdgeInset, worldEdgeFade;
 
         // --- R32 snow-whitening (live-tunable via `.topohorizon snow ...`) ---
         private float snowStrength, snowLine, snowBand;
@@ -154,12 +160,19 @@ namespace TopoHorizon
             snowAuto = config.LodSnowAuto;
             snowTempThreshold = config.LodSnowTempThreshold;
             seamCompositeOn = config.LodSeamDepthComposite;
+            level0VoidFill = config.LodLevel0VoidFill;
             aerialOn = config.LodAerialPerspective;
             aerialStrength = Math.Clamp(config.LodAerialStrength, 0f, 1f);
             aerialDensity = Math.Max(0f, config.LodAerialDensity);
             aerialTint = Math.Clamp(config.LodAerialTint, 0f, 1f);
             aerialHeightFalloff = Math.Max(0f, config.LodAerialHeightFalloff);
             aerialBaseY = config.LodAerialBaseY;
+            worldEdgeOn = config.LodWorldEdge;
+            var wext = config.LodWorldExtent;
+            if (wext != null && wext.Length >= 4)
+            { worldExtMinX = wext[0]; worldExtMinZ = wext[1]; worldExtMaxX = wext[2]; worldExtMaxZ = wext[3]; }
+            worldEdgeInset = (float)config.LodWorldEdgeInset;
+            worldEdgeFade = (float)config.LodWorldEdgeFade;
             var beta = config.LodAerialBeta;
             aerialBetaR = beta != null && beta.Length > 0 ? Math.Max(0f, beta[0]) : 0.23f;
             aerialBetaG = beta != null && beta.Length > 1 ? Math.Max(0f, beta[1]) : 0.45f;
@@ -194,10 +207,12 @@ namespace TopoHorizon
                 {
                     var nb = new LodNeighbors { West = job.GW, East = job.GE, North = job.GN, South = job.GS };
                     // Level 0 is raw chunk columns (the fold only void-fills levels
-                    // ≥1), so it carries real underground caves that the mesher would
-                    // render as see-through interior gaps ("x-ray tunnels"). Close
-                    // them before meshing. Higher levels are already void-filled.
-                    var grid = job.L == 0 ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
+                    // ≥1), so it carries real underground caves. The legacy fix void-
+                    // filled them (sealing caves but collapsing overhangs). Exterior-
+                    // shell Step 1: when level0VoidFill is off, leave the raw gaps and
+                    // let the depth-FBO self-occlusion resolve the caves, preserving
+                    // overhangs. Higher levels are already void-filled in storage.
+                    var grid = (job.L == 0 && level0VoidFill) ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
                     mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight);
                 }
                 catch { mesh = null; }
@@ -414,9 +429,21 @@ namespace TopoHorizon
             shaderProg.Uniform("aerialAirColor", new Vec3f(airR, airG, airB));
             shaderProg.Uniform("aerialHeightFalloff", aerialHeightFalloff);
             shaderProg.Uniform("aerialBaseY", aerialBase);
+
+            // World-edge fade/cull: box inset from the world extent, expressed relative
+            // to the mesh origin (small numbers -> fp32-safe in the shader).
+            shaderProg.Uniform("worldEdgeOn", worldEdgeOn ? 1f : 0f);
+            shaderProg.Uniform("worldEdgeMin", new Vec2f(
+                (float)(worldExtMinX + worldEdgeInset - originX),
+                (float)(worldExtMinZ + worldEdgeInset - originZ)));
+            shaderProg.Uniform("worldEdgeMax", new Vec2f(
+                (float)(worldExtMaxX - worldEdgeInset - originX),
+                (float)(worldExtMaxZ - worldEdgeInset - originZ)));
+            shaderProg.Uniform("worldEdgeFade", worldEdgeFade);
             shaderProg.Uniform("camY", (float)entity.CameraPos.Y);
 
             int drawn = 0, culled = 0;
+            long drawnVerts = 0, drawnTris = 0;   // summed over the active (mutually-exclusive) primary pass
             if (seamComposite)
             {
                 // R34: render the WHOLE LOD into the depth-FBO with the pushed-near
@@ -442,7 +469,7 @@ namespace TopoHorizon
                     if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
                     if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
                     capi.Render.RenderMesh(t.Ref);
-                    drawn++;
+                    drawn++; drawnVerts += t.Verts; drawnTris += t.Tris;
                 }
                 shaderProg.Stop();
                 platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
@@ -458,7 +485,7 @@ namespace TopoHorizon
                     if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
                     if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
                     capi.Render.RenderMesh(t.Ref);
-                    drawn++;
+                    drawn++; drawnVerts += t.Verts; drawnTris += t.Tris;
                 }
 
                 // R28 far pass: render the far LOD (beyond farBoundary) into our own
@@ -508,6 +535,7 @@ namespace TopoHorizon
 
             shaderProg.Stop();
             lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending; lastTiles = tiles.Count;
+            lastFrameVerts = drawnVerts; lastFrameTris = drawnTris;
         }
 
         // Pre-resolve every block's colour on the main thread so workers never call
@@ -562,8 +590,8 @@ namespace TopoHorizon
                 {
                     int nx = cnx + dx, nz = cnz + dz;
                     if (!pyramid.TryGet(nx, nz, level, out var g) || g == null) { missing++; continue; }
-                    // Mirror the worker: void-fill the level-0 grid; neighbours are raw.
-                    var grid = level == 0 ? LodColumnDownsampler.FillVoids(g) : g;
+                    // Mirror the worker: void-fill the level-0 grid only when enabled.
+                    var grid = (level == 0 && level0VoidFill) ? LodColumnDownsampler.FillVoids(g) : g;
                     var nb = new LodNeighbors
                     {
                         West = DemoNeighbor(nx - 1, nz, level),
@@ -642,6 +670,7 @@ namespace TopoHorizon
 
             tile.BuiltFrom.Clear();
             foreach (var m in resident) tile.BuiltFrom.Add(m);
+            tile.Verts = combined.VerticesCount; tile.Tris = combined.IndicesCount / 3;
             tile.Ref = combined.VerticesCount > 0 ? capi.Render.UploadMesh(combined) : null;
         }
 
@@ -681,6 +710,7 @@ namespace TopoHorizon
             int vd = ResolveViewDist();
             float wc = config.LodCullUnderwaterInDisc ? vd * config.LodWaterCutoffFrac : 0f;
             return $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
+                 + $"verts={lastFrameVerts:N0} tris={lastFrameTris:N0} "
                  + $"pending={lastFramePending} nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
                  + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}] "
                  + $"| viewDist={vd} nearCut={EffectiveNearCutoff(vd):F0} overlap={config.LodFogOverlapBlocks} "
@@ -1149,6 +1179,34 @@ void main() {
                 ? "Unified seam depth-composite is ON (whole LOD -> depth-FBO -> per-fragment composite; near plane decoupled from the scene buffer)."
                 : "Unified seam depth-composite is OFF (R4f..R33 shared-buffer seam: engine-projection near pass + per-vertex depth bias).";
 
+        // Exterior-shell Step 1: void-fill the level-0 (per-block) ring before meshing.
+        // OFF (default) leaves raw column gaps so overhangs survive and caves render via
+        // the depth-FBO self-occlusion; ON restores the legacy cave-sealing fill. Baked
+        // into the mesh, so toggling re-meshes the cached tiles.
+        private bool level0VoidFill;   // initialised from config in the ctor
+
+        public string ToggleVoidFill()
+        {
+            level0VoidFill = !level0VoidFill;
+            InvalidateMeshes();
+            return VoidFillStatus();
+        }
+
+        private string VoidFillStatus()
+            => level0VoidFill
+                ? "Level-0 void-fill is ON (legacy: interior air gaps filled before meshing -- caves sealed, overhangs collapsed)."
+                : "Level-0 void-fill is OFF (raw column gaps kept -- overhangs preserved; caves resolved by the depth-FBO self-occlusion). Needs seam depth-composite ON.";
+
+        // Drop every cached node mesh + stitched tile + in-flight job so the render loop
+        // re-meshes from scratch with the current settings (used by mesh-affecting toggles).
+        private void InvalidateMeshes()
+        {
+            foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
+            tiles.Clear();
+            nodeCache.Clear();
+            inFlight.Clear();
+        }
+
         // --- Aerial perspective live controls (uniforms pushed each frame, no reload) ---
         public string SetAerial(bool on) { aerialOn = on; return AerialStatus(); }
         public string ToggleAerial() { aerialOn = !aerialOn; return AerialStatus(); }
@@ -1156,6 +1214,18 @@ void main() {
         public string SetAerialDensity(float v) { aerialDensity = Math.Max(0f, v); return AerialStatus(); }
         public string SetAerialTint(float v) { aerialTint = Math.Clamp(v, 0f, 1f); return AerialStatus(); }
         public string SetAerialHeight(float falloff) { aerialHeightFalloff = Math.Max(0f, falloff); return AerialStatus(); }
+
+        // --- World-edge fade/cull live controls (shader uniforms; no re-mesh) ---
+        public string WorldEdgeStatus()
+            => worldEdgeOn
+                ? string.Format("World-edge fade ON: cull box X[{0:0}..{1:0}] Z[{2:0}..{3:0}] (extent inset {4:0}), dissolve {5:0} blocks ({6}).",
+                    worldExtMinX + worldEdgeInset, worldExtMaxX - worldEdgeInset,
+                    worldExtMinZ + worldEdgeInset, worldExtMaxZ - worldEdgeInset,
+                    worldEdgeInset, worldEdgeFade, worldEdgeFade > 0 ? "dissolve" : "hard cut")
+                : "World-edge fade OFF.";
+        public string SetWorldEdge(bool on) { worldEdgeOn = on; return WorldEdgeStatus(); }
+        public string SetWorldEdgeInset(double v) { worldEdgeInset = (float)Math.Max(0, v); worldEdgeOn = true; return WorldEdgeStatus(); }
+        public string SetWorldEdgeFade(double v) { worldEdgeFade = (float)Math.Max(0, v); worldEdgeOn = true; return WorldEdgeStatus(); }
         public string AerialStatus()
         {
             float baseY = aerialBaseY ?? (config.SeaLevelBlockOverride ?? 110);

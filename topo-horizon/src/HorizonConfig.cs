@@ -260,6 +260,29 @@ namespace TopoHorizon
         public float? LodAerialBaseY { get; set; } = null;
 
         /// <summary>
+        /// World-edge fade/cull for a BOUNDED world: hide the hard "wall" where the
+        /// heightmap ends (terrain snaps to sea level) by culling the LOD outside an
+        /// axis-aligned world box and dissolving the last <see cref="LodWorldEdgeFade"/>
+        /// blocks into the horizon airlight. On by default (hard cut at inset 1000);
+        /// live toggle <c>.topohorizon worldedge</c>. Client-side, shader uniforms only.
+        /// </summary>
+        public bool LodWorldEdge { get; set; } = true;
+
+        /// <summary>
+        /// The full generated-world box in ABSOLUTE world blocks: [minX, minZ, maxX, maxZ].
+        /// Default is the measured portland2 extent (center 512000 +/- 24576). The
+        /// effective cull box is this inset by <see cref="LodWorldEdgeInset"/> per side.
+        /// </summary>
+        public double[] LodWorldExtent { get; set; } = { 487424, 487424, 536576, 536576 };
+
+        /// <summary>Blocks to inset the cull box inward from <see cref="LodWorldExtent"/> per side.</summary>
+        public double LodWorldEdgeInset { get; set; } = 1000;
+
+        /// <summary>Dissolve margin in blocks: terrain ramps to horizon airlight over the last
+        /// this-many blocks before the box edge. 0 = hard cut (no dissolve).</summary>
+        public double LodWorldEdgeFade { get; set; } = 0;
+
+        /// <summary>
         /// M3 terrain-look: strength (0..1) of hillshade (slope) shading baked into
         /// the LOD's top faces. The LOD is a staircase of horizontal top quads, all
         /// lit by the same constant top factor, so a tilted hillside renders as flat
@@ -386,6 +409,22 @@ namespace TopoHorizon
         /// found it a clear improvement over the shared-buffer seam at every distance.
         /// </summary>
         public bool LodSeamDepthComposite { get; set; } = true;
+
+        /// <summary>
+        /// Exterior-shell Step 1: void-fill the level-0 (per-block) LOD ring before
+        /// meshing. true = the legacy behaviour (<see cref="LodColumnDownsampler.FillVoids"/>
+        /// fills every interior air gap, so a column is solid from its lowest to its
+        /// highest block -- seals underground caves but also collapses real overhangs,
+        /// e.g. the air under a tree's branches). false = leave the raw column gaps and
+        /// rely on the depth-FBO self-occlusion (<see cref="LodSeamDepthComposite"/>) to
+        /// resolve the caves, preserving overhangs. DEFAULT FALSE to eval the shell
+        /// hypothesis: with the FBO depth-test owning self-occlusion, raw daylighting
+        /// caves should render as recesses/through-tunnels rather than x-ray. Client-
+        /// side, no rebuild (level-0 is meshed from the raw column store). Live toggle:
+        /// <c>.topohorizon voidfill</c>; toggling re-meshes the cached tiles. Levels >=1
+        /// are still void-filled in storage (downsampler Phase 3) until a pyramid rebuild.
+        /// </summary>
+        public bool LodLevel0VoidFill { get; set; } = false;
 
         /// <summary>
         /// R34 seam composite: small positive window-depth bias (0..1 scale) added to
