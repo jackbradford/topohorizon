@@ -86,6 +86,12 @@ namespace TopoHorizon
         // Liquid block ids, resolved on the main thread in WarmColors (before any
         // worker meshes), then read-only — workers tag water columns with it.
         private readonly HashSet<int> liquidIds = new();
+        // Bare-rock (stone/ore/mantle) block ids, resolved in WarmColors -- the riser
+        // drape paints over everything EXCEPT these (and liquids), so grass/soil/sand/
+        // plant slopes get the surface colour while real cliffs keep their cross-section.
+        private readonly HashSet<int> rockIds = new();
+        private bool drapeSoilRisers;   // initialised from config in the ctor
+        private int drapeFlattenLevel;  // LOD level >= this: sides flattened to the surface look
         private Thread[] workers;
         private volatile bool workerStop;
         private bool colorsWarmed;
@@ -161,6 +167,8 @@ namespace TopoHorizon
             snowTempThreshold = config.LodSnowTempThreshold;
             seamCompositeOn = config.LodSeamDepthComposite;
             level0VoidFill = config.LodLevel0VoidFill;
+            drapeSoilRisers = config.LodDrapeSoilRisers;
+            drapeFlattenLevel = config.LodDrapeFlattenLevel;
             aerialOn = config.LodAerialPerspective;
             aerialStrength = Math.Clamp(config.LodAerialStrength, 0f, 1f);
             aerialDensity = Math.Max(0f, config.LodAerialDensity);
@@ -213,7 +221,7 @@ namespace TopoHorizon
                     // let the depth-FBO self-occlusion resolve the caves, preserving
                     // overhangs. Higher levels are already void-filled in storage.
                     var grid = (job.L == 0 && level0VoidFill) ? LodColumnDownsampler.FillVoids(job.Grid) : job.Grid;
-                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight);
+                    mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default, IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight, DrapeSurfaceArg, drapeFlattenLevel);
                 }
                 catch { mesh = null; }
                 int minY = int.MaxValue, maxY = int.MinValue;
@@ -230,6 +238,11 @@ namespace TopoHorizon
 
         private int ColorFromCache(int blockId) => colorCache.TryGetValue(blockId, out var c) ? c : 0x808080;
         private bool IsLiquidCached(int blockId) => liquidIds.Contains(blockId);
+        // Drape classifier handed to the mesher (method group -> no Func cast needed).
+        // Drape ANY surface that isn't bare rock or liquid (grass/soil/sand/gravel/plant)
+        // -- robust where a vegetated surface is a grass PLANT or a grass-tinted soil
+        // variant rather than the bare Soil material. Live flag, so a toggle re-meshes.
+        private bool DrapeSurfaceArg(int blockId) => drapeSoilRisers && !rockIds.Contains(blockId) && !liquidIds.Contains(blockId);
 
         public void OnRenderFrame(float deltaTime, EnumRenderStage stage)
         {
@@ -553,7 +566,10 @@ namespace TopoHorizon
             {
                 if (b == null) continue;
                 try { colorCache[b.BlockId] = ColorFor(b.BlockId, pos); } catch { }
-                if (b.BlockMaterial == EnumBlockMaterial.Liquid) liquidIds.Add(b.BlockId);
+                var mat = b.BlockMaterial;
+                if (mat == EnumBlockMaterial.Liquid) liquidIds.Add(b.BlockId);
+                else if (mat == EnumBlockMaterial.Stone || mat == EnumBlockMaterial.Ore || mat == EnumBlockMaterial.Mantle)
+                    rockIds.Add(b.BlockId);
             }
             colorsWarmed = true;
         }
@@ -604,7 +620,8 @@ namespace TopoHorizon
                         South = DemoNeighbor(nx, nz + 1, level),
                     };
                     var mesh = LodColumnMesher.BuildMesh(grid, originX, originZ, ColorFromCache, nb, default,
-                        IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight);
+                        IsLiquidCached, config.LodSlopeShade, config.LodHeightMesh, config.LodAmbientOcclusion, config.LodFractionalHeight,
+                        DrapeSurfaceArg, drapeFlattenLevel);
                     if (mesh == null || mesh.VerticesCount == 0) continue;
                     demoMeshes.Add(capi.Render.UploadMesh(mesh));
                     built++; verts += mesh.VerticesCount;
@@ -1209,6 +1226,31 @@ void main() {
             tiles.Clear();
             nodeCache.Clear();
             inFlight.Clear();
+        }
+
+        // Riser drape: paint side faces of grass/soil columns with the surface colour so
+        // distant slopes stop peppering grey/cream. Baked into the mesh, so toggling re-meshes.
+        public string ToggleDrape()
+        {
+            drapeSoilRisers = !drapeSoilRisers;
+            InvalidateMeshes();
+            return DrapeStatus();
+        }
+
+        private string DrapeStatus()
+            => drapeSoilRisers
+                ? "Riser drape is ON (grass/soil slopes painted with the surface colour; cliffs/rock keep their layers)."
+                : "Riser drape is OFF (risers show the exposed subsurface -- distant slopes pepper grey/cream).";
+
+        // Distant side-flatten level: at LOD level >= this, sub-column sides render like the
+        // top (uniform surface mass). Baked into the mesh, so changing it re-meshes.
+        public string SetDrapeFlatten(int level)
+        {
+            drapeFlattenLevel = Math.Max(0, level);
+            InvalidateMeshes();
+            return drapeFlattenLevel >= 99
+                ? "Distant side-flatten OFF (all levels show real riser shading/subsurface)."
+                : $"Distant side-flatten ON at LOD level >= {drapeFlattenLevel}: those columns render as a uniform surface-coloured mass.";
         }
 
         // --- Aerial perspective live controls (uniforms pushed each frame, no reload) ---

@@ -427,6 +427,38 @@ namespace TopoHorizon
         public bool LodLevel0VoidFill { get; set; } = false;
 
         /// <summary>
+        /// Riser drape: on grass/soil/gravel/sand surfaces, colour the LOD's side (riser)
+        /// faces with the surface block's colour instead of the exposed subsurface, so
+        /// distant slopes read as solid ground rather than a grey/cream "peppery" pepper
+        /// of dirt/stone. Gated to soil-like surfaces so real cliffs/exposed rock keep
+        /// their layered cross-section. On by default; live toggle <c>.topohorizon drape</c>
+        /// (re-meshes). Client-side, no rebuild.
+        /// </summary>
+        public bool LodDrapeSoilRisers { get; set; } = true;
+
+        /// <summary>
+        /// Distant side-flatten: at LOD DetailLevel &gt;= this, render every sub-column's
+        /// side faces like its TOP face (surface colour, top brightness, no AO, surface
+        /// light) so a far hill reads as one uniform surface-coloured mass instead of a
+        /// stack of grey-shaded subsurface risers. Near levels (&lt; this) keep real riser
+        /// detail. 99 = off. Live: <c>.topohorizon flatten &lt;level&gt;</c> (re-meshes).
+        /// </summary>
+        public int LodDrapeFlattenLevel { get; set; } = 99;
+
+        /// <summary>
+        /// CLIENT-side altitude-temperature lapse divisor (decoupled, opt-in). VS cools
+        /// temperature with altitude by (Y-seaLevel)/1.5 (~157 C/km) on the CLIENT. A
+        /// server that runs a gentler lapse for real 1 m terrain (e.g. the Topo worldgen
+        /// mod's altitudeTempLapseDivisor) patches the SERVER only -- so the client still
+        /// renders temperature/snow/grass with the stock 1.5 and distant hills look
+        /// frozen even though the server's climate is warm. Set this EQUAL to the server's
+        /// divisor (e.g. 36) so client visuals match. 0 (default) = OFF: leave the client
+        /// at vanilla 1.5, so topo-horizon stands alone on a normal world. No dependency
+        /// on any worldgen mod -- it just mirrors the value you set. See ClientLapsePatch.
+        /// </summary>
+        public double ClientAltitudeTempLapseDivisor { get; set; } = 0;
+
+        /// <summary>
         /// R34 seam composite: small positive window-depth bias (0..1 scale) added to
         /// the LOD's re-encoded depth in the composite so real terrain wins ties in the
         /// overlap band (the composite-side analog of the old per-vertex +0.0001 depth

@@ -70,7 +70,7 @@ namespace TopoHorizon
         // Clamp the per-column slope multiplier so a cliff can't blow out / crush.
         private const float SlopeMin = 0.55f, SlopeMax = 1.35f;
 
-        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false, float ambientOcclusion = 0f, float fractionalHeight = 0f)
+        public static MeshData BuildMesh(LodColumnGrid grid, double originX, double originZ, Func<int, int> colorOf, LodNeighbors neighbors, LodNeighborsAssumeCovered assumeCovered, Func<int, bool> isLiquid = null, float slopeShade = 0f, bool heightMesh = false, float ambientOcclusion = 0f, float fractionalHeight = 0f, Func<int, bool> isSoilSurface = null, int flattenSidesLevel = 99)
         {
             // R19 terrain-look prototype: a continuous triangulated surface instead
             // of the cuboid staircase (see BuildHeightMesh). Replaces tops AND sides.
@@ -156,6 +156,24 @@ namespace TopoHorizon
                     // sits against lower terrain). Neighbour surface heights via
                     // SurfaceHeightAt (cross-node aware). aoStrength 0 = old flat look.
                     int surfTop = segs[segs.Length - 1].TopY;
+                    // Drape (riser de-pepper): on non-rock (grass/soil/sand/plant)
+                    // surfaces, paint the side (riser) faces with the surface block's
+                    // colour instead of the exposed subsurface (dirt/stone) so distant
+                    // slopes read as solid ground, not a grey/black/white pepper. Skipped
+                    // for bare rock so real cliffs still show their layered cross-section.
+                    var surfSeg = segs[segs.Length - 1];
+                    // Distant levels (DetailLevel >= flattenSidesLevel): collapse the column
+                    // to its SURFACE appearance so it reads as one uniform surface-coloured
+                    // mass, not a stack of grey-shaded subsurface risers. Force the drape
+                    // (even over rock -- sub-pixel at range) and render the sides like a TOP
+                    // face: surface colour, top brightness (no side-shade), no AO, surface
+                    // light. flattenSidesLevel 99 = off (near levels keep real riser detail).
+                    bool flatten = grid.DetailLevel >= flattenSidesLevel;
+                    bool drape = flatten || (isSoilSurface != null && isSoilSurface(surfSeg.BlockId));
+                    int surfaceRgb = drape ? ColorOfSeg(surfSeg, colorOf) : 0;
+                    float sideShEW = flatten ? ShTop : ShEW;
+                    float sideShNS = flatten ? ShTop : ShNS;
+                    int flatSideLight = flatten ? ((surfSeg.SkyLight & 0x1F) | ((surfSeg.BlockLight & 0x1F) << 5)) : 0;
                     float aoNW = 1f, aoNE = 1f, aoSE = 1f, aoSW = 1f, aoBot = 1f;
                     if (ambientOcclusion > 0f)
                     {
@@ -173,6 +191,7 @@ namespace TopoHorizon
                         aoSW = AoCorner(surfTop, hW, hS, hSW, ambientOcclusion); // (x0,z1)
                         aoBot = 1.0f - ambientOcclusion * 0.5f;
                     }
+                    float sideAoB = flatten ? 1f : aoBot;
 
                     for (int i = 0; i < segs.Length; i++)
                     {
@@ -189,6 +208,7 @@ namespace TopoHorizon
                             tf = t + (fracTop - t) * fractionalHeight;
                         }
                         int rgb = ColorOfSeg(s, colorOf);
+                        int sideRgb = drape ? surfaceRgb : rgb;   // risers use the surface colour when draping
                         // Pack the segment's captured light into the vertex
                         // flags attribute (5 bits sky, 5 bits block — matches
                         // VS's MaxLightLevel of 32). The fragment shader
@@ -206,6 +226,10 @@ namespace TopoHorizon
                         int lightFaceNS  = lightPacked | (1 << 10) | waterBit;
                         int lightFaceEW  = lightPacked | (2 << 10) | waterBit;
                         int lightFaceTop = lightPacked | (3 << 10) | waterBit;
+                        // Distant flatten: sides borrow the SURFACE light so they don't darken
+                        // with the subsurface's captured light (which reads as grey at range).
+                        int sideLightEW = flatten ? (flatSideLight | (2 << 10) | waterBit) : lightFaceEW;
+                        int sideLightNS = flatten ? (flatSideLight | (1 << 10) | waterBit) : lightFaceNS;
 
                         // bottom — occluded by an adjacent segment directly below
                         if (!(i > 0 && segs[i - 1].TopY == b))
@@ -231,16 +255,16 @@ namespace TopoHorizon
                         // verts darkened (aoBot), top two left bright.
                         var westG = cx > 0 ? grid : neighbors.West;
                         if (!(westG == null ? assumeCovered.West : SolidInRect(westG, colWX - 1, colWX, colWZ, colWZ + step, b, t)))
-                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(rgb, ShEW), lightFaceEW, aoBot, aoBot, 1f, 1f); // west
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x0, bf, z1, x0, tf, z1, x0, tf, z0, Shade(sideRgb, sideShEW), sideLightEW, sideAoB, sideAoB, 1f, 1f); // west
                         var eastG = cx < N - 1 ? grid : neighbors.East;
                         if (!(eastG == null ? assumeCovered.East : SolidInRect(eastG, colWX + step, colWX + step + 1, colWZ, colWZ + step, b, t)))
-                            AddQuadAO(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(rgb, ShEW), lightFaceEW, aoBot, aoBot, 1f, 1f); // east
+                            AddQuadAO(verts, cols, flags, idx, x1, bf, z0, x1, bf, z1, x1, tf, z1, x1, tf, z0, Shade(sideRgb, sideShEW), sideLightEW, sideAoB, sideAoB, 1f, 1f); // east
                         var northG = cz > 0 ? grid : neighbors.North;
                         if (!(northG == null ? assumeCovered.North : SolidInRect(northG, colWX, colWX + step, colWZ - 1, colWZ, b, t)))
-                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(rgb, ShNS), lightFaceNS, aoBot, aoBot, 1f, 1f); // north
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z0, x1, bf, z0, x1, tf, z0, x0, tf, z0, Shade(sideRgb, sideShNS), sideLightNS, sideAoB, sideAoB, 1f, 1f); // north
                         var southG = cz < N - 1 ? grid : neighbors.South;
                         if (!(southG == null ? assumeCovered.South : SolidInRect(southG, colWX, colWX + step, colWZ + step, colWZ + step + 1, b, t)))
-                            AddQuadAO(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(rgb, ShNS), lightFaceNS, aoBot, aoBot, 1f, 1f); // south
+                            AddQuadAO(verts, cols, flags, idx, x0, bf, z1, x1, bf, z1, x1, tf, z1, x0, tf, z1, Shade(sideRgb, sideShNS), sideLightNS, sideAoB, sideAoB, 1f, 1f); // south
                     }
                 }
             }

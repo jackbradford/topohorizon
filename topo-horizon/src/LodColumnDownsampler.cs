@@ -95,6 +95,12 @@ namespace TopoHorizon
             // Per-Y decision array (reused): the solid-vs-air majority result
             // (0 = air majority, else the winning block id).
             var outBidByY = new int[ySpan];
+            // Surface-material tally (reused): counts each source column's TOPMOST
+            // (surface) block, so the coarse surface colour comes from the actual
+            // surface (grass/soil) -- not the per-Y majority at the surface height,
+            // which on a slope is dominated by the taller columns' SUBSURFACE (stone/
+            // dirt) and made distant slopes pepper grey/cream.
+            var surfaceCounts = new Dictionary<int, int>(4);
 
             for (int cz = 0; cz < coarseEdge; cz++)
             {
@@ -111,6 +117,7 @@ namespace TopoHorizon
                         skySumAtY[y] = 0;
                         blkSumAtY[y] = 0;
                     }
+                    surfaceCounts.Clear();
 
                     // Stamp each source column's segments into the per-Y tally.
                     bool anyContent = false;
@@ -121,6 +128,11 @@ namespace TopoHorizon
                             var col = grid.Column(srcX0 + dx, srcZ0 + dz);
                             if (col.Length == 0) continue;
                             anyContent = true;
+                            // Tally this column's surface (topmost) block for the coarse
+                            // surface colour (see surfaceCounts).
+                            int topBid = col[col.Length - 1].BlockId;
+                            surfaceCounts.TryGetValue(topBid, out int tsc);
+                            surfaceCounts[topBid] = tsc + 1;
                             foreach (var seg in col)
                             {
                                 int sy0 = seg.BottomY - minY;
@@ -230,14 +242,15 @@ namespace TopoHorizon
                     // solid fraction (the 0.5 crossing). Both kill the cell-to-cell flips
                     // that mode/threshold filters cause -- the distant grain. Computed
                     // from the existing per-Y counts at the surface level lastH.
-                    int surfBid2 = 0, surfMixW = 0, surfTopFrac = 0;
+                    int surfBid1 = 0, surfBid2 = 0, surfMixW = 0, surfTopFrac = 0;
                     {
                         int b1 = -1, c1 = -1, b2 = -1, c2 = -1;
-                        foreach (var kv in blockCountsByY[lastH])
+                        foreach (var kv in surfaceCounts)
                         {
                             if (kv.Value > c1 || (kv.Value == c1 && kv.Key < b1)) { b2 = b1; c2 = c1; b1 = kv.Key; c1 = kv.Value; }
                             else if (kv.Value > c2 || (kv.Value == c2 && kv.Key < b2)) { b2 = kv.Key; c2 = kv.Value; }
                         }
+                        if (b1 >= 0) surfBid1 = b1;
                         if (c2 > 0) { surfBid2 = b2; surfMixW = (int)Math.Round(255.0 * c2 / (c1 + c2)); }
                         float solidFracTop = (float)solidCountAtY[lastH] / totalCols;
                         if (solidFracTop > 1f) solidFracTop = 1f; else if (solidFracTop < 0f) solidFracTop = 0f;
@@ -251,7 +264,7 @@ namespace TopoHorizon
                         {
                             BottomY = (ushort)(runBottomY + minY),
                             TopY = (ushort)(lastH + 1 + minY),
-                            BlockId = prevBid,
+                            BlockId = surfBid1 != 0 ? surfBid1 : prevBid,   // actual surface material, not the per-Y subsurface mix
                             BlockLight = (byte)(runBlkSum / denom),
                             SkyLight = (byte)(runSkySum / denom),
                             BlockId2 = surfBid2,
