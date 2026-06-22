@@ -75,7 +75,11 @@ namespace TopoHorizon
 
         public LodColumnGrid ToGrid()
         {
-            int n = SegPackedY.Length;
+            // protobuf-net round-trips a zero-length packed array as null, so a
+            // zero-segment grid (an empty far-edge node beyond the world data)
+            // deserializes with SegPackedY/SegBlockId/SegPackedLight == null.
+            // Treat null as zero segments; the loop below then never indexes them.
+            int n = SegPackedY?.Length ?? 0;
             var segs = new LodSegment[n];
             bool hasMix = SegBlockId2 != null && SegMix != null;
             for (int i = 0; i < n; i++)
