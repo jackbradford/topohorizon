@@ -46,6 +46,7 @@ namespace TopoHorizon
         private readonly LodNodePyramid pyramid;
         private readonly int maxLevel;
         private readonly int ringWidthNodes;
+        private readonly int[] explicitRingOffsets;   // seam-relative per-level outer radii (chunks); null = use formula
 
         private double originX, originZ;
         private bool originSet;
@@ -159,6 +160,28 @@ namespace TopoHorizon
             this.pyramid = pyramid;
             this.maxLevel = Math.Max(1, maxLevel);
             this.ringWidthNodes = Math.Max(2, ringWidthNodes);
+
+            // Optional explicit per-level ring extents override the formula.
+            // Validity (strictly-increasing positive) is seam-independent, so probe
+            // once here with seam 0; keep the raw offsets when valid, else warn and
+            // fall through to the seam-anchored formula.
+            var lvlOuter = config.LodClipmapLevelOuterChunks;
+            if (lvlOuter != null && lvlOuter.Length > 0)
+            {
+                if (LodClipmapPlan.ExplicitRings(0, lvlOuter, this.maxLevel) != null)
+                {
+                    explicitRingOffsets = lvlOuter;
+                    capi.Logger.Notification(
+                        "[TopoHorizon] clipmap rings: explicit per-level outer radii (chunks past seam) [{0}], capped to maxLevel {1}",
+                        string.Join(",", lvlOuter), this.maxLevel);
+                }
+                else
+                {
+                    capi.Logger.Warning(
+                        "[TopoHorizon] LodClipmapLevelOuterChunks must be strictly-increasing positive ints; "
+                        + "ignoring it and using the seam-anchored formula (ringWidth {0}).", this.ringWidthNodes);
+                }
+            }
             waterColorOverride = ParseHexColor(config.LodWaterColorHex);
             snowStrength = Math.Clamp(config.LodSnowStrength, 0f, 1f);
             snowLine = config.LodSnowLine;
@@ -286,7 +309,9 @@ namespace TopoHorizon
 
             if (rings == null || seam != ringsSeam)
             {
-                rings = LodClipmapPlan.SeamAnchoredRings(seam, ringWidthNodes, maxLevel);
+                rings = explicitRingOffsets != null
+                    ? LodClipmapPlan.ExplicitRings(seam, explicitRingOffsets, maxLevel)
+                    : LodClipmapPlan.SeamAnchoredRings(seam, ringWidthNodes, maxLevel);
                 ringsSeam = seam;
             }
 

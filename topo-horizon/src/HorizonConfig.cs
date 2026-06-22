@@ -168,6 +168,25 @@ namespace TopoHorizon
         public int LodClipmapRingWidthNodes { get; set; } = 8;
 
         /// <summary>
+        /// M3/P4: OPTIONAL explicit per-level clipmap ring extents, overriding the
+        /// <see cref="LodClipmapRingWidthNodes"/> geometric formula. Entry ℓ is
+        /// level ℓ's OUTER Chebyshev radius in CHUNKS MEASURED PAST THE SEAM (the
+        /// real-chunk edge), so the ramp still tracks view distance: ring ℓ spans
+        /// from the previous level's outer radius out to seam + this[ℓ]. Lets you
+        /// place each LOD level's hand-off by hand, e.g. "level 0 out to seam+16,
+        /// level 1 to seam+40, …" instead of the fixed doubling curve.
+        ///
+        /// Values must be strictly-increasing positive ints. The array is capped
+        /// to <see cref="LodMaxNodeLevel"/>+1 entries (extra ignored); a SHORTER
+        /// array yields a shorter horizon (only levels 0..length-1 render).
+        /// null/empty (default) → use the seam-anchored formula. The formula's
+        /// defaults equal [8,24,56,120,248,504,1016,2040,4088] (= 8·(2^(ℓ+1)−1)),
+        /// so that array reproduces the stock ramp — edit entries to reshape it.
+        /// Invalid arrays are ignored (logged at startup) and fall back to the formula.
+        /// </summary>
+        public int[] LodClipmapLevelOuterChunks { get; set; } = null;
+
+        /// <summary>
         /// M3/P4c: max node-meshes the clipmap renderer (re)builds per frame.
         /// Lower = smoother movement (smaller per-frame mesh-build spike) but more
         /// far-field pop-in; higher = faster fill but movement hitches. Tile-

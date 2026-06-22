@@ -56,6 +56,33 @@ namespace TopoHorizon
         }
 
         /// <summary>
+        /// Build rings from an explicit per-level list of outer radii given in
+        /// CHUNKS PAST THE SEAM (so they track view distance like
+        /// <see cref="SeamAnchoredRings"/>): levelOuter[ℓ] = seam + offsetsPastSeam[ℓ].
+        /// Trimmed to <paramref name="maxLevel"/>+1 entries (the pyramid only holds
+        /// levels 0..maxLevel). Returns null when the offsets are absent, empty, or
+        /// not strictly-increasing positive ints — callers should then fall back to
+        /// <see cref="SeamAnchoredRings"/>. (Strict-increase/positivity is
+        /// seam-independent, so callers can validate once with any seam.)
+        /// </summary>
+        public static int[] ExplicitRings(int seamChunks, int[] offsetsPastSeam, int maxLevel)
+        {
+            if (offsetsPastSeam == null || offsetsPastSeam.Length == 0) return null;
+            int s = Math.Max(0, seamChunks);
+            int n = Math.Min(offsetsPastSeam.Length, Math.Max(1, maxLevel) + 1);
+            var outer = new int[n];
+            int prev = 0;                                  // forces offsets[0] >= 1
+            for (int level = 0; level < n; level++)
+            {
+                int off = offsetsPastSeam[level];
+                if (off <= prev) return null;              // strictly increasing & positive
+                outer[level] = s + off;
+                prev = off;
+            }
+            return outer;
+        }
+
+        /// <summary>
         /// Append the rendered node set for a camera at chunk
         /// (<paramref name="camChunkX"/>,<paramref name="camChunkZ"/>) to
         /// <paramref name="outNodes"/>. <paramref name="levelOuterChunks"/>[ℓ] is
