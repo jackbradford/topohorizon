@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using Vintagestory.API.Client;
+using Vintagestory.API.Config;     // GamePaths.Logs (trace file)
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.Client;         // R28: ScreenManager.Platform (public static)
@@ -64,8 +66,15 @@ namespace TopoHorizon
             public float MinX, MaxX, MinZ, MaxZ;
             public int Verts, Tris;        // geometry of the stitched mesh (perf accounting)
             public readonly HashSet<(int X, int Z)> BuiltFrom = new();
+            public long RetiredAtFrame;    // M3/P5b: frame this tile left `desired` (0 = active)
         }
         private readonly Dictionary<(int TX, int TZ, int L), Tile> tiles = new();
+        // M3/P5b anti-pop: tiles that left `desired` (a ring re-snapped on movement)
+        // but are KEPT DRAWN until their replacement coverage is built, then deleted --
+        // so a re-snap no longer flashes a hole while the new tile streams in. Bounded:
+        // only the boundary tiles currently in transition, held a few frames each.
+        private readonly Dictionary<(int TX, int TZ, int L), Tile> retired = new();
+        private readonly List<(int TX, int TZ, int L)> _retiredEvict = new();
 
         private sealed class NodeMesh
         {
@@ -108,6 +117,14 @@ namespace TopoHorizon
         private int ringsSeam = -1;
 
         private int lastFrameDrawn, lastFrameCulled, lastFramePending, lastTiles;
+        // pending breakdown: nodata=no node on disk (phantom far-ring, expected),
+        // load=node exists & is loading from disk, mesh=nodes resident but tile not
+        // yet meshed, cap=ready but deferred by the per-frame build cap.
+        private int lastPendNoData, lastPendLoad, lastPendMesh, lastPendCap;
+        private int lastFrameGapsVis, lastFrameGapsOff;   // undrawn data tiles: on-screen (true holes) vs off-screen
+        // per-frame stat trace (catches transient pops during movement)
+        private bool traceOn;
+        private StreamWriter traceWriter;
         private long lastFrameVerts, lastFrameTris;   // LOD geometry submitted this frame
 
         // --- demo-lod debug overlay (.topohorizon demo-lod <level> [radius]) ---
@@ -140,6 +157,27 @@ namespace TopoHorizon
         private bool worldEdgeOn;
         private double worldExtMinX, worldExtMinZ, worldExtMaxX, worldExtMaxZ;
         private float worldEdgeInset, worldEdgeFade;
+
+        // --- M3/P5a always-resident coarse base layer (live-tunable via
+        // `.topohorizon base`). The base-fill level covers the whole disc under the
+        // finer rings so a finer ring's transient streaming gap (the "pop-out" on
+        // movement) reveals coarse ground instead of a hole. baseDepthPush pushes the
+        // base BEHIND the finer rings (constant NDC offset via the shader's
+        // lodDepthPush) so the sharper finer geometry wins wherever both exist. ---
+        private bool baseLayerOn;
+        private int baseLevelCfg;        // config value: -1 = use maxLevel
+        private float baseDepthPush;
+        private int lastFrameBaseLevel = -1, lastFrameBaseTiles;
+
+        // --- M3/P5b atomic-ish anti-pop (ready-gated tile retirement; `.topohorizon
+        // antipop`). On a ring re-snap the outgoing tile is retired (kept drawn) not
+        // deleted, until the desired tiles covering its footprint are all built. ---
+        private bool antiPopOn;
+        private int antiPopRetireFrames;  // TTL safety valve (force-drop after N frames)
+        private const int RetiredCap = 96;             // hard ceiling on retained tiles
+        private const float RetiredDepthPush = 0.0008f; // push retired BEHIND active tiles so the incoming wins
+        private bool retiredCapWarned;
+        private int lastFrameRetiredDrawn;
 
         // --- R32 snow-whitening (live-tunable via `.topohorizon snow ...`) ---
         private float snowStrength, snowLine, snowBand;
@@ -204,6 +242,11 @@ namespace TopoHorizon
             { worldExtMinX = wext[0]; worldExtMinZ = wext[1]; worldExtMaxX = wext[2]; worldExtMaxZ = wext[3]; }
             worldEdgeInset = (float)config.LodWorldEdgeInset;
             worldEdgeFade = (float)config.LodWorldEdgeFade;
+            baseLayerOn = config.LodBaseLayer;
+            baseLevelCfg = config.LodBaseLevel;
+            baseDepthPush = Math.Max(0f, config.LodBaseDepthPush);
+            antiPopOn = config.LodAntiPop;
+            antiPopRetireFrames = Math.Max(1, config.LodAntiPopRetireFrames);
             var beta = config.LodAerialBeta;
             aerialBetaR = beta != null && beta.Length > 0 ? Math.Max(0f, beta[0]) : 0.23f;
             aerialBetaG = beta != null && beta.Length > 1 ? Math.Max(0f, beta[1]) : 0.45f;
@@ -315,8 +358,13 @@ namespace TopoHorizon
                 ringsSeam = seam;
             }
 
+            // M3/P5a: the coarse base floor fills the whole disc under the finer
+            // rings (Compute pulls this level's inner hole in to the seam). -1 = off.
+            int baseFill = baseLayerOn ? ResolveBaseLevel() : -1;
+            lastFrameBaseLevel = baseFill;
+
             plan.Clear();
-            LodClipmapPlan.Compute(pcx, pcz, seam, rings, plan);
+            LodClipmapPlan.Compute(pcx, pcz, seam, rings, plan, baseFill);
 
             foreach (var kv in desired) kv.Value.Clear();
             foreach (var n in plan)
@@ -336,8 +384,20 @@ namespace TopoHorizon
                 if (!desired.TryGetValue(kv.Key, out var l) || l.Count == 0) _evict.Add(kv.Key);
             foreach (var k in _evict)
             {
-                if (tiles[k].Ref != null) capi.Render.DeleteMesh(tiles[k].Ref);
+                var t = tiles[k];
                 tiles.Remove(k);
+                // M3/P5b: instead of deleting on the spot (which flashes a hole until
+                // the replacement streams in), retire the tile -- keep its mesh and
+                // draw it until CollectRetired confirms the new coverage is built. A
+                // null-mesh (all-air) tile has nothing to keep on screen, so drop it.
+                if (antiPopOn && t.Ref != null)
+                {
+                    t.RetiredAtFrame = frameCounter;
+                    if (retired.TryGetValue(k, out var old) && old.Ref != null && old != t)
+                        capi.Render.DeleteMesh(old.Ref);
+                    retired[k] = t;
+                }
+                else if (t.Ref != null) capi.Render.DeleteMesh(t.Ref);
             }
             _evict.Clear();
             foreach (var kv in desired) if (kv.Value.Count == 0) _evict.Add(kv.Key);
@@ -346,6 +406,8 @@ namespace TopoHorizon
             // Enqueue misses (async), stitch tiles whose nodes are all cached.
             int jobBudget = Math.Max(1, config.LodClipmapMeshBudgetPerFrame);
             int enqueued = 0, builtTiles = 0, pending = 0;
+            int pendNoData = 0, pendLoad = 0, pendMesh = 0, pendCap = 0;
+            int gapsVis = 0, gapsOff = 0;
             foreach (var kv in desired)
             {
                 var key = kv.Key;
@@ -355,14 +417,36 @@ namespace TopoHorizon
                 if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) continue;
 
                 _resident.Clear();
+                bool hasData = false;
                 foreach (var m in members)
                 {
-                    if (pyramid.TryGetIfResident(m.X, m.Z, key.L, out var g) && g != null) _resident.Add(m);
-                    else { if (pyramid.Has(m.X, m.Z, key.L)) pyramid.ScheduleLoad(m.X, m.Z, key.L); pending++; }
+                    if (pyramid.TryGetIfResident(m.X, m.Z, key.L, out var g) && g != null) { _resident.Add(m); hasData = true; }
+                    else { if (pyramid.Has(m.X, m.Z, key.L)) { pyramid.ScheduleLoad(m.X, m.Z, key.L); pendLoad++; hasData = true; } else pendNoData++; pending++; }
+                }
+                // Direct visible-hole gauge: the area has terrain data and is not
+                // near-disc-culled, yet no drawable mesh exists for this key -- neither a
+                // built tile nor an antipop-retained one. That IS a popped-out band. It
+                // catches level-transition holes that antipop's key-exact retention can't
+                // cover (old level retired under a different key). Ignores frustum, so an
+                // upper bound, but 0 means definitely no holes.
+                bool drawable = (tiles.TryGetValue(key, out var cur) && cur.Ref != null)
+                             || (retired.TryGetValue(key, out var rcur) && rcur.Ref != null);
+                if (hasData && !drawable)
+                {
+                    // frustumPlanes are from last frame (extracted after this loop) -- fine
+                    // for a diagnostic. Tile not built yet so no real Y; use a wide column
+                    // (-50..1000 covers portland2 relief) so it's an on-screen XZ test.
+                    if (AabbInFrustum(minx, -50f, minz, maxx, 1000f, maxz)) gapsVis++; else gapsOff++;
                 }
                 if (_resident.Count == 0) continue;
 
                 bool have = tiles.TryGetValue(key, out var tile);
+                // M3/P5b: this key is desired again after being retired (camera
+                // crossed the boundary back) -- reactivate the retained tile instead
+                // of rebuilding it. SameSet below still re-stitches if its node set
+                // changed while retired.
+                if (!have && retired.TryGetValue(key, out tile))
+                { tile.RetiredAtFrame = 0; tiles[key] = tile; retired.Remove(key); have = true; }
                 bool changed = !have || tile.Ref == null || !SameSet(tile.BuiltFrom, _resident);
                 if (!changed) continue;
 
@@ -375,13 +459,14 @@ namespace TopoHorizon
                     if (!inFlight.Contains(nk) && enqueued < jobBudget && inFlight.Count < MaxInFlight
                         && EnqueueNodeJob(m.X, m.Z, key.L)) enqueued++;
                 }
-                if (!allReady) { pending += _resident.Count; continue; }
-                if (builtTiles >= MaxTileBuildsPerFrame) { pending += _resident.Count; continue; }
+                if (!allReady) { pending += _resident.Count; pendMesh += _resident.Count; continue; }
+                if (builtTiles >= MaxTileBuildsPerFrame) { pending += _resident.Count; pendCap += _resident.Count; continue; }
                 if (!have) { tile = new Tile { Level = key.L }; tiles[key] = tile; }
                 StitchTile(tile, key, _resident);
                 builtTiles++;
             }
 
+            CollectRetired(camX, camZ, nearCutoffSq);
             EvictNodeCache();
 
             // --- render (mirrors VoxelLodRenderer's protocol) ---
@@ -484,8 +569,34 @@ namespace TopoHorizon
             shaderProg.Uniform("worldEdgeFade", worldEdgeFade);
             shaderProg.Uniform("camY", (float)entity.CameraPos.Y);
 
-            int drawn = 0, culled = 0;
+            int drawn = 0, culled = 0, baseTilesDrawn = 0;
             long drawnVerts = 0, drawnTris = 0;   // summed over the active (mutually-exclusive) primary pass
+            // M3/P5a: push the coarse base level BEHIND the finer rings (constant NDC
+            // offset) so the sharper finer geometry wins wherever both are present;
+            // the base then only shows through the finer rings' transient gaps. 0 for
+            // every non-base tile (must be set per tile so a base tile's push doesn't
+            // leak to the next non-base tile drawn with the same program).
+            float BasePush(Tile t) => (baseLayerOn && t.Level == baseFill) ? -baseDepthPush : 0f;
+            // M3/P5b: draw the retained (outgoing) tiles BEHIND the active ones (pushed
+            // back in NDC) so any built active tile wins where they overlap and the
+            // retained copy only shows through the active set's transient gaps. Same
+            // frustum/near-disc cull as the active pass. Returns how many it drew.
+            int DrawRetiredTiles(bool nearDiscCull)
+            {
+                if (!antiPopOn || retired.Count == 0) return 0;
+                int n = 0;
+                shaderProg.Uniform("lodDepthPush", -RetiredDepthPush);
+                foreach (var kv in retired)
+                {
+                    var t = kv.Value;
+                    if (t.Ref == null) continue;
+                    if (nearDiscCull && TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) continue;
+                    if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) continue;
+                    capi.Render.RenderMesh(t.Ref);
+                    n++;
+                }
+                return n;
+            }
             if (seamComposite)
             {
                 // R34: render the WHOLE LOD into the depth-FBO with the pushed-near
@@ -510,9 +621,12 @@ namespace TopoHorizon
                     if (t.Ref == null) continue;
                     if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
                     if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
+                    shaderProg.Uniform("lodDepthPush", BasePush(t));
                     capi.Render.RenderMesh(t.Ref);
                     drawn++; drawnVerts += t.Verts; drawnTris += t.Tris;
+                    if (t.Level == baseFill) baseTilesDrawn++;
                 }
+                lastFrameRetiredDrawn = DrawRetiredTiles(nearDiscCull: true);
                 shaderProg.Stop();
                 platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
                 CompositeSeam(viewDist, projFar);
@@ -526,9 +640,12 @@ namespace TopoHorizon
                     if (t.Ref == null) continue;
                     if (TileInsideNearDisc(t.MinX, t.MinZ, t.MaxX, t.MaxZ, camX, camZ, nearCutoffSq)) { culled++; continue; }
                     if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) { culled++; continue; }
+                    shaderProg.Uniform("lodDepthPush", BasePush(t));
                     capi.Render.RenderMesh(t.Ref);
                     drawn++; drawnVerts += t.Verts; drawnTris += t.Tris;
+                    if (t.Level == baseFill) baseTilesDrawn++;
                 }
+                lastFrameRetiredDrawn = DrawRetiredTiles(nearDiscCull: true);
 
                 // R28 far pass: render the far LOD (beyond farBoundary) into our own
                 // depth-FBO with the pushed-near projection (clean far precision), then
@@ -551,9 +668,12 @@ namespace TopoHorizon
                         var t = kv.Value;
                         if (t.Ref == null) continue;
                         if (!AabbInFrustum(t.MinX, t.MinY - 1f, t.MinZ, t.MaxX, t.MaxY + 1f, t.MaxZ)) continue;
+                        shaderProg.Uniform("lodDepthPush", BasePush(t));
                         capi.Render.RenderMesh(t.Ref);
                         drawn++;
+                        if (t.Level == baseFill) baseTilesDrawn++;
                     }
+                    DrawRetiredTiles(nearDiscCull: false);   // far pass: shader nearCutoff=farBoundary trims the near fragments
                     shaderProg.Stop();
                     platform.LoadFrameBuffer(EnumFrameBuffer.Primary);   // restore scene buffer
                     CompositeFarFbo(viewDist);
@@ -577,7 +697,15 @@ namespace TopoHorizon
 
             shaderProg.Stop();
             lastFrameDrawn = drawn; lastFrameCulled = culled; lastFramePending = pending; lastTiles = tiles.Count;
-            lastFrameVerts = drawnVerts; lastFrameTris = drawnTris;
+            lastFrameVerts = drawnVerts; lastFrameTris = drawnTris; lastFrameBaseTiles = baseTilesDrawn;
+            lastPendNoData = pendNoData; lastPendLoad = pendLoad; lastPendMesh = pendMesh; lastPendCap = pendCap;
+            lastFrameGapsVis = gapsVis; lastFrameGapsOff = gapsOff;
+
+            if (traceOn && traceWriter != null)
+            {
+                try { traceWriter.WriteLine($"{DateTime.Now:HH:mm:ss.fff} f{frameCounter} {DumpStats()}"); }
+                catch { /* best-effort; stop tracing on write failure */ traceOn = false; }
+            }
         }
 
         // Pre-resolve every block's colour on the main thread so workers never call
@@ -720,6 +848,69 @@ namespace TopoHorizon
             tile.Ref = combined.VerticesCount > 0 ? capi.Render.UploadMesh(combined) : null;
         }
 
+        // M3/P5b: drop retained tiles once their replacement coverage is built (or a
+        // TTL/size safety valve trips). A retired tile is safe to delete when every
+        // currently-desired tile overlapping its footprint is built -- the clipmap
+        // tiles the plane with no gaps, so full overlap-coverage by built tiles means
+        // its area is now drawn by live geometry and the retained copy is redundant.
+        private void CollectRetired(float camX, float camZ, float nearCutoffSq)
+        {
+            if (retired.Count == 0) return;
+            _retiredEvict.Clear();
+            foreach (var kv in retired)
+            {
+                bool aged = frameCounter - kv.Value.RetiredAtFrame >= antiPopRetireFrames;
+                if (aged || ReplacementReady(kv.Value, camX, camZ, nearCutoffSq)) _retiredEvict.Add(kv.Key);
+            }
+            foreach (var k in _retiredEvict)
+            {
+                if (retired[k].Ref != null) capi.Render.DeleteMesh(retired[k].Ref);
+                retired.Remove(k);
+            }
+
+            // Size safety valve: if movement is outrunning the mesh pipeline, force-drop
+            // the oldest retained tiles so the set can't grow without bound (a hole may
+            // briefly reappear there -- bounded memory wins). Log once per overflow run.
+            if (retired.Count > RetiredCap)
+            {
+                while (retired.Count > RetiredCap)
+                {
+                    (int, int, int) oldestKey = default; long oldest = long.MaxValue; bool found = false;
+                    foreach (var kv in retired)
+                        if (kv.Value.RetiredAtFrame < oldest) { oldest = kv.Value.RetiredAtFrame; oldestKey = kv.Key; found = true; }
+                    if (!found) break;
+                    if (retired[oldestKey].Ref != null) capi.Render.DeleteMesh(retired[oldestKey].Ref);
+                    retired.Remove(oldestKey);
+                }
+                if (!retiredCapWarned)
+                {
+                    capi.Logger.Notification(
+                        "[TopoHorizon] anti-pop retained-tile cap ({0}) hit -- movement outrunning the mesh pipeline; "
+                        + "raising LodClipmapMeshBudgetPerFrame would help.", RetiredCap);
+                    retiredCapWarned = true;
+                }
+            }
+            else retiredCapWarned = false;
+        }
+
+        // A retired tile's footprint is covered iff every desired tile that overlaps it
+        // (and isn't itself culled by the near disc) is built. Desired tiles culled
+        // inside the near disc aren't drawn, so they don't count as coverage owed.
+        private bool ReplacementReady(Tile r, float camX, float camZ, float nearCutoffSq)
+        {
+            foreach (var kv in desired)
+            {
+                TileAabbXZ(kv.Key, out float minx, out float minz, out float maxx, out float maxz);
+                if (minx >= r.MaxX || maxx <= r.MinX || minz >= r.MaxZ || maxz <= r.MinZ) continue;   // no overlap
+                if (TileInsideNearDisc(minx, minz, maxx, maxz, camX, camZ, nearCutoffSq)) continue;    // culled, owes nothing
+                // Built (present in `tiles`) is enough -- a null Ref means built-as-air
+                // (legitimately no geometry there), which still resolves the footprint.
+                // Absent from `tiles` = still loading/meshing -> not yet covered.
+                if (!tiles.ContainsKey(kv.Key)) return false;
+            }
+            return true;
+        }
+
         private void EvictNodeCache()
         {
             if (nodeCache.Count <= NodeCacheCap) return;
@@ -755,9 +946,13 @@ namespace TopoHorizon
         {
             int vd = ResolveViewDist();
             float wc = config.LodCullUnderwaterInDisc ? vd * config.LodWaterCutoffFrac : 0f;
-            return $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} "
+            return $"[clipmap] tiles={lastTiles} drawn={lastFrameDrawn} culled={lastFrameCulled} gaps={lastFrameGapsVis}(off={lastFrameGapsOff}) "
                  + $"verts={lastFrameVerts:N0} tris={lastFrameTris:N0} "
-                 + $"pending={lastFramePending} nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
+                 + $"pending={lastFramePending}(nodata={lastPendNoData} load={lastPendLoad} mesh={lastPendMesh} cap={lastPendCap}) "
+                 + $"nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
+                 + $"store={pyramid.NodeResident}/{pyramid.NodeCap}rgn done={pyramid.NodeCompletedLoads} "
+                 + $"base={(baseLayerOn ? $"L{lastFrameBaseLevel} push={baseDepthPush:0.####} tilesDrawn={lastFrameBaseTiles}" : "off")} "
+                 + $"antipop={(antiPopOn ? $"retained={retired.Count} drawn={lastFrameRetiredDrawn} ttl={antiPopRetireFrames}f" : "off")} "
                  + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}] "
                  + $"| viewDist={vd} nearCut={EffectiveNearCutoff(vd):F0} overlap={config.LodFogOverlapBlocks} "
                  + $"underwaterCull={config.LodCullUnderwaterInDisc} frac={config.LodWaterCutoffFrac} "
@@ -766,11 +961,14 @@ namespace TopoHorizon
 
         public void Dispose()
         {
+            try { traceWriter?.Dispose(); } catch { } traceWriter = null; traceOn = false;
             workerStop = true;
             if (workers != null) { jobSem.Release(workers.Length); foreach (var t in workers) { try { t.Join(500); } catch { } } }
             capi.Event.ReloadShader -= LoadShader;
             foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             tiles.Clear();
+            foreach (var kv in retired) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
+            retired.Clear();
             foreach (var mr in demoMeshes) if (mr != null) capi.Render.DeleteMesh(mr);
             demoMeshes.Clear();
             nodeCache.Clear();
@@ -800,6 +998,13 @@ namespace TopoHorizon
 
         private float EffectiveNearCutoff(int viewDist)
             => Math.Max(32f, viewDist - Math.Max(0f, config.LodFogOverlapBlocks));
+
+        // The level used for the always-resident coarse base floor. Config -1 (or any
+        // out-of-range value) means the coarsest level, which fills the ENTIRE disc so
+        // no ring can leave a hole. A lower (finer) value gives a sharper fallback but
+        // only covers out to that level's own ring extent.
+        private int ResolveBaseLevel()
+            => (baseLevelCfg >= 0 && baseLevelCfg <= maxLevel) ? baseLevelCfg : maxLevel;
 
         private static bool TileInsideNearDisc(float minx, float minz, float maxx, float maxz,
                                                float camX, float camZ, float ncSq)
@@ -1249,6 +1454,10 @@ void main() {
         {
             foreach (var kv in tiles) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
             tiles.Clear();
+            // Retained tiles hold meshes built with the OLD settings too -- drop them
+            // so they don't linger on screen until their TTL after a re-mesh toggle.
+            foreach (var kv in retired) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref);
+            retired.Clear();
             nodeCache.Clear();
             inFlight.Clear();
         }
@@ -1276,6 +1485,72 @@ void main() {
             return drapeFlattenLevel >= 99
                 ? "Distant side-flatten OFF (all levels show real riser shading/subsurface)."
                 : $"Distant side-flatten ON at LOD level >= {drapeFlattenLevel}: those columns render as a uniform surface-coloured mass.";
+        }
+
+        // --- M3/P5a coarse-base-layer live controls. Toggling the layer or its level
+        // changes the node plan (which the next frame recomputes); the depth push is a
+        // per-frame uniform. None of these re-mesh existing tiles. ---
+        public string BaseStatus()
+        {
+            if (!baseLayerOn) return "Coarse base layer OFF (finer-ring gaps on movement show as holes).";
+            int lvl = ResolveBaseLevel();
+            int span = LodNodePyramid.NodeSpanBlocks(lvl);
+            string cover = lvl >= maxLevel
+                ? "whole disc (no ring can hole)"
+                : $"out to level {lvl}'s ring extent (rings beyond it can still hole)";
+            return $"Coarse base layer ON: level {lvl}{(baseLevelCfg < 0 ? " (=coarsest)" : "")}, "
+                 + $"node span {span} blocks, covers {cover}; depth push {baseDepthPush:0.####} NDC. "
+                 + $"Last frame base tiles drawn: {lastFrameBaseTiles}.";
+        }
+        public string SetBaseLayer(bool on) { baseLayerOn = on; return BaseStatus(); }
+        public string ToggleBaseLayer() { baseLayerOn = !baseLayerOn; return BaseStatus(); }
+        public string SetBaseLevel(int level)
+        {
+            // -1 / out-of-range -> coarsest. Clamp the upper end to maxLevel; keep the
+            // sentinel for "use coarsest" so it tracks maxLevel if that ever changes.
+            baseLevelCfg = level < 0 ? -1 : Math.Min(level, maxLevel);
+            baseLayerOn = true;
+            return BaseStatus();
+        }
+        public string SetBaseDepthPush(float v) { baseDepthPush = Math.Max(0f, v); return BaseStatus(); }
+
+        // --- M3/P5b anti-pop live controls. Turning it OFF deletes the retained set so
+        // it can't keep drawing stale tiles. ---
+        public string AntiPopStatus()
+            => antiPopOn
+                ? $"Anti-pop ON (ready-gated tile retirement): {retired.Count} retained now, "
+                  + $"{lastFrameRetiredDrawn} drawn last frame; TTL {antiPopRetireFrames} frames, cap {RetiredCap}."
+                : "Anti-pop OFF (tiles deleted immediately on re-snap; LODs flash holes on movement).";
+        public string SetAntiPop(bool on)
+        {
+            antiPopOn = on;
+            if (!on) { foreach (var kv in retired) if (kv.Value.Ref != null) capi.Render.DeleteMesh(kv.Value.Ref); retired.Clear(); }
+            return AntiPopStatus();
+        }
+        public string ToggleAntiPop() => SetAntiPop(!antiPopOn);
+        public string SetAntiPopFrames(int frames) { antiPopRetireFrames = Math.Max(1, frames); return AntiPopStatus(); }
+
+        public string TraceStatus()
+            => traceOn ? "clipmap trace ON (one clipstat line/frame -> topohorizon-trace.log)"
+                       : "clipmap trace OFF.";
+        public string SetTrace(bool on)
+        {
+            if (on == traceOn) return TraceStatus();
+            if (on)
+            {
+                try
+                {
+                    string path = Path.Combine(GamePaths.Logs, "topohorizon-trace.log");
+                    traceWriter = new StreamWriter(path, append: true) { AutoFlush = true };
+                    traceWriter.WriteLine($"==== trace start {DateTime.Now:yyyy-MM-dd HH:mm:ss} ====");
+                    traceOn = true;
+                    return $"clipmap trace ON -> {path}\nWalk around to trigger a pop, then: .topohorizon trace off";
+                }
+                catch (Exception ex) { traceWriter = null; traceOn = false; return "trace start failed: " + ex.Message; }
+            }
+            try { traceWriter?.WriteLine($"==== trace stop {DateTime.Now:HH:mm:ss} ===="); traceWriter?.Dispose(); } catch { }
+            traceWriter = null; traceOn = false;
+            return "clipmap trace OFF (topohorizon-trace.log flushed).";
         }
 
         // --- Aerial perspective live controls (uniforms pushed each frame, no reload) ---

@@ -196,13 +196,88 @@ namespace TopoHorizon
         public int LodClipmapMeshBudgetPerFrame { get; set; } = 24;
 
         /// <summary>
-        /// M3/P4c: resident-region cache size for the CLIENT's clipmap stores
-        /// (columns + nodes read from disk). The active ring needs only a few
-        /// regions, but the LRU over-retains, so the server-build default (64 ≈
-        /// 3.5 GB for detail-0) wasted client RAM. Lower = less client memory, a
-        /// bit more disk paging on movement (off the render thread). 24 ≈ 1.3 GB.
+        /// M3/P5a (anti-pop "always-resident coarse base"): keep the COARSEST LOD
+        /// level covering the WHOLE disc (its inner hole removed) so a coarse floor
+        /// is always present under the finer rings. When a finer ring re-snaps on
+        /// movement its tile is evicted synchronously but its replacement streams in
+        /// asynchronously over several frames -- without a base that gap shows as a
+        /// hole (the LODs "pop out"); with it the gap reveals coarse ground instead.
+        /// The finer levels draw ON TOP and win via <see cref="LodBaseDepthPush"/>.
+        /// Costs some far-field overdraw (the base is drawn behind the finer rings);
+        /// the base re-snaps only every 2^baseLevel chunks so it is effectively
+        /// static during normal play.
+        ///
+        /// DEFAULT OFF: as implemented this draws the WHOLE disc every frame under
+        /// the rings, which on a large world is a fill-rate sink (the full fragment
+        /// shader runs over the terrain band a second time) that also starves the
+        /// main-thread tile uploads, so finer rings load far slower. It needs a
+        /// "draw the base only where finer coverage is missing" gate before it is
+        /// viable; until then the atomic split/merge path (M3/P5b) is the anti-pop
+        /// fix. Left as an opt-in experiment. See doc/rendering (M3/P5).
         /// </summary>
-        public int LodClientStoreRegions { get; set; } = 24;
+        public bool LodBaseLayer { get; set; } = false;
+
+        /// <summary>
+        /// M3/P5a: which LOD level provides the always-resident base floor.
+        /// -1 (default) = the coarsest level (<see cref="LodMaxNodeLevel"/>), which
+        /// fills the ENTIRE disc out to the far horizon so no ring can ever leave a
+        /// hole -- the cheapest, most-robust setting, at the cost of a very coarse
+        /// (256 m/sample at level 8) fallback briefly showing through gaps. A LOWER
+        /// level gives a finer-looking fallback but only covers out to that level's
+        /// own ring extent, so transitions in the rings BEYOND it can still pop.
+        /// Tune live with `.topohorizon base level N`.
+        /// </summary>
+        public int LodBaseLevel { get; set; } = -1;
+
+        /// <summary>
+        /// M3/P5a: constant NDC depth offset that pushes the coarse base layer BEHIND
+        /// the finer rings so the finer (sharper) geometry wins wherever both are
+        /// present -- the base then only shows through the finer ring's transient
+        /// streaming gaps. Must exceed the worst-case coarse-vs-fine depth delta
+        /// (largest near the seam) or coarse blocks poke through the fine surface;
+        /// too large is harmless (the base is the bottom-most LOD layer anyway).
+        /// Applied via the shared shader's lodDepthPush. Tune live with
+        /// `.topohorizon base push V`.
+        /// </summary>
+        public float LodBaseDepthPush { get; set; } = 0.001f;
+
+        /// <summary>
+        /// M3/P5b (anti-pop, the chosen fix): ready-gated tile retirement. When a ring
+        /// re-snaps on movement, the outgoing tile is kept DRAWN (not deleted) until the
+        /// desired tiles covering its footprint are all built, then dropped -- so the
+        /// LODs no longer flash a hole while the re-snapped replacement streams in.
+        /// Retains only the boundary tiles in transition (a few frames each), so memory
+        /// and draw cost stay ~baseline (unlike the whole-disc base layer). Default on.
+        /// `.topohorizon antipop`.
+        /// </summary>
+        public bool LodAntiPop { get; set; } = true;
+
+        /// <summary>
+        /// M3/P5b: TTL safety valve -- a retained tile is force-dropped after this many
+        /// frames even if its replacement still isn't built (e.g. data missing at the
+        /// world edge, or the mesh pipeline can't keep up during fast travel), so the
+        /// retained set can't grow unbounded. The common case retires far sooner, the
+        /// instant the replacement coverage is ready. ~90 ≈ 1.5 s at 60 fps.
+        /// </summary>
+        public int LodAntiPopRetireFrames { get; set; } = 90;
+
+        /// <summary>
+        /// M3/P4c: resident-region cache size for the CLIENT's clipmap stores
+        /// (columns + nodes read from disk). NOTE (2026-06): the old "active ring
+        /// needs only a few regions" assumption was WRONG -- the full 8-level disc
+        /// working set is ~31 regions (measured: nodeCache ~8k nodes / 256). At the
+        /// old 24-region cap the store THRASHED (evicted still-desired regions and
+        /// reloaded them every frame), pinning the load backlog at ~4800 and
+        /// starving visible tiles -> the sky/void "pop-out" holes on movement. 64
+        /// (~3.5 GB) holds the disc with movement headroom. Lower = less RAM but
+        /// holes return; raise if you still see gaps spike in `.clipstat`. 24 ≈ 1.3 GB.
+        /// 64 (~3.5 GB) killed the thrash but stayed pinned at 64/64 with ~960 loads
+        /// still wanted (working set slightly over 64) -> a few residual holes at rest;
+        /// 96 (~5.3 GB) gives headroom to clear them. Watch `store=res/cap` in
+        /// `.clipstat`: if it settles BELOW cap the working set fits; if it pins at
+        /// cap/cap with load>0, raise again (you have the RAM).
+        /// </summary>
+        public int LodClientStoreRegions { get; set; } = 96;
 
         /// <summary>
         /// M3/P4c: multiplier on the LOD's distance fog (1.0 = match VS's gameplay

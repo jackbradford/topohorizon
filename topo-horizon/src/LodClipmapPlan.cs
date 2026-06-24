@@ -90,9 +90,20 @@ namespace TopoHorizon
         /// increasing; build with <see cref="SeamAnchoredRings"/>).
         /// <paramref name="seamChunks"/> is the inner hole (real-chunk reach) for
         /// the finest level.
+        ///
+        /// <paramref name="baseFillLevel"/> (M3/P5a, default -1 = off) makes ONE
+        /// level fill the whole disc instead of just its annulus: its inner hole is
+        /// pulled in to the seam (like level 0) so it covers everything from the
+        /// real-chunk edge out to its own outer radius, UNDER the finer rings. That
+        /// level is the always-resident coarse "base floor" that fills the holes the
+        /// finer rings leave while their re-snapped tiles stream in. The finer levels
+        /// still emit their normal annuli on top (they overlap the base; the renderer
+        /// orders them with a depth push so the finer geometry wins). Pass the
+        /// coarsest level here to guarantee whole-disc coverage.
         /// </summary>
         public static void Compute(int camChunkX, int camChunkZ, int seamChunks,
-                                   int[] levelOuterChunks, List<ClipmapNode> outNodes)
+                                   int[] levelOuterChunks, List<ClipmapNode> outNodes,
+                                   int baseFillLevel = -1)
         {
             if (levelOuterChunks == null || levelOuterChunks.Length == 0) return;
             int maxLevel = levelOuterChunks.Length - 1;
@@ -100,7 +111,12 @@ namespace TopoHorizon
             for (int level = 0; level <= maxLevel; level++)
             {
                 int outerR = levelOuterChunks[level];
-                int innerR = level == 0 ? Math.Max(0, seamChunks) : levelOuterChunks[level - 1];
+                // Level 0 always holes to the seam; the base-fill level does too, so
+                // it spreads inward under the finer rings instead of being a thin
+                // annulus. Every other level holes to the previous ring's outer box.
+                int innerR = (level == 0 || level == baseFillLevel)
+                    ? Math.Max(0, seamChunks)
+                    : levelOuterChunks[level - 1];
                 if (outerR <= innerR) continue;                  // ring empty (e.g. inside the seam)
 
                 int nodeChunks = 1 << level;                     // 2^level

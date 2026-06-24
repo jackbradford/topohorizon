@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.Config;
 
 namespace TopoHorizon
 {
@@ -21,6 +22,9 @@ namespace TopoHorizon
         private ClipmapLodRenderer clipmapRenderer;
         private DebugCubeRenderer debugCube;
 
+        private string chatLogPath;
+        private static readonly Regex VtmlTag = new Regex("<[^>]+>", RegexOptions.Compiled);
+
         public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
 
         public override void StartClientSide(ICoreClientAPI api)
@@ -35,6 +39,21 @@ namespace TopoHorizon
             api.Logger.Notification(
                 "[TopoHorizon] client build R34 (unified seam depth-composite, DEFAULT ON; toggle .topohorizon seamcomposite); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
+
+            // Mirror everything shown in chat -- including client command output
+            // (.clipstat / .topohorizon ...), which the engine only paints into the
+            // HUD and never writes to any log -- into a dedicated file. Lets us pull
+            // diagnostics straight from disk instead of screenshotting the chat box.
+            try
+            {
+                chatLogPath = Path.Combine(GamePaths.Logs, "topohorizon-chat.log");
+                api.Event.ChatMessage += OnChatLineLog;
+                api.Logger.Notification("[TopoHorizon] chat mirror -> {0}", chatLogPath);
+            }
+            catch (Exception ex)
+            {
+                api.Logger.Warning("[TopoHorizon] chat mirror setup failed: {0}", ex.Message);
+            }
 
             if (config.EnableDebugCube)
             {
@@ -328,6 +347,51 @@ namespace TopoHorizon
                 .WithArgs(api.ChatCommands.Parsers.Int("level"))
                 .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetDrapeFlatten((int)a[0])))
                 .EndSubCommand()
+                .BeginSubCommand("base")
+                .WithDescription("Always-resident coarse base floor (fills the holes finer rings leave while their re-snapped tiles stream in on movement): bare=status; on; off; level <n> (-1=coarsest/whole-disc); push <ndc>")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.BaseStatus()))
+                    .BeginSubCommand("on")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetBaseLayer(true)))
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetBaseLayer(false)))
+                    .EndSubCommand()
+                    .BeginSubCommand("level")
+                    .WithDescription("LOD level for the base floor; -1 = coarsest (whole-disc, no holes). Lower = finer fallback but only covers out to that level's ring extent.")
+                    .WithArgs(api.ChatCommands.Parsers.Int("level"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetBaseLevel((int)a[0])))
+                    .EndSubCommand()
+                    .BeginSubCommand("push")
+                    .WithDescription("NDC depth offset pushing the base behind the finer rings so they win where both exist (default 0.001; raise if coarse blocks poke through near the seam)")
+                    .WithArgs(api.ChatCommands.Parsers.Double("ndc"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetBaseDepthPush((float)(double)a[0])))
+                    .EndSubCommand()
+                .EndSubCommand()
+                .BeginSubCommand("antipop")
+                .WithDescription("Ready-gated tile retirement (stops LODs flashing holes on movement): bare=status; on; off; ttl <frames>")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.AntiPopStatus()))
+                    .BeginSubCommand("on")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAntiPop(true)))
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAntiPop(false)))
+                    .EndSubCommand()
+                    .BeginSubCommand("ttl")
+                    .WithDescription("Force-drop a retained tile after this many frames if its replacement still isn't built (safety valve; default 90)")
+                    .WithArgs(api.ChatCommands.Parsers.Int("frames"))
+                    .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetAntiPopFrames((int)a[0])))
+                    .EndSubCommand()
+                .EndSubCommand()
+                .BeginSubCommand("trace")
+                .WithDescription("Per-frame clipstat trace to topohorizon-trace.log (catches transient pops while moving): bare=status; on; off")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.TraceStatus()))
+                    .BeginSubCommand("on")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetTrace(true)))
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetTrace(false)))
+                    .EndSubCommand()
+                .EndSubCommand()
                 .BeginSubCommand("worldedge")
                 .WithDescription("Bounded-world edge fade/cull (hide the hard edge wall where the heightmap ends): bare=status; on; off; inset <blocks>; fade <blocks> (0=hard cut)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.WorldEdgeStatus()))
@@ -452,8 +516,25 @@ namespace TopoHorizon
             api.Logger.Notification("[TopoHorizon] HorizonRenderer (dem) registered for Opaque stage");
         }
 
+        // Append one line per chat message (server messages, mod notifications, and
+        // local command results) to topohorizon-chat.log. Runs on the main thread
+        // from the ChatMessage event, so plain File.AppendAllText is safe. Never
+        // allowed to throw -- logging must not be able to break the client.
+        private void OnChatLineLog(int groupId, string message, EnumChatType chattype, string data)
+        {
+            if (chatLogPath == null || string.IsNullOrEmpty(message)) return;
+            try
+            {
+                string clean = VtmlTag.Replace(message, "").Replace("\r", "").Replace("\n", " | ");
+                string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                File.AppendAllText(chatLogPath, $"{stamp} [{chattype}] g{groupId} {clean}\n");
+            }
+            catch { /* swallow -- diagnostics logging is best-effort */ }
+        }
+
         public override void Dispose()
         {
+            if (capi != null) capi.Event.ChatMessage -= OnChatLineLog;
             demRenderer?.Dispose();
             summaryRenderer?.Dispose();
             voxelRenderer?.Dispose();

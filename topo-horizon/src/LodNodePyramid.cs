@@ -51,6 +51,12 @@ namespace TopoHorizon
         public bool Has(int nodeX, int nodeZ, int level)
             => level == 0 ? level0.Has(nodeX, nodeZ) : nodes.Has(nodeX, nodeZ, level);
 
+        // Store residency telemetry -- if NodeResident stays pinned at NodeCap with
+        // a never-draining load backlog, the cache is thrashing (cap too small).
+        public int NodeResident => nodes.ResidentRegionCount;
+        public int NodeCap => nodes.MaxResidentRegions;
+        public long NodeCompletedLoads => nodes.CompletedLoadCount;
+
         public void ScheduleLoad(int nodeX, int nodeZ, int level)
         {
             if (level == 0) level0.ScheduleLoad(nodeX, nodeZ);
