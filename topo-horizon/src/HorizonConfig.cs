@@ -271,13 +271,19 @@ namespace TopoHorizon
         /// starving visible tiles -> the sky/void "pop-out" holes on movement. 64
         /// (~3.5 GB) holds the disc with movement headroom. Lower = less RAM but
         /// holes return; raise if you still see gaps spike in `.clipstat`. 24 ≈ 1.3 GB.
-        /// 64 (~3.5 GB) killed the thrash but stayed pinned at 64/64 with ~960 loads
-        /// still wanted (working set slightly over 64) -> a few residual holes at rest;
-        /// 96 (~5.3 GB) gives headroom to clear them. Watch `store=res/cap` in
-        /// `.clipstat`: if it settles BELOW cap the working set fits; if it pins at
-        /// cap/cap with load>0, raise again (you have the RAM).
+        /// 64 (~3.5 GB) is the DEFAULT: it killed the thrash. It stays pinned at 64/64 with
+        /// ~960 loads still wanted (working set slightly over 64), so a FEW residual holes
+        /// remain at rest -- an accepted trade. 96 (~5.3 GB) clears those, BUT combined with
+        /// VS's ~10 GB client base and a co-located server it pushed a 32 GB box into swap
+        /// (swap-thrash lag is far worse than a few pops), so 64 is the safer default.
+        /// Watch `store=res/cap` in `.clipstat`: settles below cap = working set fits; pins
+        /// at cap/cap with load>0 = raise (ONLY if you have spare RAM).
+        /// TODO(enhancement, deferred 2026-06): make this ADAPTIVE -- size to a fraction of
+        /// *available* RAM at load instead of a flat constant, so it self-limits on a busy/
+        /// small box and uses headroom on a big one, instead of a one-size default that
+        /// over-commits some machines. See [[project-topo-horizon-anti-pop]].
         /// </summary>
-        public int LodClientStoreRegions { get; set; } = 96;
+        public int LodClientStoreRegions { get; set; } = 64;
 
         /// <summary>
         /// M3/P4c: multiplier on the LOD's distance fog (1.0 = match VS's gameplay
