@@ -315,28 +315,29 @@ namespace TopoHorizon
 
         /// <summary>
         /// Optical density per block (overall haze strength). At the tuned
-        /// 0.0006 the blue channel reaches optical depth ~1 (transmittance ~0.37)
-        /// at ~1.7 km, so the blue shift ramps in much closer; paired with the
-        /// low 0.2 strength it reads as a gentle, near-field-graduated veil.
-        /// Larger = hazier sooner.
+        /// 0.0002 (blue beta 0.6) the blue channel reaches optical depth ~1
+        /// (transmittance ~0.37) only at ~8 km, so the haze stays subtle and the
+        /// shift sits in the deep distance; paired with the low 0.2 strength it
+        /// reads as a faint far veil. Larger = hazier sooner.
         /// </summary>
-        public float LodAerialDensity { get; set; } = 0.0006f;
+        public float LodAerialDensity { get; set; } = 0.0002f;
 
         /// <summary>
-        /// Per-channel extinction ratio (R,G,B). Default is the Rayleigh
-        /// lambda^-4 ratio for 650/550/450 nm normalised to blue=1, i.e. blue is
-        /// scattered ~4.3x more than red -- this is what makes distant terrain go
-        /// BLUE rather than flat grey.
+        /// Per-channel extinction ratio (R,G,B); blue highest = distant terrain
+        /// goes BLUE rather than flat grey. Hand-tuned in-game to 0.03/0.25/0.6
+        /// (a deeper, less washed-out blue than the physical Rayleigh 0.23/0.45/1.0
+        /// lambda^-4 ratio). Raise R,G toward B for greyer; all three equal = grey.
+        /// Live: `.topohorizon aerial beta R G B`.
         /// </summary>
-        public float[] LodAerialBeta { get; set; } = { 0.23f, 0.45f, 1.0f };
+        public float[] LodAerialBeta { get; set; } = { 0.03f, 0.25f, 0.6f };
 
         /// <summary>
         /// How far the inscattered airlight colour is pushed from the engine
-        /// FogColor toward sky-blue (0..1). Tuned to 0.25 for a slightly more
+        /// FogColor toward sky-blue (0..1). Tuned to 0.3 for a slightly more
         /// noticeable blue cast; the graduated blue shift itself still comes
         /// mostly from the per-channel extinction, not from this tint.
         /// </summary>
-        public float LodAerialTint { get; set; } = 0.25f;
+        public float LodAerialTint { get; set; } = 0.3f;
 
         /// <summary>
         /// Exponential air-density falloff per block of altitude (haze pools low,

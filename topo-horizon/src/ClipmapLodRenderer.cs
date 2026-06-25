@@ -1560,6 +1560,10 @@ void main() {
         public string SetAerialDensity(float v) { aerialDensity = Math.Max(0f, v); return AerialStatus(); }
         public string SetAerialTint(float v) { aerialTint = Math.Clamp(v, 0f, 1f); return AerialStatus(); }
         public string SetAerialHeight(float falloff) { aerialHeightFalloff = Math.Max(0f, falloff); return AerialStatus(); }
+        // Per-channel extinction ratio = hue of the distance shift. Spread (R<G<B)
+        // = saturated blue; flatten R,G up toward B = greyer; all equal = grey.
+        public string SetAerialBeta(float r, float g, float b)
+        { aerialBetaR = Math.Max(0f, r); aerialBetaG = Math.Max(0f, g); aerialBetaB = Math.Max(0f, b); return AerialStatus(); }
 
         // --- World-edge fade/cull live controls (shader uniforms; no re-mesh) ---
         public string WorldEdgeStatus()
