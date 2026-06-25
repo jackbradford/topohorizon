@@ -398,13 +398,13 @@ namespace TopoHorizon
             DrainDirty();
             try
             {
-                store.Save(lodFilePath);
+                int summaryRegions = store.Save(lodFilePath);  // writes only DIRTY regions
                 columnStore.SaveAll();  // M2.5a: flush dirty region files
                 coarseCache.SaveAll();  // M2.7: flush coarse cache region files
                 nodeStore.SaveAll();    // M3/P3: flush clipmap node pyramid
                 sapi.Logger.Notification(
-                    "[TopoHorizon] Saved {0} chunk summaries to {1}; column store flushed ({2} chunks / {3} regions resident)",
-                    store.Count, lodFilePath, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
+                    "[TopoHorizon] Summary store: flushed {0} dirty region(s) of {1} ({2} summaries total); column store flushed ({3} chunks / {4} regions resident)",
+                    summaryRegions, store.RegionCount, store.Count, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             }
             catch (Exception ex)
             {
