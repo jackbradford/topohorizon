@@ -384,13 +384,15 @@ namespace TopoHorizon
         /// as level ground ("flat tops head-on"). This derives a fake surface normal
         /// per column from its neighbours' surface heights and applies sun-direction
         /// lighting, normalised so flat ground stays unchanged (factor 1.0) and only
-        /// slopes get relief (sun-facing brighter, away darker). Unlike cranking the
-        /// side-face contrast (which made a per-step "fishnet"), the tint is coherent
-        /// across a slope, so it reads as a slope. Baked into the mesh, so a change
-        /// re-applies on RECONNECT (not reload-shaders), like <see cref="LodWaterColorHex"/>.
-        /// 0 = off (pre-R18 look); ~0.5–0.7 is a moderate, natural amount.
+        /// slopes get relief (sun-facing brighter, away darker).
+        /// R36: this now drives the DYNAMIC sun hillshade (shader N.L vs the live sun,
+        /// `.topohorizon hillshade`), not a baked fixed-NW Lambert. SHELVED -> default 0
+        /// (OFF). When > 0 the mesher packs a per-column least-squares surface normal and
+        /// the shader shades it; both gate on this, so 0 costs nothing. To re-enable: set
+        /// > 0 here and RESTART (the normal is baked at mesh time), then tune live with
+        /// `.topohorizon hillshade strength`. ~0.3 is a gentle, natural amount.
         /// </summary>
-        public float LodSlopeShade { get; set; } = 0.6f;
+        public float LodSlopeShade { get; set; } = 0f;
 
         /// <summary>
         /// M3 terrain-look (R19 prototype): render the far LOD surface as a

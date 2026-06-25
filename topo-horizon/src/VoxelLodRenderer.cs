@@ -1024,6 +1024,15 @@ uniform float realOverLod;
 // makes LOD lose up close). 0 for the normal horizon render; ~0.0008 for the demo
 // pass. Applied after the distance bias so it dominates it. ASCII only.
 uniform float lodDepthPush;
+// R36 dynamic hillshade: live sun direction (world, normalized) and strength.
+// The surface normal is packed per-vertex into flags bits 13-28 (8-bit signed
+// nx,nz); ny is reconstructed here and shaded by N.L against the live sun, so the
+// far hills light with the real time of day instead of a baked fixed-NW Lambert.
+// slopeShade 0 (e.g. uniform unset on the legacy voxel path) = no hillshade.
+uniform vec3 sunDir;
+uniform float slopeShade;
+out float vSlope;
+out float vSlopeMag;   // debug: |horizontal normal| = decoded slope steepness
 out vec4 vColor;
 out float vSky;
 out float vBlock;
@@ -1071,6 +1080,26 @@ void main() {
         (faceType == 2u) ? 0.65 : 1.0;
     vIsTop = isTop;
     vShadeFactor = shadeFactor;
+    // R36 dynamic hillshade: decode the packed surface normal (bits 13-28; only
+    // surface top faces carry one, others decode to flat -> 1.0) and shade vs the
+    // live sun. Normalize by sun height so flats stay 1.0; fade out below ~9 deg so
+    // night terrain goes flat-ambient instead of inverting.
+    int nxR = int((flags >> 13u) & 0xFFu); if (nxR > 127) nxR -= 256;
+    int nzR = int((flags >> 21u) & 0xFFu); if (nzR > 127) nzR -= 256;
+    float snx = float(nxR) / 127.0;
+    float snz = float(nzR) / 127.0;
+    float sny = sqrt(max(0.0, 1.0 - snx * snx - snz * snz));
+    float sunUp = sunDir.y;
+    float lambert = max(0.0, snx * sunDir.x + sny * sunUp + snz * sunDir.z);
+    // RELATIVE modulation around 1.0: flat ground (lambert == sunUp) stays exactly 1.0
+    // at ANY sun height, and the deviation is bounded by the slope's facing toward/away
+    // from the sun -- NOT amplified by 1/sunUp. That avoids the harsh two-tone banding
+    // at low sun (which read as squashed/flat). gain sets the contrast; clamp caps it.
+    float relSlope = clamp(1.0 + (lambert - sunUp) * 1.5, 0.6, 1.35);
+    // Fade ONLY as the sun crosses below the horizon (night), not when merely low.
+    float dayFade = smoothstep(-0.05, 0.02, sunUp);
+    vSlope = 1.0 + (relSlope - 1.0) * slopeShade * dayFade;
+    vSlopeMag = length(vec2(snx, snz));
     float useTopForAll = 1.0 - topOnlyBias;
     float pickTop  = max(isTop, useTopForAll);
     float biasMul  = mix(sideBias, topBias, pickTop);
@@ -1121,6 +1150,11 @@ in float vWorldY;
 in float vWaterCol;
 in float vIsTop;
 in float vShadeFactor;
+in float vSlope;   // R36 dynamic hillshade multiplier (live sun N.L; 1.0 = flat)
+in float vSlopeMag;
+// R36 hillshade debug: 0=off, 1=decoded slope steepness (greyscale; black=flat ->
+// is the normal reaching the shader?), 2=final vSlope multiplier (sun shading).
+uniform float dbgHillshade;
 in vec2 vOriginRelXZ;
 uniform float dayBrightness;
 uniform vec3 fogColor;
@@ -1195,6 +1229,9 @@ void main() {
     if (waterCutoff > 0.0 && vWaterCol > 0.5 && vXZDist < waterCutoff) discard;
     // M2.8 dbg sides: drop non-top fragments when hideSides is on.
     if (hideSides > 0.5 && vIsTop < 0.5) discard;
+    // R36 hillshade debug views (bypass all lighting/fog so we see the raw signal).
+    if (dbgHillshade > 1.5) { outColor = vec4(vec3(clamp((vSlope - 0.55) / 0.8, 0.0, 1.0)), 1.0); return; }
+    if (dbgHillshade > 0.5) { outColor = vec4(vec3(clamp(vSlopeMag * 4.0, 0.0, 1.0)), 1.0); return; }
     // LOD-ring chunks are generated via PeekChunkColumn(Terrain), which
     // skips NeighbourSunLightFlood, so every captured (sky, block) light
     // pair comes through as (0, 0). Treat all-zero data as unflooded,
@@ -1210,6 +1247,9 @@ void main() {
     // factor into vColor at mesh time.
     float undark = mix(1.0, 1.0 / vShadeFactor, flatShade);
     litRgb *= undark;
+    // R36 dynamic hillshade: brighten sun-facing slopes / darken shadowed ones
+    // (computed in the vsh against the live sun). 1.0 on flats and at night.
+    litRgb *= vSlope;
     // R32 snow-whitening: snow settles above the snowline, mostly on top faces,
     // never on water. Blend toward snowColor*lit so it dims with day/night like the
     // terrain. vWorldY is the fragment's absolute world height.

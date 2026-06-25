@@ -108,35 +108,50 @@ namespace TopoHorizon
                     // neighbours only; at the grid border we clamp to this column's own
                     // height (zero local gradient) -- a 1-column flat seam per node, a
                     // follow-up can read the neighbour grids for cross-node slope.
-                    float topSlope = 1.0f;
+                    // R36 dynamic hillshade: pack the column's surface normal into the
+                    // surface top-face flags (8-bit signed nx,nz in bits 13-28; ny is
+                    // reconstructed shader-side) and shade it LIVE against the real sun,
+                    // instead of baking a fixed-NW Lambert into the colour here. Flat
+                    // ground (nx=nz=0) is left at 1.0 by the shader. In-grid neighbours
+                    // only; the grid border clamps to this column's own height (a
+                    // 1-column flat seam per node). Strength is the shader's slopeShade
+                    // uniform now (the mesher slopeShade arg is no longer baked in).
+                    // R36 dynamic hillshade (SHELVED, default OFF): only pack the surface
+                    // normal when the feature is enabled (slopeShade > 0) -- the wide
+                    // least-squares slope below is ~20 height lookups/column, not worth
+                    // paying while disabled. Re-enable via LodSlopeShade in config + restart.
+                    int normalBits = 0;
                     if (slopeShade > 0f)
                     {
-                        int h  = SurfaceTopY(grid, cx, cz);
-                        int hW = SurfaceTopY(grid, cx > 0     ? cx - 1 : cx, cz);
-                        int hE = SurfaceTopY(grid, cx < N - 1 ? cx + 1 : cx, cz);
-                        int hN = SurfaceTopY(grid, cx, cz > 0     ? cz - 1 : cz);
-                        int hS = SurfaceTopY(grid, cx, cz < N - 1 ? cz + 1 : cz);
-                        // Empty (no segments) neighbour -> treat as same height (flat).
-                        if (hW == int.MinValue) hW = h;
-                        if (hE == int.MinValue) hE = h;
-                        if (hN == int.MinValue) hN = h;
-                        if (hS == int.MinValue) hS = h;
-                        if (h != int.MinValue)
+                        // LEAST-SQUARES macro slope over a wide 1D stencil per axis
+                        // (fractional heights). A narrow finite difference flatlines on the
+                        // integer cubic terraces (mostly-zero -> speckled, no hillshade);
+                        // fitting a line through ~2R+1 columns recovers the smooth hillside
+                        // grade and stays continuous between columns. Cross-node aware;
+                        // off-grid samples fall back to this column (zero local slope).
+                        const int R = 5;
+                        float h0 = SurfaceHeightFracAt(grid, neighbors, cx, cz);
+                        if (h0 != float.MinValue)
                         {
-                            // Central-difference gradient (blocks of height per block
-                            // of horizontal run). step = the column's block pitch.
-                            float dhx = (hE - hW) / (2.0f * step);
-                            float dhz = (hS - hN) / (2.0f * step);
-                            // Heightfield normal = normalize(-dhx, 1, -dhz).
+                            float sxh = 0f, szh = 0f, sd2 = 0f;
+                            for (int d = -R; d <= R; d++)
+                            {
+                                if (d == 0) continue;
+                                float hx = SurfaceHeightFracAt(grid, neighbors, cx + d, cz);
+                                float hz = SurfaceHeightFracAt(grid, neighbors, cx, cz + d);
+                                if (hx == float.MinValue) hx = h0;
+                                if (hz == float.MinValue) hz = h0;
+                                sxh += d * hx; szh += d * hz; sd2 += d * d;
+                            }
+                            // slope = sum(d*h)/sum(d*d) in height-per-column -> per-block /step
+                            float dhx = (sd2 > 0f ? sxh / sd2 : 0f) / step;
+                            float dhz = (sd2 > 0f ? szh / sd2 : 0f) / step;
                             float nx = -dhx, ny = 1.0f, nz = -dhz;
                             float inv = 1.0f / (float)Math.Sqrt(nx * nx + ny * ny + nz * nz);
-                            float lambert = (nx * SunX + ny * SunY + nz * SunZ) * inv;
-                            if (lambert < 0f) lambert = 0f;
-                            // Normalise so flat ground (lambert == SunY) maps to 1.0.
-                            float rel = lambert / SunY;
-                            if (rel < SlopeMin) rel = SlopeMin;
-                            else if (rel > SlopeMax) rel = SlopeMax;
-                            topSlope = 1.0f + (rel - 1.0f) * slopeShade;
+                            nx *= inv; nz *= inv;
+                            int nxQ = Math.Clamp((int)MathF.Round(nx * 127f), -127, 127);
+                            int nzQ = Math.Clamp((int)MathF.Round(nz * 127f), -127, 127);
+                            normalBits = ((nxQ & 0xFF) << 13) | ((nzQ & 0xFF) << 21);
                         }
                     }
 
@@ -240,7 +255,7 @@ namespace TopoHorizon
                         if (!(i < segs.Length - 1 && segs[i + 1].BottomY == t))
                         {
                             bool isSurface = i == segs.Length - 1;
-                            AddQuadAO(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop * topSlope), lightFaceTop,
+                            AddQuadAO(verts, cols, flags, idx, x0, tf, z0, x1, tf, z0, x1, tf, z1, x0, tf, z1, Shade(rgb, ShTop), isSurface ? (lightFaceTop | normalBits) : lightFaceTop,
                                 isSurface ? aoNW : 1f, isSurface ? aoNE : 1f, isSurface ? aoSE : 1f, isSurface ? aoSW : 1f);
                         }
 
@@ -316,6 +331,37 @@ namespace TopoHorizon
             if (ncx < 0 || ncx >= ng.ColumnsPerEdge || ncz < 0 || ncz >= ng.ColumnsPerEdge)
                 return int.MinValue;
             return SurfaceTopY(ng, ncx, ncz);
+        }
+
+        // Like SurfaceHeightAt but returns the FRACTIONAL surface height (TopFrac
+        // sub-block), as a float, cross-node aware. Used by the R36 hillshade normal:
+        // differencing fractional heights over a wide stencil de-terraces the integer
+        // cubic surface so gentle hillsides get a continuous slope. float.MinValue = no
+        // column (diagonal/missing neighbour).
+        private static float SurfaceHeightFracAt(LodColumnGrid g, LodNeighbors nb, int gx, int gz)
+        {
+            int N = g.ColumnsPerEdge;
+            LodColumnGrid grid = g; int lx = gx, lz = gz;
+            if (!(gx >= 0 && gx < N && gz >= 0 && gz < N))
+            {
+                LodColumnGrid ng = null;
+                if (gx < 0 && gz >= 0 && gz < N) ng = nb.West;
+                else if (gx >= N && gz >= 0 && gz < N) ng = nb.East;
+                else if (gz < 0 && gx >= 0 && gx < N) ng = nb.North;
+                else if (gz >= N && gx >= 0 && gx < N) ng = nb.South;
+                if (ng == null) return float.MinValue;
+                int worldX = g.OriginBlockX + gx * g.BlockStep;
+                int worldZ = g.OriginBlockZ + gz * g.BlockStep;
+                int ncx = (worldX - ng.OriginBlockX) / ng.BlockStep;
+                int ncz = (worldZ - ng.OriginBlockZ) / ng.BlockStep;
+                if (ncx < 0 || ncx >= ng.ColumnsPerEdge || ncz < 0 || ncz >= ng.ColumnsPerEdge)
+                    return float.MinValue;
+                grid = ng; lx = ncx; lz = ncz;
+            }
+            var segs = grid.Column(lx, lz);
+            if (segs.Length == 0) return float.MinValue;
+            var s = segs[segs.Length - 1];
+            return s.TopFrac > 0 ? (s.TopY - 1) + s.TopFrac / 255f : s.TopY;
         }
 
         // R19 terrain-look prototype: render the LOD surface as a continuous

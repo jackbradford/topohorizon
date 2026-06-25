@@ -153,6 +153,8 @@ namespace TopoHorizon
         private float aerialStrength, aerialDensity, aerialTint, aerialHeightFalloff;
         private float aerialBetaR, aerialBetaG, aerialBetaB;
         private float? aerialBaseY;
+        private float slopeShadeStrength;   // R36 dynamic hillshade strength (live)
+        private float hillshadeDebug;       // R36 debug view: 0 off, 1 slope mag, 2 vSlope
         // --- World-edge fade/cull (live-tunable via `.topohorizon worldedge`) ---
         private bool worldEdgeOn;
         private double worldExtMinX, worldExtMinZ, worldExtMaxX, worldExtMaxZ;
@@ -235,6 +237,7 @@ namespace TopoHorizon
             aerialDensity = Math.Max(0f, config.LodAerialDensity);
             aerialTint = Math.Clamp(config.LodAerialTint, 0f, 1f);
             aerialHeightFalloff = Math.Max(0f, config.LodAerialHeightFalloff);
+            slopeShadeStrength = Math.Max(0f, config.LodSlopeShade);
             aerialBaseY = config.LodAerialBaseY;
             worldEdgeOn = config.LodWorldEdge;
             var wext = config.LodWorldExtent;
@@ -556,6 +559,18 @@ namespace TopoHorizon
             shaderProg.Uniform("aerialAirColor", new Vec3f(airR, airG, airB));
             shaderProg.Uniform("aerialHeightFalloff", aerialHeightFalloff);
             shaderProg.Uniform("aerialBaseY", aerialBase);
+
+            // R36 dynamic hillshade: live sun direction + strength so far slopes light
+            // with the real time of day (golden-hour rake light), fading flat at night.
+            // Set with the aerial block so it persists into the FBO + demo passes.
+            var sunPos = capi.World.Calendar.SunPositionNormalized;
+            float sunLen = (float)Math.Sqrt(sunPos.X * sunPos.X + sunPos.Y * sunPos.Y + sunPos.Z * sunPos.Z);
+            Vec3f sunN = sunLen > 1e-4f
+                ? new Vec3f(sunPos.X / sunLen, sunPos.Y / sunLen, sunPos.Z / sunLen)
+                : new Vec3f(-0.455f, 0.766f, -0.455f);
+            shaderProg.Uniform("sunDir", sunN);
+            shaderProg.Uniform("slopeShade", slopeShadeStrength);
+            shaderProg.Uniform("dbgHillshade", hillshadeDebug);
 
             // World-edge fade/cull: box inset from the world extent, expressed relative
             // to the mesh origin (small numbers -> fp32-safe in the shader).
@@ -1560,6 +1575,15 @@ void main() {
         public string SetAerialDensity(float v) { aerialDensity = Math.Max(0f, v); return AerialStatus(); }
         public string SetAerialTint(float v) { aerialTint = Math.Clamp(v, 0f, 1f); return AerialStatus(); }
         public string SetAerialHeight(float falloff) { aerialHeightFalloff = Math.Max(0f, falloff); return AerialStatus(); }
+        public string SetSlopeShade(float v) { slopeShadeStrength = Math.Max(0f, v); return HillshadeStatus(); }
+        public string SetHillshadeDebug(int mode)
+        {
+            hillshadeDebug = Math.Clamp(mode, 0, 2);
+            return $"LOD hillshade debug = {hillshadeDebug:0} (0 off, 1 slope-steepness greyscale, 2 vSlope multiplier).";
+        }
+        public string HillshadeStatus()
+            => $"LOD dynamic hillshade strength = {slopeShadeStrength:0.##} (0 = off). "
+             + "Slopes lit by the live sun; strongest at low sun, flat at night.";
         // Per-channel extinction ratio = hue of the distance shift. Spread (R<G<B)
         // = saturated blue; flatten R,G up toward B = greyer; all equal = grey.
         public string SetAerialBeta(float r, float g, float b)
