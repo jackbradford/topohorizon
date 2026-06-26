@@ -57,6 +57,14 @@ namespace TopoHorizon
         public int NodeCap => nodes.MaxResidentRegions;
         public long NodeCompletedLoads => nodes.CompletedLoadCount;
 
+        // Level-0 (per-block column) store telemetry + cap control. The clipmap
+        // renderer sizes this independently of the node store to its measured ring
+        // working set (LodLevel0StoreRegions = 0 / auto), since a level-0 region is
+        // ~10x bigger than a node region. See [[project-topo-horizon-anti-pop]].
+        public int Level0Resident => level0.ResidentRegionCount;
+        public int Level0Cap => level0.MaxResidentRegions;
+        public void SetLevel0Cap(int n) => level0.MaxResidentRegions = System.Math.Max(1, n);
+
         public void ScheduleLoad(int nodeX, int nodeZ, int level)
         {
             if (level == 0) level0.ScheduleLoad(nodeX, nodeZ);

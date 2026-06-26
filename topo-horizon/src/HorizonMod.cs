@@ -299,7 +299,13 @@ namespace TopoHorizon
                 return;
             }
             int storeRegions = Math.Max(4, config.LodClientStoreRegions);
-            var colStore = new LodColumnStore { MaxResidentRegions = storeRegions };
+            // The level-0 (per-block column) store is sized independently: a fixed
+            // override if LodLevel0StoreRegions > 0, else the renderer adapts it each
+            // frame to the measured ring working set (start small; it grows as needed).
+            int level0Start = config.LodLevel0StoreRegions > 0
+                ? config.LodLevel0StoreRegions
+                : Math.Min(storeRegions, 16);
+            var colStore = new LodColumnStore { MaxResidentRegions = level0Start };
             colStore.Init(Path.Combine(path, "columns"));
             var nodeStore = new LodNodeStore { MaxResidentRegions = storeRegions };
             nodeStore.Init(Path.Combine(path, "nodes"));
@@ -365,6 +371,16 @@ namespace TopoHorizon
                     .WithDescription("NDC depth offset pushing the base behind the finer rings so they win where both exist (default 0.001; raise if coarse blocks poke through near the seam)")
                     .WithArgs(api.ChatCommands.Parsers.Double("ndc"))
                     .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetBaseDepthPush((float)(double)a[0])))
+                    .EndSubCommand()
+                .EndSubCommand()
+                .BeginSubCommand("asyncstitch")
+                .WithDescription("Off-thread tile combine (only GL upload on render thread; cuts the movement hitch): bare=status; on; off")
+                .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.AsyncStitchStatus()))
+                    .BeginSubCommand("on")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAsyncStitch(true)))
+                    .EndSubCommand()
+                    .BeginSubCommand("off")
+                    .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAsyncStitch(false)))
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("antipop")

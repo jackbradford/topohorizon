@@ -67,6 +67,13 @@ namespace TopoHorizon
             public int Verts, Tris;        // geometry of the stitched mesh (perf accounting)
             public readonly HashSet<(int X, int Z)> BuiltFrom = new();
             public long RetiredAtFrame;    // M3/P5b: frame this tile left `desired` (0 = active)
+            // #5b: allocated GPU buffer capacity (verts/indices) of the current Ref, so a
+            // re-stitch that fits can UpdateMesh (reuse the VBO) instead of Delete+Upload.
+            public int CapVerts, CapIndices;
+            // #5a: a stitch (off-thread combine) is in flight for this tile. While true the
+            // tile is NOT counted as coverage for anti-pop unless it still has its old Ref.
+            public bool Building;
+            public long StitchSeq;         // matches the in-flight job; stale results are dropped
         }
         private readonly Dictionary<(int TX, int TZ, int L), Tile> tiles = new();
         // M3/P5b anti-pop: tiles that left `desired` (a ring re-snapped on movement)
@@ -110,11 +117,41 @@ namespace TopoHorizon
         private readonly Dictionary<(int TX, int TZ, int L), List<(int X, int Z)>> desired = new();
         private readonly List<(int X, int Z)> _resident = new();
         private readonly List<(int TX, int TZ, int L)> _evict = new();
-        // Reused across tile stitches so we don't allocate a MeshData (4 arrays)
-        // per built tile every frame — that per-frame garbage was the GC-hiccup source.
-        private readonly MeshData stitchScratch = new(16384, 24576, false, false, true, true);
+        // Reused across SYNCHRONOUS tile stitches so we don't allocate a MeshData (4
+        // arrays) per built tile every frame — that per-frame garbage was the GC-hiccup
+        // source. (Async stitch uses the worker-owned `stitchPool` buffers instead.)
+        private readonly MeshData stitchScratch = NewStitchBuffer();
         private int[] rings;
         private int ringsSeam = -1;
+
+        // --- #5a async tile stitching ---------------------------------------
+        // The per-tile combine (memcpy of up to ~64 node meshes into one buffer) runs on
+        // the existing worker pool; only the GL upload stays on the render thread. Node
+        // meshes are immutable once built, so a worker reads the captured `Mesh` refs
+        // off-thread safely even if nodeCache later evicts the dict entry.
+        private bool asyncStitchOn;
+        private struct StitchJob
+        { public int TX, TZ, L, MinY, MaxY; public long Seq; public (int X, int Z)[] Members; public MeshData[] Parts; }
+        private struct StitchDone
+        { public int TX, TZ, L, MinY, MaxY; public long Seq; public (int X, int Z)[] Members; public MeshData Combined; }
+        private readonly ConcurrentQueue<StitchJob> stitchQueue = new();
+        private readonly ConcurrentQueue<StitchDone> stitchDoneQueue = new();
+        // Recycled combine buffers (worker rents, main returns after upload) — bounded so
+        // async stitch keeps the "no per-tile MeshData garbage" property of stitchScratch.
+        private readonly ConcurrentBag<MeshData> stitchPool = new();
+        private const int StitchPoolCap = 8;
+        private long stitchSeq;
+
+        // --- #1 measured level-0 (per-block column) store cap ----------------
+        // The level-0 store holds full voxel columns (~54 MB/region); the clipmap only
+        // meshes them in the thin per-block ring, so we size the store to the ring's
+        // measured region working set (+ headroom) each frame instead of the node store's
+        // whole-disc cap. See [[project-topo-horizon-anti-pop]].
+        private const int Level0RegionShift = 4;   // == LodColumnStore.RegionShift (16 chunks/region)
+        private int level0FixedCap;                // >0 = pinned (config escape hatch); 0 = measured
+        private int level0CapCeiling;              // upper clamp = LodClientStoreRegions
+        private readonly HashSet<(int X, int Z)> _level0Regions = new();
+        private int lastLevel0Cap, lastLevel0Ws;
 
         private int lastFrameDrawn, lastFrameCulled, lastFramePending, lastTiles;
         // pending breakdown: nodata=no node on disk (phantom far-ring, expected),
@@ -250,6 +287,9 @@ namespace TopoHorizon
             baseDepthPush = Math.Max(0f, config.LodBaseDepthPush);
             antiPopOn = config.LodAntiPop;
             antiPopRetireFrames = Math.Max(1, config.LodAntiPopRetireFrames);
+            asyncStitchOn = config.LodAsyncStitch;
+            level0FixedCap = Math.Max(0, config.LodLevel0StoreRegions);
+            level0CapCeiling = Math.Max(8, config.LodClientStoreRegions);
             var beta = config.LodAerialBeta;
             aerialBetaR = beta != null && beta.Length > 0 ? Math.Max(0f, beta[0]) : 0.23f;
             aerialBetaG = beta != null && beta.Length > 1 ? Math.Max(0f, beta[1]) : 0.45f;
@@ -278,7 +318,13 @@ namespace TopoHorizon
             {
                 jobSem.Wait();
                 if (workerStop) return;
-                if (!jobQueue.TryDequeue(out var job)) continue;
+                if (!jobQueue.TryDequeue(out var job))
+                {
+                    // No node-mesh job pending — node meshing has priority (it gates
+                    // every tile); otherwise drain a tile-stitch combine off-thread (#5a).
+                    if (stitchQueue.TryDequeue(out var sjob)) RunStitchJob(sjob);
+                    continue;
+                }
                 MeshData mesh = null;
                 try
                 {
@@ -304,6 +350,32 @@ namespace TopoHorizon
                 });
             }
         }
+
+        // #5a: combine a tile's captured node meshes into one buffer off the main thread.
+        // Renting from stitchPool (or allocating only when the pool is empty) keeps the
+        // steady-state allocation-free, like the synchronous stitchScratch path.
+        private void RunStitchJob(StitchJob sj)
+        {
+            MeshData buf = stitchPool.TryTake(out var b) ? b : NewStitchBuffer();
+            buf.Clear();
+            try
+            {
+                if (sj.Parts != null)
+                    foreach (var p in sj.Parts)
+                        if (p != null && p.VerticesCount > 0) buf.AddMeshData(p);
+            }
+            catch { /* drop a bad combine; the tile re-enqueues next frame */ }
+            stitchDoneQueue.Enqueue(new StitchDone
+            {
+                TX = sj.TX, TZ = sj.TZ, L = sj.L, Seq = sj.Seq,
+                MinY = sj.MinY, MaxY = sj.MaxY, Members = sj.Members, Combined = buf,
+            });
+        }
+
+        // Combine-buffer factory (matches the synchronous stitchScratch geometry layout:
+        // xyz + rgba + flags + indices; no normals/uv). Static so workers can allocate
+        // one without touching capi.
+        private static MeshData NewStitchBuffer() => new(16384, 24576, false, false, true, true);
 
         private int ColorFromCache(int blockId) => colorCache.TryGetValue(blockId, out var c) ? c : 0x808080;
         private bool IsLiquidCached(int blockId) => liquidIds.Contains(blockId);
@@ -349,6 +421,27 @@ namespace TopoHorizon
                 inFlight.Remove((d.X, d.Z, d.L));
             }
 
+            // #5a: drain off-thread tile combines and do the (main-thread-only) GL upload.
+            // Apply only if the tile still exists and the combine isn't stale (a newer
+            // re-stitch superseded it). The freshly combined buffer is recycled either way.
+            while (stitchDoneQueue.TryDequeue(out var sd))
+            {
+                var sk = (sd.TX, sd.TZ, sd.L);
+                Tile st = tiles.TryGetValue(sk, out var at) ? at
+                        : (retired.TryGetValue(sk, out var rt) ? rt : null);
+                if (st != null && st.StitchSeq == sd.Seq)
+                {
+                    TileAabbXZ(sk, out st.MinX, out st.MinZ, out st.MaxX, out st.MaxZ);
+                    st.MinY = sd.MinY; st.MaxY = sd.MaxY; st.Level = sd.L;
+                    UploadTileMesh(st, sd.Combined);
+                    st.BuiltFrom.Clear();
+                    if (sd.Members != null) foreach (var m in sd.Members) st.BuiltFrom.Add(m);
+                    st.Building = false;
+                }
+                sd.Combined.Clear();
+                if (stitchPool.Count < StitchPoolCap) stitchPool.Add(sd.Combined);
+            }
+
             int viewDist = ResolveViewDist();
             int seamBlocks = Math.Max(32, viewDist - Math.Max(0, config.LodFogOverlapBlocks));
             int seam = Math.Max(1, (int)(seamBlocks / DiagChunk));   // /√2 — fit the cheb square inside the real disc
@@ -368,6 +461,24 @@ namespace TopoHorizon
 
             plan.Clear();
             LodClipmapPlan.Compute(pcx, pcz, seam, rings, plan, baseFill);
+
+            // #1: size the level-0 (per-block column) store to the ring's MEASURED region
+            // working set. Only level-0 nodes (== chunks) page the heavy ~54 MB column
+            // regions; the ring touches a handful, so cap to (workingSet + headroom) and
+            // let the LRU trim the rest instead of over-retaining ~3.5 GB behind the
+            // player. Headroom (>= 8 regions) covers the leading-edge loads + neighbour
+            // fringe during movement, so the cap always exceeds the live need (no thrash).
+            if (level0FixedCap > 0) { pyramid.SetLevel0Cap(level0FixedCap); lastLevel0Cap = level0FixedCap; lastLevel0Ws = -1; }
+            else
+            {
+                _level0Regions.Clear();
+                foreach (var n in plan)
+                    if (n.Level == 0) _level0Regions.Add((n.NodeX >> Level0RegionShift, n.NodeZ >> Level0RegionShift));
+                int ws = _level0Regions.Count;
+                int target = Math.Clamp(ws + Math.Max(8, ws / 2), 8, level0CapCeiling);
+                pyramid.SetLevel0Cap(target);
+                lastLevel0Cap = target; lastLevel0Ws = ws;
+            }
 
             foreach (var kv in desired) kv.Value.Clear();
             foreach (var n in plan)
@@ -450,8 +561,15 @@ namespace TopoHorizon
                 // changed while retired.
                 if (!have && retired.TryGetValue(key, out tile))
                 { tile.RetiredAtFrame = 0; tiles[key] = tile; retired.Remove(key); have = true; }
-                bool changed = !have || tile.Ref == null || !SameSet(tile.BuiltFrom, _resident);
-                if (!changed) continue;
+                // Decide whether this tile needs a (re)stitch. BuiltFrom is authoritative:
+                // it reflects the node set of the CURRENTLY uploaded Ref. While a stitch is
+                // in flight (Building) we wait for it; if the set changed meanwhile, the
+                // result applies, then next frame !SameSet triggers the corrective rebuild.
+                bool needBuild;
+                if (!have) needBuild = true;
+                else if (tile.Building) needBuild = false;
+                else needBuild = !SameSet(tile.BuiltFrom, _resident);
+                if (!needBuild) continue;
 
                 bool allReady = true;
                 foreach (var m in _resident)
@@ -465,7 +583,8 @@ namespace TopoHorizon
                 if (!allReady) { pending += _resident.Count; pendMesh += _resident.Count; continue; }
                 if (builtTiles >= MaxTileBuildsPerFrame) { pending += _resident.Count; pendCap += _resident.Count; continue; }
                 if (!have) { tile = new Tile { Level = key.L }; tiles[key] = tile; }
-                StitchTile(tile, key, _resident);
+                if (asyncStitchOn) EnqueueStitch(tile, key, _resident);
+                else StitchTile(tile, key, _resident);
                 builtTiles++;
             }
 
@@ -837,10 +956,39 @@ namespace TopoHorizon
             return true;
         }
 
-        // Stitch a tile from cached node meshes (caller guarantees all are cached).
+        // Push a freshly combined tile mesh to the GPU. #5b: when the tile already has a
+        // Ref whose allocated buffer is big enough, UpdateMesh reuses it (BufferSubData --
+        // no glDeleteBuffers/glBufferData realloc churn on a re-stitch); only when the new
+        // mesh OUTGROWS the buffer do we Delete+Upload (UpdateMesh never resizes the VBO).
+        // CapVerts/CapIndices track the live buffer's allocated size. Main-thread only.
+        private void UploadTileMesh(Tile tile, MeshData combined)
+        {
+            int vc = combined.VerticesCount, ic = combined.IndicesCount;
+            if (vc <= 0)
+            {
+                if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
+                tile.CapVerts = tile.CapIndices = 0;
+                tile.Verts = tile.Tris = 0;
+                return;
+            }
+            if (tile.Ref != null && vc <= tile.CapVerts && ic <= tile.CapIndices)
+            {
+                capi.Render.UpdateMesh(tile.Ref, combined);   // fits -> reuse the VBO
+            }
+            else
+            {
+                if (tile.Ref != null) capi.Render.DeleteMesh(tile.Ref);
+                tile.Ref = capi.Render.UploadMesh(combined);
+                tile.CapVerts = vc; tile.CapIndices = ic;     // buffer now allocated to this size
+            }
+            tile.Verts = vc; tile.Tris = ic / 3;
+        }
+
+        // Synchronous stitch (used when async stitch is OFF): combine cached node meshes
+        // into stitchScratch on the main thread, then upload. Caller guarantees all nodes
+        // are cached.
         private void StitchTile(Tile tile, (int TX, int TZ, int L) key, List<(int X, int Z)> resident)
         {
-            if (tile.Ref != null) { capi.Render.DeleteMesh(tile.Ref); tile.Ref = null; }
             TileAabbXZ(key, out tile.MinX, out tile.MinZ, out tile.MaxX, out tile.MaxZ);
 
             var combined = stitchScratch;
@@ -859,8 +1007,36 @@ namespace TopoHorizon
 
             tile.BuiltFrom.Clear();
             foreach (var m in resident) tile.BuiltFrom.Add(m);
-            tile.Verts = combined.VerticesCount; tile.Tris = combined.IndicesCount / 3;
-            tile.Ref = combined.VerticesCount > 0 ? capi.Render.UploadMesh(combined) : null;
+            UploadTileMesh(tile, combined);
+        }
+
+        // #5a: capture a tile's node meshes (main-thread read of nodeCache) + AABB and
+        // queue the combine for a worker. The tile keeps its current Ref (if any) drawn
+        // until the combine lands, so a re-stitch never flashes a hole. StitchSeq stamps
+        // the job so a superseded combine (set changed again) is dropped on completion.
+        private void EnqueueStitch(Tile tile, (int TX, int TZ, int L) key, List<(int X, int Z)> resident)
+        {
+            TileAabbXZ(key, out tile.MinX, out tile.MinZ, out tile.MaxX, out tile.MaxZ);
+            int minY = int.MaxValue, maxY = int.MinValue;
+            var parts = new List<MeshData>(resident.Count);
+            foreach (var m in resident)
+            {
+                if (!nodeCache.TryGetValue((m.X, m.Z, key.L), out var nm)) continue;
+                nm.LastUsed = frameCounter;
+                if (nm.Mesh != null && nm.Mesh.VerticesCount > 0) parts.Add(nm.Mesh);
+                if (nm.MinY < minY) minY = nm.MinY;
+                if (nm.MaxY > maxY) maxY = nm.MaxY;
+            }
+            if (minY > maxY) { minY = 0; maxY = 0; }
+            tile.Level = key.L;
+            tile.Building = true;
+            tile.StitchSeq = ++stitchSeq;
+            stitchQueue.Enqueue(new StitchJob
+            {
+                TX = key.TX, TZ = key.TZ, L = key.L, Seq = tile.StitchSeq,
+                MinY = minY, MaxY = maxY, Members = resident.ToArray(), Parts = parts.ToArray(),
+            });
+            jobSem.Release();
         }
 
         // M3/P5b: drop retained tiles once their replacement coverage is built (or a
@@ -921,7 +1097,10 @@ namespace TopoHorizon
                 // Built (present in `tiles`) is enough -- a null Ref means built-as-air
                 // (legitimately no geometry there), which still resolves the footprint.
                 // Absent from `tiles` = still loading/meshing -> not yet covered.
-                if (!tiles.ContainsKey(kv.Key)) return false;
+                // #5a: an in-flight FIRST build (Building && no Ref yet) draws nothing, so
+                // it can't yet cover the retired tile's footprint -- don't drop early.
+                if (!tiles.TryGetValue(kv.Key, out var dt)) return false;
+                if (dt.Ref == null && dt.Building) return false;
             }
             return true;
         }
@@ -966,6 +1145,8 @@ namespace TopoHorizon
                  + $"pending={lastFramePending}(nodata={lastPendNoData} load={lastPendLoad} mesh={lastPendMesh} cap={lastPendCap}) "
                  + $"nodeCache={nodeCache.Count} inFlight={inFlight.Count} "
                  + $"store={pyramid.NodeResident}/{pyramid.NodeCap}rgn done={pyramid.NodeCompletedLoads} "
+                 + $"l0store={pyramid.Level0Resident}/{pyramid.Level0Cap}rgn(ws={lastLevel0Ws}) "
+                 + $"asyncstitch={(asyncStitchOn ? $"on(q={stitchQueue.Count})" : "off")} "
                  + $"base={(baseLayerOn ? $"L{lastFrameBaseLevel} push={baseDepthPush:0.####} tilesDrawn={lastFrameBaseTiles}" : "off")} "
                  + $"antipop={(antiPopOn ? $"retained={retired.Count} drawn={lastFrameRetiredDrawn} ttl={antiPopRetireFrames}f" : "off")} "
                  + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}] "
@@ -1475,6 +1656,13 @@ void main() {
             retired.Clear();
             nodeCache.Clear();
             inFlight.Clear();
+            // #5a: drop queued/returning stitch work too -- its results reference the now-
+            // cleared node meshes and tiles, so they'd be dropped on arrival anyway. Bumping
+            // stitchSeq makes any combine already running in a worker land stale (no apply).
+            stitchSeq++;
+            while (stitchQueue.TryDequeue(out _)) { }
+            while (stitchDoneQueue.TryDequeue(out var sd))
+            { sd.Combined.Clear(); if (stitchPool.Count < StitchPoolCap) stitchPool.Add(sd.Combined); }
         }
 
         // Riser drape: paint side faces of grass/soil columns with the surface colour so
@@ -1544,6 +1732,16 @@ void main() {
         }
         public string ToggleAntiPop() => SetAntiPop(!antiPopOn);
         public string SetAntiPopFrames(int frames) { antiPopRetireFrames = Math.Max(1, frames); return AntiPopStatus(); }
+
+        // --- #5a async tile-stitch live control. No re-mesh needed (same geometry either
+        // way); in-flight combines still drain + apply after a toggle. ---
+        public string AsyncStitchStatus()
+            => asyncStitchOn
+                ? $"Async tile-stitch ON (off-thread combine; only GL upload on render thread). "
+                  + $"queued={stitchQueue.Count} returning={stitchDoneQueue.Count} pool={stitchPool.Count}."
+                : "Async tile-stitch OFF (synchronous combine on the render thread -- pre-optimization).";
+        public string SetAsyncStitch(bool on) { asyncStitchOn = on; return AsyncStitchStatus(); }
+        public string ToggleAsyncStitch() => SetAsyncStitch(!asyncStitchOn);
 
         public string TraceStatus()
             => traceOn ? "clipmap trace ON (one clipstat line/frame -> topohorizon-trace.log)"

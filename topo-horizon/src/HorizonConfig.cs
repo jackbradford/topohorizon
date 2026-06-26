@@ -286,6 +286,37 @@ namespace TopoHorizon
         public int LodClientStoreRegions { get; set; } = 64;
 
         /// <summary>
+        /// Resident-region cap for the CLIENT's LEVEL-0 (per-block voxel column) store,
+        /// decoupled from <see cref="LodClientStoreRegions"/> (which now sizes only the
+        /// coarse NODE store). The level-0 store holds FULL per-block columns (~54 MB/
+        /// region) but the clipmap only ever meshes them in the thin per-block ring just
+        /// past the seam, so its working set is a handful of regions -- yet the old shared
+        /// 64-region cap let the LRU over-retain ~3.5 GB of columns far behind the player.
+        ///
+        /// 0 (default) = AUTO/MEASURED: each frame the renderer counts the distinct
+        /// level-0 regions the ring actually touches and sets the cap to
+        /// (workingSet + headroom), clamped to [8, <see cref="LodClientStoreRegions"/>].
+        /// It self-sizes with view distance and can't thrash (cap always exceeds the live
+        /// need + a movement margin). Watch <c>l0store=res/cap(ws=…)</c> in <c>.clipstat</c>.
+        /// A POSITIVE value pins the level-0 cap to exactly that many regions (escape
+        /// hatch; disables the measured sizing). See [[project-topo-horizon-anti-pop]].
+        /// </summary>
+        public int LodLevel0StoreRegions { get; set; } = 0;
+
+        /// <summary>
+        /// Off-thread tile stitching: combine a tile's per-node meshes on a worker thread
+        /// (only the final GPU upload stays on the render thread), so a ring re-snap on
+        /// movement no longer blocks the main thread on the multi-MB per-tile mesh combine.
+        /// Pairs with the capacity-guarded <c>UpdateMesh</c> buffer reuse to shrink the
+        /// movement hitch. true (default) = async stitch; false = the synchronous combine
+        /// (pre-optimization behaviour). Live toggle <c>.topohorizon asyncstitch</c>.
+        /// Visually identical either way (same geometry); this is purely where the combine
+        /// runs. Integrated with anti-pop: an in-flight first build is not counted as
+        /// coverage until its mesh is uploaded, so retired tiles aren't dropped early.
+        /// </summary>
+        public bool LodAsyncStitch { get; set; } = true;
+
+        /// <summary>
         /// M3/P4c: multiplier on the LOD's distance fog (1.0 = match VS's gameplay
         /// fog, which clamps at 250 m so everything past the seam sits at max fog
         /// ≈ grey). For a far horizon showcase you want LESS than that so distant
