@@ -1,0 +1,17 @@
+# Python dependencies for the Topo heightmap pipeline (build_heightmap.py).
+#
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements.txt
+#
+# Versions below are the tested floor (newer is generally fine). rasterio
+# ships its own GDAL for the Python API, but build_heightmap.py ALSO shells
+# out to the GDAL command-line tool `gdalbuildvrt`, which is NOT a pip
+# package -- install the system GDAL CLI separately (see README.md).
+
+numpy>=2.0
+rasterio>=1.4.0
+requests>=2.31
+affine>=2.4.0
+pillow>=11.0
+shapely>=2.0
+tqdm>=4.66
