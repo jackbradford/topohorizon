@@ -391,6 +391,17 @@ namespace TopoHorizon
             if (entity == null || shaderProg == null || pyramid == null) return;
             frameCounter++;
 
+            // M4: a delta sync (connect-time catch-up or a real-time edit) updated
+            // the underlying pyramid grids off the render thread. Drop cached meshes
+            // so the affected nodes re-mesh from the fresh data. DEBOUNCED: only rebuild
+            // once the deltas stop arriving for MeshRefreshDebounceFrames, so a burst
+            // (or a flood) can't tear down the mesh set every frame. Full re-mesh is
+            // heavy but edits are infrequent; per-region targeting is a later polish
+            // (see doc/planning.lod-distribution-sync.md §9).
+            if (meshRefreshRequested && frameCounter - meshRefreshReqFrame >= MeshRefreshDebounceFrames)
+            { meshRefreshRequested = false; InvalidateMeshes(); }
+            DrainNodeInvalidations();   // M4: cheap targeted re-mesh of edited nodes
+
             // Engine shaders aren't loaded when our renderer is constructed and the
             // ReloadShader event doesn't fire on initial world load, so patch the
             // real-chunk edge fade lazily here — by the first render frame
@@ -1643,6 +1654,54 @@ void main() {
             => level0VoidFill
                 ? "Level-0 void-fill is ON (legacy: interior air gaps filled before meshing -- caves sealed, overhangs collapsed)."
                 : "Level-0 void-fill is OFF (raw column gaps kept -- overhangs preserved; caves resolved by the depth-FBO self-occlusion). Needs seam depth-composite ON.";
+
+        // M4: set from the network thread when a delta updates the pyramid; the
+        // render loop drains it into InvalidateMeshes() on the main thread.
+        private volatile bool meshRefreshRequested;
+        private long meshRefreshReqFrame;   // frame the latest request arrived (for debounce)
+        // Coalesce a burst of deltas into ONE rebuild after a quiet gap (~0.75s @60fps).
+        // Without this, a flurry of edits (or a server-side delta flood) tears down the
+        // whole mesh set every frame, starving the render thread and flickering ALL
+        // terrain. (M4 regression fix.)
+        private const long MeshRefreshDebounceFrames = 45;
+
+        /// <summary>Thread-safe: request a (debounced) full mesh rebuild after a delta
+        /// sync mutated the underlying pyramid grids. Used for one-shot events (store
+        /// init); live edits use the cheap targeted path below.</summary>
+        public void RequestMeshRefresh() { meshRefreshReqFrame = frameCounter; meshRefreshRequested = true; }
+
+        // M4 targeted invalidation: a delta changed specific nodes. Re-mesh ONLY those
+        // (+ cardinal neighbours, whose boundary-face culling depends on the changed
+        // node) and re-stitch their covering tiles — instead of the whole clipmap. This
+        // is what makes live edits cheap: a tower edit touches ~9 nodes across the level
+        // chain (≈9-18 small tiles), not the thousands a global InvalidateMeshes rebuilt
+        // (that global rebuild per delta was the build-time lag). Drained on the render
+        // thread; dropping a tile mid-stitch is safe (the stitch-done apply discards a
+        // result whose tile is gone — see the stitchDoneQueue drain).
+        private readonly ConcurrentQueue<(int L, int X, int Z)> pendingNodeInval = new();
+        public void RequestNodeInvalidation(int level, int x, int z) => pendingNodeInval.Enqueue((level, x, z));
+
+        private void DrainNodeInvalidations()
+        {
+            int budget = 8192;   // bound a one-time connect-sync burst per frame
+            while (budget-- > 0 && pendingNodeInval.TryDequeue(out var c))
+            {
+                int L = c.L, x = c.X, z = c.Z;
+                nodeCache.Remove((x, z, L));
+                nodeCache.Remove((x - 1, z, L)); nodeCache.Remove((x + 1, z, L));
+                nodeCache.Remove((x, z - 1, L)); nodeCache.Remove((x, z + 1, L));
+                DropTileAt(x, z, L);
+                DropTileAt(x - 1, z, L); DropTileAt(x + 1, z, L);
+                DropTileAt(x, z - 1, L); DropTileAt(x, z + 1, L);
+            }
+        }
+
+        private void DropTileAt(int x, int z, int L)
+        {
+            var tk = (x >> BatchBits, z >> BatchBits, L);
+            if (tiles.Remove(tk, out var t) && t.Ref != null) capi.Render.DeleteMesh(t.Ref);
+            if (retired.Remove(tk, out var r) && r.Ref != null) capi.Render.DeleteMesh(r.Ref);
+        }
 
         // Drop every cached node mesh + stitched tile + in-flight job so the render loop
         // re-meshes from scratch with the current settings (used by mesh-affecting toggles).

@@ -48,6 +48,10 @@ namespace TopoHorizon
         // Settable: the client clipmap renderer sets it lower to cap memory.
         public int MaxResidentRegions = 64;
 
+        // M4: see LodColumnStore.ReadOnly — a co-located/single-player client reads
+        // the server's node store and must never write to it.
+        public bool ReadOnly;
+
         private sealed class Region
         {
             public readonly Dictionary<(int NX, int NZ), LodColumnGrid> Nodes = new();
@@ -234,6 +238,7 @@ namespace TopoHorizon
 
         public void SaveAll()
         {
+            if (ReadOnly) return;   // M4: co-located/single-player client never writes
             lock (lockObj)
             {
                 if (!initialized) return;
@@ -293,7 +298,7 @@ namespace TopoHorizon
             {
                 var rk = lru.Last.Value;
                 lru.RemoveLast();
-                if (resident.Remove(rk, out var r) && r.Dirty)
+                if (resident.Remove(rk, out var r) && r.Dirty && !ReadOnly)
                 {
                     evicting[rk] = r;
                     saveQueue.Enqueue(rk);

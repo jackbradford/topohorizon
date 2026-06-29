@@ -32,6 +32,15 @@ namespace TopoHorizon
         // lower (its active ring needs only a few regions; LRU 64 over-retained ~3.5 GB).
         public int MaxResidentRegions = 64;
 
+        // M4: a co-located / single-player client points its store at the SERVER's
+        // store dir (or shares the install's data dir). It must NEVER write there —
+        // the server owns those files. ReadOnly drops dirty regions on eviction
+        // instead of saving, and makes SaveAll a no-op. Deltas still apply in-memory
+        // via Put (resident, marked dirty) so the renderer sees edits; they're just
+        // never persisted by the client (the server persists). See
+        // doc/planning.lod-distribution-sync.md §4.
+        public bool ReadOnly;
+
         private sealed class Region
         {
             public readonly Dictionary<(int X, int Z), LodColumnGrid> Grids = new();
@@ -425,7 +434,7 @@ namespace TopoHorizon
             {
                 var rk = lru.Last.Value;
                 lru.RemoveLast();
-                if (resident.Remove(rk, out var r) && r.Dirty)
+                if (resident.Remove(rk, out var r) && r.Dirty && !ReadOnly)
                 {
                     // Defer the 22 MB serialize+write to the worker thread
                     // instead of doing it here under lockObj. Hold the region
@@ -508,6 +517,7 @@ namespace TopoHorizon
         /// <summary>Persist all dirty resident regions + the presence index.</summary>
         public void SaveAll()
         {
+            if (ReadOnly) return;   // M4: co-located/single-player client never writes
             lock (lockObj)
             {
                 foreach (var kv in resident)

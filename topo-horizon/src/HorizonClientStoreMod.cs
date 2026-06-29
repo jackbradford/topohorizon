@@ -67,7 +67,11 @@ namespace TopoHorizon
             api.Network
                 .RegisterChannel(HorizonServerMod.ChannelName)
                 .RegisterMessageType<LodSummaryBatch>()
-                .RegisterMessageType<LodColumnBatch>();
+                .RegisterMessageType<LodColumnBatch>()
+                // M4 clipmap distribution/sync (must match HorizonServerMod.Start order).
+                .RegisterMessageType<LodClipmapHandshake>()
+                .RegisterMessageType<LodClipmapSyncRequest>()
+                .RegisterMessageType<LodClipmapDelta>();
         }
 
         public override void StartClientSide(ICoreClientAPI api)

@@ -102,6 +102,27 @@ namespace TopoHorizon
         private IServerNetworkChannel channel;
         private string lodFilePath;
 
+        // --- M4 clipmap distribution / delta sync ---------------------------
+        // The server keeps its own pyramid fresh on edits (clipmap edit capture),
+        // versions changed grids in a manifest, and ships only the changed grids to
+        // clients (connect-time catch-up + real-time). Clients get the giant base
+        // out-of-band. See doc/planning.lod-distribution-sync.md.
+        private LodVersionManifest manifest;
+        private string clipmapBaseDir;     // the world's topo-horizon/<saveId> dir
+        private string savegameId;
+        private readonly HashSet<string> clipmapClients = new();   // synced player UIDs
+        private sealed class ClipmapSyncJob
+        {
+            public IServerPlayer Player;
+            public readonly System.Collections.Concurrent.ConcurrentQueue<LodClipmapDelta> Ready = new();
+            public volatile bool Done;
+        }
+        private readonly List<ClipmapSyncJob> clipmapSyncJobs = new();
+        private readonly System.Collections.Concurrent.ConcurrentQueue<LodClipmapDelta> clipmapRealtime = new();
+        private const int ClipmapDeltaMaxBytes = 600_000;   // keep packets < VS's 1 MB cap
+        private const int ClipmapTickMs = 250;
+        private const int ClipmapSyncPacketsPerTick = 4;    // throttle the connect-time drain
+
         // Phase 5 state
         private HashSet<(int X, int Z)> lodCandidates;  // ring chunks awaiting gen
         private Dictionary<(int X, int Z), long> lodInFlight;  // PeekChunkColumn issued -> issue time (ms); timed out if stuck
@@ -196,7 +217,11 @@ namespace TopoHorizon
             api.Network
                 .RegisterChannel(ChannelName)
                 .RegisterMessageType<LodSummaryBatch>()
-                .RegisterMessageType<LodColumnBatch>();
+                .RegisterMessageType<LodColumnBatch>()
+                // M4 clipmap distribution/sync (must match HorizonClientStoreMod.Start order).
+                .RegisterMessageType<LodClipmapHandshake>()
+                .RegisterMessageType<LodClipmapSyncRequest>()
+                .RegisterMessageType<LodClipmapDelta>();
         }
 
         public override void StartServerSide(ICoreServerAPI api)
@@ -264,7 +289,14 @@ namespace TopoHorizon
             if (config.IsClipmap)
             {
                 api.Logger.Notification(
-                    "[TopoHorizon] DataSource=clipmap -> server LOD streaming disabled (clients read the pyramid from disk; fillbase/buildpyramid still available).");
+                    "[TopoHorizon] DataSource=clipmap -> legacy summary/voxel streaming disabled. "
+                    + "M4 delta sync active: handshake on join + edit capture + changed-grid deltas (base is out-of-band).");
+                // M4: keep the server's pyramid fresh on edits and serve deltas.
+                api.Event.PlayerNowPlaying += OnClipmapPlayerNowPlaying;
+                api.Event.DidPlaceBlock += OnClipmapBlockPlaced;   // real edits only (not ambient ChunkDirty)
+                api.Event.DidBreakBlock += OnClipmapBlockBroken;
+                channel.SetMessageHandler<LodClipmapSyncRequest>(OnClipmapSyncRequest);
+                api.Event.RegisterGameTickListener(OnClipmapTick, ClipmapTickMs);
             }
             else
             {
@@ -377,6 +409,16 @@ namespace TopoHorizon
             nodeStore.Init(Path.Combine(baseDir, "nodes"));      // M3/P3 clipmap node pyramid (levels >= 1)
             pyramid = new LodNodePyramid(columnStore, nodeStore);
 
+            // M4: version manifest for delta sync. A brand-new world gets a fresh
+            // base epoch; an existing one keeps its persisted epoch + watermark.
+            clipmapBaseDir = baseDir;
+            savegameId = sapi.WorldManager.SaveGame.SavegameIdentifier;
+            manifest = new LodVersionManifest();
+            manifest.Init(baseDir, DateTime.UtcNow.Ticks);
+            sapi.Logger.Notification(
+                "[TopoHorizon] clipmap manifest: baseEpoch={0}, watermark={1}",
+                manifest.BaseEpoch, manifest.Watermark);
+
             try
             {
                 store.Load(lodFilePath);
@@ -402,6 +444,7 @@ namespace TopoHorizon
                 columnStore.SaveAll();  // M2.5a: flush dirty region files
                 coarseCache.SaveAll();  // M2.7: flush coarse cache region files
                 nodeStore.SaveAll();    // M3/P3: flush clipmap node pyramid
+                manifest?.Save();       // M4: persist the delta-sync version manifest
                 sapi.Logger.Notification(
                     "[TopoHorizon] Summary store: flushed {0} dirty region(s) of {1} ({2} summaries total); column store flushed ({3} chunks / {4} regions resident)",
                     summaryRegions, store.RegionCount, store.Count, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
@@ -422,6 +465,10 @@ namespace TopoHorizon
             // the edit time so DrainDetailDirty re-extracts the live chunk once
             // edits settle. Gate on a player being online so the headless pregen
             // (which fires ChunkDirty per generated column) doesn't queue work.
+            // Non-clipmap streaming path only. Clipmap captures edits via the
+            // DidPlaceBlock/DidBreakBlock events instead (ChunkDirty/MarkedDirty also
+            // fires for ambient activity — lighting, grass, climate, water — which
+            // flooded the M4 delta path and tore down the client mesh set every frame).
             if (reason == EnumChunkDirtyReason.MarkedDirty && playerColumnStates.Count > 0)
                 detailDirty[(chunkCoord.X, chunkCoord.Z)] = sapi.World.ElapsedMilliseconds;
         }
@@ -601,6 +648,194 @@ namespace TopoHorizon
         private void OnPlayerDisconnect(IServerPlayer player)
         {
             playerColumnStates.Remove(player.PlayerName);
+            // M4: drop clipmap sync state for the leaver.
+            clipmapClients.Remove(player.PlayerUID);
+            clipmapSyncJobs.RemoveAll(j => j.Player == player);
+        }
+
+        // === M4 clipmap distribution / delta sync ============================
+
+        // Capture ONLY real player block edits. ChunkDirty/MarkedDirty also fires for
+        // ambient activity (lighting/grass/climate/water) and flooded the delta path;
+        // place/break is the precise "terraforming" signal. detailDirty is drained
+        // (settle-debounced by LodChangeSettleMs) on the clipmap tick.
+        private void OnClipmapBlockPlaced(IServerPlayer byPlayer, int oldblockId, BlockSelection sel, ItemStack withStack)
+            => MarkClipmapEdit(sel);
+        private void OnClipmapBlockBroken(IServerPlayer byPlayer, int oldblockId, BlockSelection sel)
+            => MarkClipmapEdit(sel);
+        private void MarkClipmapEdit(BlockSelection sel)
+        {
+            if (sel?.Position == null) return;
+            int cx = sel.Position.X >> 5;   // >>5 = /32 (chunk size), floors for negatives
+            int cz = sel.Position.Z >> 5;
+            detailDirty[(cx, cz)] = sapi.World.ElapsedMilliseconds;
+        }
+
+        // On join: register the client, send the handshake (save id + base epoch +
+        // server's store path + current watermark). The client resolves its local
+        // store, then replies with a LodClipmapSyncRequest.
+        private void OnClipmapPlayerNowPlaying(IServerPlayer player)
+        {
+            if (channel == null || manifest == null) return;
+            clipmapClients.Add(player.PlayerUID);
+            channel.SendPacket(new LodClipmapHandshake
+            {
+                SaveId = savegameId,
+                BaseEpoch = manifest.BaseEpoch,
+                MaxNodeLevel = maxNodeLevel,
+                ServerWatermark = manifest.Watermark,
+                ServerStorePath = clipmapBaseDir,
+            }, player);
+            sapi.Logger.Notification(
+                "[TopoHorizon] clipmap handshake -> {0} (epoch {1}, watermark {2})",
+                player.PlayerName, manifest.BaseEpoch, manifest.Watermark);
+        }
+
+        // Client asks for everything changed since its watermark. On a base-epoch
+        // mismatch the client must re-download the base out-of-band (deltas don't
+        // apply across base builds), so we just terminate its sync.
+        private void OnClipmapSyncRequest(IServerPlayer player, LodClipmapSyncRequest req)
+        {
+            if (manifest == null || pyramid == null || channel == null) return;
+            if (req.BaseEpoch != manifest.BaseEpoch)
+            {
+                channel.SendPacket(new LodClipmapDelta { Last = true, ServerWatermark = manifest.Watermark }, player);
+                sapi.Logger.Notification(
+                    "[TopoHorizon] clipmap sync {0}: base epoch mismatch (client {1} vs server {2}); client must re-download the base pyramid",
+                    player.PlayerName, req.BaseEpoch, manifest.BaseEpoch);
+                return;
+            }
+            var since = manifest.Since(req.HaveWatermark);
+            long serverWatermark = manifest.Watermark;
+            var job = new ClipmapSyncJob { Player = player };
+            clipmapSyncJobs.Add(job);
+            // Read grids + pack packets OFF the main thread (paging a region file can
+            // be tens of ms); the tick drains job.Ready and sends.
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try { BuildDeltaPackets(since, serverWatermark, job.Ready); }
+                catch (Exception ex) { sapi.Logger.Error("[TopoHorizon] clipmap sync build failed: {0}", ex); }
+                finally { job.Done = true; }
+            });
+            sapi.Logger.Notification(
+                "[TopoHorizon] clipmap sync {0}: {1} changed grids since watermark {2}",
+                player.PlayerName, since.Count, req.HaveWatermark);
+        }
+
+        private void OnClipmapTick(float dt)
+        {
+            if (detailDirty.Count > 0) DrainClipmapEdits();
+
+            // Real-time edit deltas -> all synced clients.
+            while (clipmapRealtime.TryDequeue(out var pkt))
+                channel.BroadcastPacket(pkt);
+
+            // Connect-time catch-up: drain a bounded number of ready packets/tick.
+            if (clipmapSyncJobs.Count > 0)
+            {
+                int budget = ClipmapSyncPacketsPerTick;
+                for (int i = clipmapSyncJobs.Count - 1; i >= 0; i--)
+                {
+                    var job = clipmapSyncJobs[i];
+                    while (budget > 0 && job.Ready.TryDequeue(out var pkt))
+                    {
+                        channel.SendPacket(pkt, job.Player);
+                        budget--;
+                    }
+                    if (job.Done && job.Ready.IsEmpty) clipmapSyncJobs.RemoveAt(i);
+                }
+            }
+        }
+
+        // Re-extract edited chunks' detail-0 from the LIVE chunk (mirrors
+        // DrainDetailDirty, minus the legacy summary/coarse push), then refold +
+        // version + push. Debounced (settle) and budgeted so bulk edits catch up
+        // over several ticks.
+        private void DrainClipmapEdits()
+        {
+            long now = sapi.World.ElapsedMilliseconds;
+            long settle = config.LodChangeSettleMs;
+            int budget = Math.Max(1, config.LodChangeRecaptureBudgetPerTick);
+            List<(int, int)> done = null;
+            foreach (var kv in detailDirty)
+            {
+                if (budget <= 0) break;
+                if (now - kv.Value < settle) continue;   // still being edited
+                (done ??= new List<(int, int)>()).Add(kv.Key);
+                budget--;
+                int cx = kv.Key.X, cz = kv.Key.Z;
+                var column = GetLoadedColumn(cx, cz);
+                if (column == null) continue;             // unloaded -> can't read live; drop
+                var grid = LodColumnExtractor.Extract(column, cx, cz);
+                RefoldEditedAncestorsClipmap(cx, cz, grid);
+            }
+            if (done != null)
+                foreach (var k in done) detailDirty.Remove(k);
+        }
+
+        // Commit the edited detail-0, refold its ancestor chain, stamp the affected
+        // grids at one new version, and enqueue a real-time delta carrying those
+        // grids. Off-thread (the pyramid stores are thread-safe; the fold is pure).
+        private void RefoldEditedAncestorsClipmap(int cx, int cz, LodColumnGrid editedGrid)
+        {
+            if (pyramid == null || manifest == null) return;
+            var ng = editedGrid; int ncx = cx, ncz = cz, ml = maxNodeLevel;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    pyramid.Put(ncx, ncz, 0, ng);
+                    LodPyramidBuilder.RefoldAncestors(pyramid, ncx, ncz, ml);
+
+                    long v = manifest.NextVersion();
+                    var delta = new LodClipmapDelta { Last = true, ServerWatermark = v };
+                    // level 0 (the chunk) + one node per level up the chain.
+                    StampAndAdd(delta, 0, ncx, ncz, v);
+                    for (int L = 1; L <= ml; L++)
+                        StampAndAdd(delta, L, ncx >> L, ncz >> L, v);
+                    if (delta.Grids.Count > 0) clipmapRealtime.Enqueue(delta);
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error("[TopoHorizon] clipmap refold failed ({0},{1}): {2}", ncx, ncz, ex);
+                }
+            });
+        }
+
+        // Stamp grid (level,x,z) at version v and, if it still exists (a refold can
+        // invalidate an all-air node), append it to the delta. NOTE: a node that
+        // became all-air is stamped but not re-sent, so the client keeps it until a
+        // rebuild — see doc/planning.lod-distribution-sync.md §9.
+        private void StampAndAdd(LodClipmapDelta delta, int level, int x, int z, long v)
+        {
+            manifest.Stamp(level, x, z, v);
+            if (pyramid.TryGet(x, z, level, out var g) && g != null)
+                delta.Grids.Add(LodColumnGridMsg.From(x, z, g));
+        }
+
+        // Read each changed grid and pack into <1MB delta packets (off-thread).
+        private void BuildDeltaPackets(List<(int Level, int X, int Z, long Version)> grids,
+                                       long serverWatermark,
+                                       System.Collections.Concurrent.ConcurrentQueue<LodClipmapDelta> outq)
+        {
+            var cur = new LodClipmapDelta { ServerWatermark = serverWatermark };
+            int curBytes = 0;
+            foreach (var g in grids)
+            {
+                if (!pyramid.TryGet(g.X, g.Z, g.Level, out var grid) || grid == null) continue;
+                var msg = LodColumnGridMsg.From(g.X, g.Z, grid);
+                int est = EstimateMsgBytes(msg);
+                if (cur.Grids.Count > 0 && curBytes + est > ClipmapDeltaMaxBytes)
+                {
+                    outq.Enqueue(cur);
+                    cur = new LodClipmapDelta { ServerWatermark = serverWatermark };
+                    curBytes = 0;
+                }
+                cur.Grids.Add(msg);
+                curBytes += est;
+            }
+            cur.Last = true;
+            outq.Enqueue(cur);   // always send a Last packet (possibly empty) so the client advances its watermark
         }
 
         // M2.5a-ii: one batch per player per drain tick (10/sec). For each
@@ -1887,8 +2122,13 @@ namespace TopoHorizon
                             "[topohorizon buildpyramid] level {0}: {1}/{2} nodes built ({3:F1}s)",
                             level, built, scanned, sw.Elapsed.TotalSeconds));
                     pyramid.SaveAll();
+                    // M4: a rebuild changes the base, so bump the epoch + reset the
+                    // edit manifest. Connected/returning clients will see the epoch
+                    // mismatch and must re-download the new base out-of-band.
+                    manifest?.SetEpochAndReset(DateTime.UtcNow.Ticks);
+                    manifest?.Save();
                     string doneMsg = string.Format(
-                        "[topohorizon buildpyramid] done: {0} nodes written across levels 1..{1} in {2:F1}s.",
+                        "[topohorizon buildpyramid] done: {0} nodes written across levels 1..{1} in {2:F1}s. (base epoch bumped -> clients must re-download the base)",
                         total, ml, sw.Elapsed.TotalSeconds);
                     sapi.Logger.Notification(doneMsg);
                     if (caller != null)

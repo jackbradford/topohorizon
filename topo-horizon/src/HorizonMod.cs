@@ -22,6 +22,19 @@ namespace TopoHorizon
         private ClipmapLodRenderer clipmapRenderer;
         private DebugCubeRenderer debugCube;
 
+        // M4 clipmap distribution / delta sync (client side). Stores are created up
+        // front but Init is DEFERRED until the server handshake tells us the save id
+        // (so we can resolve our own dataPath). See doc/planning.lod-distribution-sync.md.
+        private LodColumnStore clipColStore;
+        private LodNodeStore clipNodeStore;
+        private LodNodePyramid clipPyramid;
+        private LodVersionManifest clipManifest;
+        private IClientNetworkChannel clipChannel;
+        private HorizonConfig clipConfig;
+        private string clipDir;
+        private bool clipStoresInited;
+        private bool clipReadOnly;
+
         private string chatLogPath;
         private static readonly Regex VtmlTag = new Regex("<[^>]+>", RegexOptions.Compiled);
 
@@ -37,7 +50,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R34 (unified seam depth-composite, DEFAULT ON; toggle .topohorizon seamcomposite); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R37 (M4: targeted per-node re-mesh on edits — no global rebuild hitch; real-edit capture + debounce from R36); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             // Mirror everything shown in chat -- including client command output
@@ -289,15 +302,7 @@ namespace TopoHorizon
 
         private void StartClipmapRenderer(ICoreClientAPI api, HorizonConfig config)
         {
-            string path = config.LodClipmapNodesPath;
-            if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
-            {
-                api.Logger.Error(
-                    "[TopoHorizon] DataSource=clipmap but LodClipmapNodesPath '{0}' is missing/empty. "
-                    + "Set it to the server's topo-horizon/<saveUUID> dir (containing columns/ + nodes/). "
-                    + "Clipmap rendering disabled.", path ?? "<null>");
-                return;
-            }
+            clipConfig = config;
             int storeRegions = Math.Max(4, config.LodClientStoreRegions);
             // The level-0 (per-block column) store is sized independently: a fixed
             // override if LodLevel0StoreRegions > 0, else the renderer adapts it each
@@ -305,17 +310,35 @@ namespace TopoHorizon
             int level0Start = config.LodLevel0StoreRegions > 0
                 ? config.LodLevel0StoreRegions
                 : Math.Min(storeRegions, 16);
-            var colStore = new LodColumnStore { MaxResidentRegions = level0Start };
-            colStore.Init(Path.Combine(path, "columns"));
-            var nodeStore = new LodNodeStore { MaxResidentRegions = storeRegions };
-            nodeStore.Init(Path.Combine(path, "nodes"));
-            var pyramid = new LodNodePyramid(colStore, nodeStore);
-            clipmapRenderer = new ClipmapLodRenderer(api, config, pyramid,
+            clipColStore = new LodColumnStore { MaxResidentRegions = level0Start };
+            clipNodeStore = new LodNodeStore { MaxResidentRegions = storeRegions };
+            clipPyramid = new LodNodePyramid(clipColStore, clipNodeStore);
+            clipmapRenderer = new ClipmapLodRenderer(api, config, clipPyramid,
                 config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);
             api.Event.RegisterRenderer(clipmapRenderer, EnumRenderStage.Opaque);
+
+            // M4: resolve the store path. An explicit LodClipmapNodesPath is a
+            // dev/co-located override (read the server's dir directly, read-only).
+            // Otherwise we defer Init until the handshake gives us the save id (and
+            // tells us whether we're co-located). The renderer reads nothing until
+            // then (TryGetIfResident returns false on an un-Init'd store).
+            string ov = config.LodClipmapNodesPath;
+            if (!string.IsNullOrEmpty(ov) && Directory.Exists(ov))
+                InitClipmapStores(api, ov, readOnly: true, why: "LodClipmapNodesPath override");
+            else
+                api.Logger.Notification(
+                    "[TopoHorizon] clipmap: store path deferred to server handshake "
+                    + "(no LodClipmapNodesPath override). Renderer idle until handshake.");
+
+            // M4 network: handshake + delta handlers (channel + message types are
+            // registered by HorizonClientStoreMod.Start, which runs before this).
+            clipChannel = api.Network.GetChannel(HorizonServerMod.ChannelName);
+            clipChannel.SetMessageHandler<LodClipmapHandshake>(OnClipmapHandshake);
+            clipChannel.SetMessageHandler<LodClipmapDelta>(OnClipmapDelta);
+
             api.Logger.Notification(
-                "[TopoHorizon] ClipmapLodRenderer registered (Opaque): nodes from {0}, maxLevel {1}, ringWidth {2}",
-                path, config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);
+                "[TopoHorizon] ClipmapLodRenderer registered (Opaque): maxLevel {0}, ringWidth {1}",
+                config.LodMaxNodeLevel, config.LodClipmapRingWidthNodes);
             api.ChatCommands.Create("clipstat")
                 .WithDescription("TopoHorizon clipmap LOD stats")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.DumpStats()));
@@ -512,6 +535,97 @@ namespace TopoHorizon
                     .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetSnowColor((string)a[0])))
                     .EndSubCommand()
                 .EndSubCommand();
+        }
+
+        // M4: bring the clipmap stores online at a resolved directory. ReadOnly when
+        // we're reading the server's own files (co-located / single-player), so the
+        // client never writes there.
+        private void InitClipmapStores(ICoreClientAPI api, string dir, bool readOnly, string why)
+        {
+            if (clipStoresInited) return;
+            clipReadOnly = readOnly;
+            clipColStore.ReadOnly = readOnly;
+            clipNodeStore.ReadOnly = readOnly;
+            clipColStore.Init(Path.Combine(dir, "columns"));
+            clipNodeStore.Init(Path.Combine(dir, "nodes"));
+            clipManifest = new LodVersionManifest();
+            clipManifest.Init(dir, defaultEpochIfNew: 0);   // epoch reconciled against the handshake
+            clipDir = dir;
+            clipStoresInited = true;
+            clipmapRenderer?.RequestMeshRefresh();   // stores just came online; re-plan/re-mesh
+            api.Logger.Notification(
+                "[TopoHorizon] clipmap store -> {0} (readOnly={1}, {2}); local manifest epoch={3} watermark={4}",
+                dir, readOnly, why, clipManifest.BaseEpoch, clipManifest.Watermark);
+        }
+
+        // Server handshake: resolve our store path (override > co-located server dir >
+        // our own dataPath), Init if needed, reconcile the base epoch, then ask for
+        // everything changed since our watermark.
+        private void OnClipmapHandshake(LodClipmapHandshake hs)
+        {
+            if (!clipStoresInited)
+            {
+                string ov = clipConfig?.LodClipmapNodesPath;
+                string dir;
+                bool ro;
+                if (!string.IsNullOrEmpty(ov) && Directory.Exists(ov)) { dir = ov; ro = true; }
+                else if (capi.IsSinglePlayer
+                         && !string.IsNullOrEmpty(hs.ServerStorePath) && Directory.Exists(hs.ServerStorePath))
+                { dir = hs.ServerStorePath; ro = true; }   // same machine: read the server's dir
+                else { dir = capi.GetOrCreateDataPath(Path.Combine("topo-horizon", hs.SaveId ?? "default")); ro = false; }
+                InitClipmapStores(capi, dir, ro, why: "handshake");
+            }
+            if (clipManifest == null || clipChannel == null) return;
+
+            bool baseMatches = clipManifest.BaseEpoch == hs.BaseEpoch;
+            if (!baseMatches && !clipReadOnly)
+            {
+                // Multiplayer: our downloaded base is stale (or missing) vs the
+                // server's. Deltas can't apply across base builds — re-download.
+                capi.Logger.Warning(
+                    "[TopoHorizon] clipmap base epoch mismatch: local {0} vs server {1}. "
+                    + "Download the current base pyramid (columns/ + nodes/ + clipmap-manifest.bin) into {2}. "
+                    + "Far LOD will be empty/stale until then.",
+                    clipManifest.BaseEpoch, hs.BaseEpoch, clipDir);
+                return;
+            }
+            if (!baseMatches && clipReadOnly)
+                clipManifest.SetEpochAndReset(hs.BaseEpoch);   // we read the server's own files; adopt its epoch
+
+            clipChannel.SendPacket(new LodClipmapSyncRequest
+            {
+                BaseEpoch = clipManifest.BaseEpoch,
+                HaveWatermark = clipManifest.Watermark,
+            });
+            capi.Logger.Notification(
+                "[TopoHorizon] clipmap sync request -> server (epoch {0}, have watermark {1})",
+                clipManifest.BaseEpoch, clipManifest.Watermark);
+        }
+
+        // Server delta: apply changed grids to the pyramid (Detail encodes the LOD
+        // level). On the terminating batch, advance the watermark, persist (unless
+        // read-only), and ask the renderer to re-mesh.
+        private void OnClipmapDelta(LodClipmapDelta delta)
+        {
+            if (!clipStoresInited || clipPyramid == null) return;
+            if (delta.Grids != null)
+                foreach (var msg in delta.Grids)
+                {
+                    clipPyramid.Put(msg.ChunkX, msg.ChunkZ, msg.Detail, msg.ToGrid());
+                    // Targeted re-mesh of just this node — NOT a global rebuild. The old
+                    // per-delta RequestMeshRefresh() re-meshed the whole clipmap and was
+                    // the build-time lag (a global rebuild on every settled edit).
+                    clipmapRenderer?.RequestNodeInvalidation(msg.Detail, msg.ChunkX, msg.ChunkZ);
+                }
+
+            if (delta.Last)
+            {
+                clipManifest.AdvanceWatermark(delta.ServerWatermark);
+                if (!clipReadOnly) { clipPyramid.SaveAll(); clipManifest.Save(); }
+                capi.Logger.Notification(
+                    "[TopoHorizon] clipmap delta applied ({0} grids, watermark now {1}{2})",
+                    delta.Grids?.Count ?? 0, clipManifest.Watermark, clipReadOnly ? ", in-memory" : ", persisted");
+            }
         }
 
         private void StartDemRenderer(ICoreClientAPI api, HorizonConfig config)
