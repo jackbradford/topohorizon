@@ -100,23 +100,69 @@ namespace TopoHorizon
 
         /// <summary>
         /// Re-fold the ancestor node chain above an edited chunk (cx,cz), levels
-        /// 1..<paramref name="maxLevel"/>. Each level's node is rebuilt from its
-        /// current children (the level just rebuilt below it); an all-air result
-        /// is invalidated. The caller must have committed the edited chunk's
-        /// level-0 grid first (so the level-1 fold reads it). Used by the edit
-        /// path; cheap (one node per level), so it folds through the live store
-        /// cache rather than whole region files.
+        /// 1..<paramref name="maxLevel"/>, with CHANGE-DETECTION + early-out: rebuild
+        /// each level from its current children, compare to the stored node, and STOP
+        /// at the first level whose re-fold is identical to what's already stored.
+        /// If a level's aggregate is unchanged then every higher level is too — its
+        /// inputs are this (unchanged) node plus siblings the edit never touched — so
+        /// re-Putting them would only dirty (and force a whole-region rewrite of) the
+        /// large coarse regions for nothing. A block edit is sub-pixel at coarse
+        /// levels, so this typically stops at level ~2-3 instead of rewriting all
+        /// maxLevel regions. Returns the highest ancestor level that actually changed
+        /// (0 = nothing above level 0 changed). The caller must have committed the
+        /// edited chunk's level-0 grid first (so the level-1 fold reads it).
         /// </summary>
-        public static void RefoldAncestors(LodNodePyramid pyr, int chunkX, int chunkZ, int maxLevel)
+        public static int RefoldAncestors(LodNodePyramid pyr, int chunkX, int chunkZ, int maxLevel)
         {
+            int highestChanged = 0;
             for (int level = 1; level <= maxLevel; level++)
             {
                 int nx = LodNodePyramid.ChunkToNode(chunkX, level);
                 int nz = LodNodePyramid.ChunkToNode(chunkZ, level);
                 var folded = FoldNode(pyr, nx, nz, level);
-                if (folded != null) pyr.Put(nx, nz, level, folded);
-                else pyr.Invalidate(nx, nz, level);
+                bool hasExisting = pyr.TryGet(nx, nz, level, out var existing) && existing != null;
+
+                if (folded == null)
+                {
+                    // Re-fold is all-air. Unchanged iff it was already absent → stop;
+                    // otherwise the node just emptied out, which IS a change.
+                    if (!hasExisting) break;
+                    pyr.Invalidate(nx, nz, level);
+                    highestChanged = level;
+                    continue;
+                }
+                if (hasExisting && GridsEqual(folded, existing))
+                    break;   // this level (hence all above) unchanged
+
+                pyr.Put(nx, nz, level, folded);
+                highestChanged = level;
             }
+            return highestChanged;
+        }
+
+        // Content equality for two grids of the SAME node (same level/coords, so
+        // DetailLevel/ColumnsPerEdge/Origin/BlockStep match by construction — compare
+        // only the CSR payload). The fold is a pure function of the children, so an
+        // unchanged subtree re-folds to a byte-identical grid; this is what lets the
+        // edit path skip rewriting regions whose aggregate didn't actually change.
+        private static bool GridsEqual(LodColumnGrid a, LodColumnGrid b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.ColumnsPerEdge != b.ColumnsPerEdge) return false;
+            int[] ca = a.ColumnStart, cb = b.ColumnStart;
+            if ((ca?.Length ?? 0) != (cb?.Length ?? 0)) return false;
+            for (int i = 0; i < (ca?.Length ?? 0); i++) if (ca[i] != cb[i]) return false;
+            LodSegment[] sa = a.Segments, sb = b.Segments;
+            if ((sa?.Length ?? 0) != (sb?.Length ?? 0)) return false;
+            for (int i = 0; i < (sa?.Length ?? 0); i++)
+            {
+                LodSegment x = sa[i], y = sb[i];
+                if (x.BottomY != y.BottomY || x.TopY != y.TopY || x.BlockId != y.BlockId
+                    || x.BlockLight != y.BlockLight || x.SkyLight != y.SkyLight
+                    || x.BlockId2 != y.BlockId2 || x.MixWeight != y.MixWeight || x.TopFrac != y.TopFrac)
+                    return false;
+            }
+            return true;
         }
 
         // Fold one node from four children gathered out of a pre-loaded child-

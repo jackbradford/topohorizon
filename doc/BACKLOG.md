@@ -5,7 +5,7 @@ evidence → cause → impact → fix idea. Not blocking; triage as capacity all
 
 ---
 
-## 1. Server tick stall on autosave — DEAD-WEIGHT FIXED (R39); residual = node-store SaveAll
+## 1. Server tick stall on autosave — change-detection landed (R40); residual needs off-thread
 
 **Update (R39, measured):** the dead-weight half is fixed and confirmed — `drain /
 summary / coarse = 0`, and a **no-edit autosave is now ~110 ms** (just
@@ -20,7 +20,22 @@ region at all 8 levels and `SaveAll` rewrites the *whole 256-node region per lev
 **synchronous flush on server shutdown** so server-side edits aren't lost on `/stop`;
 (b) cut write amplification (smaller node regions, or don't re-fold+rewrite the huge
 high-level node regions on every edit); (c) skip the `present.idx` rewrite when
-unchanged. Original (corrected) diagnosis follows.
+unchanged.
+
+**Update (R40 change-detection, measured):** `RefoldAncestors` now compares each
+re-folded ancestor to the stored node and stops at the first unchanged level (a block
+edit is sub-pixel at coarse levels), and the server stamps/broadcasts only the changed
+levels. Confirmed working — per-edit deltas dropped from **9 grids → 2–4**, idle/no-edit
+autosaves are **~100 ms** (`node=0`). BUT a *building session across several spots* still
+stalled one autosave: `world save (clipmap): 10176ms total | col=921 node=9254`. The
+residual is real (not waste): each edited spot legitimately dirties its level-1/2/3 node
+regions, and the building touched ~15 of them — each ~7.6 MB (25 GB nodes / 3291 files),
+rewritten **whole** and **synchronously** with Optimal-Deflate. Change-detection can't
+shrink genuinely-changed regions, so this confirms the **off-thread (+ off-lock +
+synchronous-on-shutdown) flush is the required next layer** to keep the writes off the
+main tick. (Deeper follow-on if even background churn matters: cut the whole-region
+write amplification — a 1-node change rewrites a 7.6 MB region.) Original diagnosis
+follows.
 
 
 

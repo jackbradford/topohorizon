@@ -818,13 +818,17 @@ namespace TopoHorizon
                 try
                 {
                     pyramid.Put(ncx, ncz, 0, ng);
-                    LodPyramidBuilder.RefoldAncestors(pyramid, ncx, ncz, ml);
+                    // Change-detection: only the levels whose aggregate actually changed
+                    // are re-Put (and thus dirtied); RefoldAncestors returns the highest
+                    // such level. Stamp + broadcast ONLY those — so the manifest doesn't
+                    // version-churn unchanged coarse regions and clients don't re-fetch
+                    // grids that didn't change.
+                    int hi = LodPyramidBuilder.RefoldAncestors(pyramid, ncx, ncz, ml);
 
                     long v = manifest.NextVersion();
                     var delta = new LodClipmapDelta { Last = true, ServerWatermark = v };
-                    // level 0 (the chunk) + one node per level up the chain.
-                    StampAndAdd(delta, 0, ncx, ncz, v);
-                    for (int L = 1; L <= ml; L++)
+                    StampAndAdd(delta, 0, ncx, ncz, v);          // level 0 (the chunk) always changed
+                    for (int L = 1; L <= hi; L++)                // changed ancestor nodes only
                         StampAndAdd(delta, L, ncx >> L, ncz >> L, v);
                     if (delta.Grids.Count > 0) clipmapRealtime.Enqueue(delta);
                 }
