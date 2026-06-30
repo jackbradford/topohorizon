@@ -34,6 +34,7 @@ namespace TopoHorizon
         private string clipDir;
         private bool clipStoresInited;
         private bool clipReadOnly;
+        private bool clipDeltasUnsaved;   // writable store has applied deltas not yet flushed to disk
 
         private string chatLogPath;
         private static readonly Regex VtmlTag = new Regex("<[^>]+>", RegexOptions.Compiled);
@@ -50,7 +51,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R37 (M4: targeted per-node re-mesh on edits — no global rebuild hitch; real-edit capture + debounce from R36); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R38 (M4: defer writable-store persist to disconnect — kills the per-edit SaveAll freeze; targeted re-mesh from R37); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             // Mirror everything shown in chat -- including client command output
@@ -335,6 +336,28 @@ namespace TopoHorizon
             clipChannel = api.Network.GetChannel(HorizonServerMod.ChannelName);
             clipChannel.SetMessageHandler<LodClipmapHandshake>(OnClipmapHandshake);
             clipChannel.SetMessageHandler<LodClipmapDelta>(OnClipmapDelta);
+
+            // Flush applied deltas to the writable store ONCE on disconnect, instead of
+            // synchronously per delta (which froze the client on each settled edit —
+            // ~9 MB region + ~19 MB present.idx rewrite on the hot path). A crash before
+            // this just loses the session's edits, which re-sync from the server on the
+            // next connect (the on-disk watermark stays behind). No-op for the co-located
+            // ReadOnly store (the server owns those files).
+            api.Event.LeaveWorld += () =>
+            {
+                if (clipReadOnly || !clipDeltasUnsaved || clipPyramid == null) return;
+                try
+                {
+                    clipPyramid.SaveAll();
+                    clipManifest?.Save();
+                    clipDeltasUnsaved = false;
+                    api.Logger.Notification("[TopoHorizon] clipmap: flushed delta store + manifest on disconnect");
+                }
+                catch (Exception ex)
+                {
+                    api.Logger.Warning("[TopoHorizon] clipmap flush on leave failed: {0}", ex.Message);
+                }
+            };
 
             api.Logger.Notification(
                 "[TopoHorizon] ClipmapLodRenderer registered (Opaque): maxLevel {0}, ringWidth {1}",
@@ -621,10 +644,15 @@ namespace TopoHorizon
             if (delta.Last)
             {
                 clipManifest.AdvanceWatermark(delta.ServerWatermark);
-                if (!clipReadOnly) { clipPyramid.SaveAll(); clipManifest.Save(); }
+                // Persistence is DEFERRED to disconnect (see the LeaveWorld flush). A
+                // synchronous SaveAll() here rewrote a ~9 MB level-0 region + node
+                // regions + the ~19 MB present.idx on the hot path PER settled edit —
+                // a multi-hundred-ms freeze while building. Evicted dirty regions still
+                // persist off-thread via the store worker; LeaveWorld flushes the rest.
+                if (!clipReadOnly && (delta.Grids?.Count ?? 0) > 0) clipDeltasUnsaved = true;
                 capi.Logger.Notification(
-                    "[TopoHorizon] clipmap delta applied ({0} grids, watermark now {1}{2})",
-                    delta.Grids?.Count ?? 0, clipManifest.Watermark, clipReadOnly ? ", in-memory" : ", persisted");
+                    "[TopoHorizon] clipmap delta applied ({0} grids, watermark now {1})",
+                    delta.Grids?.Count ?? 0, clipManifest.Watermark);
             }
         }
 

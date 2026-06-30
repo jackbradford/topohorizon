@@ -7,28 +7,45 @@ de-specialization + verification tasks, below. This supersedes the earlier
 "materially less publish-ready" framing — the open product questions it raised are
 now decided.
 
-## v1 scope (decided)
+## v1 scope — UPDATED 2026-06-29 (M4 landed)
 
-**Two supported modes, picked by deployment:**
+**Status change:** the earlier framing here — "clipmap is single-box only; use the
+voxel stream for multiplayer" — is now **OUTDATED**. **M4 (LOD distribution + delta
+sync) wired the clipmap network path** that the old plan called the unbuilt "P4b."
+Clients now obtain the base pyramid **out-of-band** (download once), and the server
+ships only **changed grids** thereafter (handshake on join → connect-time catch-up →
+real-time edit deltas; ReadOnly co-located fast-path for single-player / same-box).
+See `../../doc/planning.lod-distribution-sync.md`. Net: **clipmap now works for both
+single-player AND remote multiplayer at full pyramid fidelity.** Live-validated
+single-box (incl. live terraforming reflected in the far LOD); the true remote data
+path is the next validation (task 4).
 
-| | **Single-player / single-box** | **Dedicated server (multiplayer)** |
+**Two modes, now overlapping (not SP-vs-MP):**
+
+| | **clipmap** (full-fidelity pyramid) | **voxel** (live-streamed) |
 |---|---|---|
-| Mode | `DataSource="clipmap"` (premium) | `DataSource="voxel"` (streamed) |
-| Quality | Full 8-level pyramid, finest horizon | Coarser, server-streamed LOD |
-| Data path | Client reads the node pyramid off disk | Server streams LOD to clients (P5 ring-peek) |
-| Onboarding | Build the pyramid once (admin commands) | Live — fills in as players explore; no offline build |
+| Single-player / single-box | ✅ reads pyramid off disk | ✅ |
+| Multiplayer | ✅ out-of-band base + delta sync (M4) | ✅ server streams (P5 ring-peek) |
+| Quality | Full 8-level pyramid, finest horizon | Coarser, server-streamed |
+| Onboarding | Offline pyramid build (admin) + host the base for download | Live — fills in as players explore; no build |
 
-This is the honest shape of the current code: clipmap reads pyramid files directly
-off disk (single-box only, P4b network streaming for clipmap is NOT wired), while
-the older voxel/summaries path genuinely streams over the network and works on a
-real dedicated server — at lower fidelity. v1 ships both and documents which to use.
-(Decision recorded 2026-06: "also support MP via the streamed mode," rather than
-shipping singleplayer-only or deferring for P4b.)
+**The v1 mode choice is now an open product decision** (it used to be forced by the
+clipmap-can't-MP limitation, which is gone):
 
-Implication for the default: a fresh install should render *something* without a
-multi-hour admin build, so **default `DataSource="voxel"`** (live, works SP+MP) and
-document **clipmap** as the premium single-box upgrade. (Confirm — the alternative
-is to default clipmap and require the offline build up front.)
+- **Option A — clipmap only.** One mode, one code path, best fidelity for SP *and*
+  MP. Cost: an offline pyramid build per world + hosting the (tens-to-hundreds of GB)
+  base for out-of-band download. Natural fit for curated Topographer worlds where an
+  admin builds + hosts once — which is the headline cross-sell use case.
+- **Option B — keep both.** clipmap for curated/premium; voxel as the zero-setup
+  fallback that renders live with no build or download. More surface area, and the
+  voxel/summaries streaming path to keep maintained + verified.
+
+**Lean: clipmap-only for v1**, since the headline use case is curated real-world
+maps. Keep voxel only if zero-setup live MP is a v1 must-have. (Decision: USER.)
+
+**Default `DataSource`:** clipmap-only ⇒ default `clipmap`. If both ship, the old
+"default voxel so a fresh install renders without an admin build" reasoning still
+applies to the no-curation case. Resolve with the mode decision above.
 
 ## Remaining v1 tasks (the real gating list)
 
@@ -51,10 +68,26 @@ is to default clipmap and require the offline build up front.)
    sides. Also generalize the stale `description` ("…for Topo heightmaps" → a
    world-agnostic one) and reconcile the version (see `packaging-todo.md`).
 
-4. **Verify the streamed (voxel) path end-to-end on a real dedicated server.** The
-   multiplayer claim is new to v1's promise; confirm a remote client gets a horizon
-   over the network (the live ring-peek streams + renders) before the README says
-   so. This is the one item that validates the MP half of the scope.
+4. **Verify the multiplayer data path end-to-end — now the CLIPMAP delta-sync path
+   (M4).** Caveat that bites here: testing so far used the co-located `ReadOnly`
+   override (`LodClipmapNodesPath` → the server's own pyramid dir), so the client
+   read the server's files directly and **never ran the real remote path** — its own
+   dataPath, `ReadOnly=false`, base obtained out-of-band, deltas persisted locally,
+   base-epoch reconciliation. A live dedicated server alone does NOT exercise this;
+   the override short-circuits it. Validate with a separate client dataPath that
+   OMITS `LodClipmapNodesPath`, connecting to the dedicated server (same box is fine
+   — the localhost connection still uses the real network channel and the
+   non-co-located code path). Confirm: store resolves to the *client's own* dir
+   (`readOnly=False`); base-epoch match → connect-time sync; far LOD renders from the
+   client's copied base; an edit's delta is applied **and persisted** (log says
+   "persisted", not "in-memory"); reconnect pulls only newer deltas. If v1 also keeps
+   voxel, verify the voxel stream on a dedicated server too.
+
+4b. **Operationalize out-of-band base distribution (clipmap MP).** Package the base
+   pyramid (`columns/` + `nodes/` + `clipmap-manifest.bin`) and host it (web/FTP);
+   document the client drop-in location (`<dataPath>/topo-horizon/<saveId>/`). Base
+   epoch bumps on `/topohorizon buildpyramid` so clients know to re-download. New
+   work surfaced by M4; only needed if clipmap MP ships.
 
 5. **Onboarding docs** — write the two paths plainly in the README: SP = build the
    pyramid once (`/topohorizon fillbase` + `/topohorizon buildpyramid`), then
@@ -86,6 +119,8 @@ finalizer, toggles) → degrades gracefully rather than crashing. State a
 
 ## Recommendation
 Release both. Topographer is closest, so it can lead; Topo Horizon follows once
-tasks 1–4 land (none is large). They cross-sell — Topo Horizon's headline use case
-is *"see the horizon of your Topographer world,"* so launching them as a pair (with
-the SP clipmap showcase + a Topographer map) is the strongest first impression.
+tasks 1–5 land (+ 4b if clipmap MP ships) — none is large now that M4 is done. They
+cross-sell — Topo Horizon's headline use case is *"see the horizon of your
+Topographer world,"* so launching them as a pair (with the clipmap showcase + a
+Topographer map) is the strongest first impression. With M4, that showcase can be a
+live multiplayer horizon, not just single-box.
