@@ -419,35 +419,63 @@ namespace TopoHorizon
                 "[TopoHorizon] clipmap manifest: baseEpoch={0}, watermark={1}",
                 manifest.BaseEpoch, manifest.Watermark);
 
-            try
+            // The summary store is the legacy M1/M2 path; the clipmap renderer never
+            // reads it. Skip the ~2.3M-summary load (RAM + startup time) in clipmap.
+            if (config.IsClipmap)
             {
-                store.Load(lodFilePath);
-                sapi.Logger.Notification(
-                    "[TopoHorizon] Loaded {0} chunk summaries from {1}",
-                    store.Count, lodFilePath);
+                sapi.Logger.Notification("[TopoHorizon] clipmap: summary store not loaded (unused by the node-pyramid renderer).");
             }
-            catch (Exception ex)
+            else
             {
-                sapi.Logger.Warning(
-                    "[TopoHorizon] Failed to load LOD store at {0}: {1}. Starting fresh.",
-                    lodFilePath, ex.Message);
+                try
+                {
+                    store.Load(lodFilePath);
+                    sapi.Logger.Notification(
+                        "[TopoHorizon] Loaded {0} chunk summaries from {1}",
+                        store.Count, lodFilePath);
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Warning(
+                        "[TopoHorizon] Failed to load LOD store at {0}: {1}. Starting fresh.",
+                        lodFilePath, ex.Message);
+                }
             }
         }
 
         private void OnGameWorldSave()
         {
             if (lodFilePath == null) return;
-            DrainDirty();
+            // This handler IS the mod save-notify phase (TopoHorizon is the only mod
+            // with a GameWorldSave hook), so its cost stalls the autosave tick directly.
+            // In clipmap mode the summary store + coarse cache + DrainDirty are DEAD
+            // WEIGHT — the clipmap renderer reads the node pyramid, never summaries —
+            // and DrainDirty recomputes summaries by reading chunks (slow when chunks
+            // are mid-load on a reconnect, which is exactly when the ~14s stalls hit).
+            // Skip all of it in clipmap; only the node/column pyramid + manifest are live.
+            // Per-step timing is logged so the breakdown is visible in the log.
+            bool clip = config.IsClipmap;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                int summaryRegions = store.Save(lodFilePath);  // writes only DIRTY regions
-                columnStore.SaveAll();  // M2.5a: flush dirty region files
-                coarseCache.SaveAll();  // M2.7: flush coarse cache region files
-                nodeStore.SaveAll();    // M3/P3: flush clipmap node pyramid
-                manifest?.Save();       // M4: persist the delta-sync version manifest
+                long t0 = sw.ElapsedMilliseconds;
+                if (!clip) DrainDirty();
+                long tDrain = sw.ElapsedMilliseconds;
+                int summaryRegions = clip ? 0 : store.Save(lodFilePath);  // summary store: unused by clipmap
+                long tSummary = sw.ElapsedMilliseconds;
+                columnStore.SaveAll();                                    // level-0 base: used by clipmap + edits
+                long tCol = sw.ElapsedMilliseconds;
+                if (!clip) coarseCache.SaveAll();                         // coarse cache: unused by clipmap
+                long tCoarse = sw.ElapsedMilliseconds;
+                nodeStore.SaveAll();                                      // node pyramid: used by clipmap
+                long tNode = sw.ElapsedMilliseconds;
+                manifest?.Save();                                         // M4 delta-sync manifest
+                long tEnd = sw.ElapsedMilliseconds;
                 sapi.Logger.Notification(
-                    "[TopoHorizon] Summary store: flushed {0} dirty region(s) of {1} ({2} summaries total); column store flushed ({3} chunks / {4} regions resident)",
-                    summaryRegions, store.RegionCount, store.Count, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
+                    "[TopoHorizon] world save ({0}): {1}ms total | drain={2} summary={3} col={4} coarse={5} node={6} manifest={7} | summaryRegions={8} colResident={9}ch/{10}rg",
+                    clip ? "clipmap" : "summary", tEnd,
+                    tDrain - t0, tSummary - tDrain, tCol - tSummary, tCoarse - tCol, tNode - tCoarse, tEnd - tNode,
+                    summaryRegions, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             }
             catch (Exception ex)
             {
@@ -459,6 +487,10 @@ namespace TopoHorizon
 
         private void OnChunkDirty(Vec3i chunkCoord, IWorldChunk chunk, EnumChunkDirtyReason reason)
         {
+            // Clipmap captures edits via DidPlaceBlock/DidBreakBlock and never uses the
+            // summary store, so feeding dirtyColumns here is dead weight that grows
+            // unbounded (nothing drains it in clipmap) — skip entirely.
+            if (config.IsClipmap) return;
             dirtyColumns.Add((chunkCoord.X, chunkCoord.Z));
             // M2.10: a real EDIT (not a load/gen, which the peek/load paths
             // already cover) makes the column's detail-0 LOD stale. Mark it with
@@ -481,6 +513,7 @@ namespace TopoHorizon
         // DrainDirty reads it via the BlockAccessor (it's loaded) and stores it.
         private void OnChunkColumnLoaded(Vec2i chunkCoord, IWorldChunk[] chunks)
         {
+            if (config.IsClipmap) return;   // summary store unused by clipmap (see OnChunkDirty)
             if (!store.TryGet(chunkCoord.X, chunkCoord.Y, out _))
                 dirtyColumns.Add((chunkCoord.X, chunkCoord.Y));
         }

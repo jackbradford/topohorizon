@@ -5,22 +5,49 @@ evidence → cause → impact → fix idea. Not blocking; triage as capacity all
 
 ---
 
-## 1. Server tick stall (~13 s) on autosave — portland2
+## 1. Server tick stall on autosave — DEAD-WEIGHT FIXED (R39); residual = node-store SaveAll
 
-- **Symptom:** periodic multi-second server freeze affecting all connected clients.
-- **Evidence:** `[Server Warning] Server overloaded. A tick took 12894ms to complete.`
-  (2026-06-28 23:27:07), bracketed by save events — `Saved map regions… Saved map
-  chunks… World saved!… Offthread save of 383 chunks done`.
-- **Cause:** the main-thread portion of the autosave writing the ~93 GB portland2
-  savegame DB. This is the known DB-persistence bottleneck for a world this size
-  (see `project_portland2` notes — pregen was DB-persistence-bound). NOT caused by
-  the LOD delta-sync work (the M4 `manifest.Save()` writes ~hundreds of tiny
-  entries; the cost is vanilla map-region/chunk DB writes).
-- **Impact:** a recurring several-second hitch for everyone on each autosave.
-  Tolerable for dev, poor for real multiplayer.
-- **Fix ideas:** lengthen the autosave interval; push more of the save off-thread;
-  shrink the savegame (prune/compact); or accept it as a property of a world this
-  large. Investigate whether VS exposes async map-region saving.
+**Update (R39, measured):** the dead-weight half is fixed and confirmed — `drain /
+summary / coarse = 0`, and a **no-edit autosave is now ~110 ms** (just
+`columnStore.SaveAll`, dominated by the ~19 MB `present.idx` rewrite). BUT an
+autosave *following edits* still stalls ~13 s, and the per-step timing pinpoints it:
+`world save (clipmap): 13039ms total | col=948 node=12090`. The residual is
+**`nodeStore.SaveAll` (~12 s)** — the LIVE node-pyramid persist (cannot be gated;
+edits must persist), run **synchronously on the main tick**. Each edit dirties a node
+region at all 8 levels and `SaveAll` rewrites the *whole 256-node region per level*
+(write amplification: a 1-node edit → 8 full-region rewrites), plus the 19 MB
+`present.idx` every save. Fix options: (a) off-thread the autosave flush — needs a
+**synchronous flush on server shutdown** so server-side edits aren't lost on `/stop`;
+(b) cut write amplification (smaller node regions, or don't re-fold+rewrite the huge
+high-level node regions on every edit); (c) skip the `present.idx` rewrite when
+unchanged. Original (corrected) diagnosis follows.
+
+
+
+- **Symptom:** periodic multi-second server freeze affecting all connected clients,
+  on autosaves (worst on reconnect / resume-from-pause autosaves).
+- **Evidence:** `[Server Warning] Server overloaded. A tick took 14242ms`. Timestamps
+  place the ~14 s **between `Autosaving… Notifying mods` and TopoHorizon's save log**;
+  the vanilla DB save (`Mods and systems notified, now saving` → `World saved!`) is
+  **<1 s and offthread**.
+- **Cause (corrected — earlier "vanilla DB writes" diagnosis was WRONG):** the stall
+  is the **mod save-notify phase = TopoHorizon's `OnGameWorldSave`** (Topo and IWRW
+  have no `GameWorldSave` hook — TopoHorizon is the only one). In **clipmap mode** that
+  handler ran the legacy **summary store + coarse cache + `DrainDirty`** path, which
+  the clipmap renderer never uses; `DrainDirty` recomputes summaries by reading chunks,
+  which is slow precisely when chunks are mid-load on a reconnect.
+- **Fix (R39):** in clipmap mode, `OnGameWorldSave` now skips `DrainDirty` +
+  `store.Save` + `coarseCache.SaveAll` (keeps only `columnStore.SaveAll` +
+  `nodeStore.SaveAll` + `manifest.Save`); `OnChunkDirty`/`OnChunkColumnLoaded` no longer
+  feed the unused `dirtyColumns`; and the ~2.3 M-summary store is no longer loaded at
+  startup. Per-step save timing is logged (`world save (clipmap): Nms total | drain=…
+  summary=… col=… coarse=… node=…`) to confirm.
+- **Confirm:** read a `world save (clipmap)` timing line after a reconnect-autosave;
+  total should be small (drain/summary/coarse = 0). If a residual stall remains, the
+  timing pinpoints which store's `SaveAll` (col/node) — those are live for clipmap and
+  would need off-thread/async saving (a deeper store change).
+- **Note:** portland2's 93 GB savegame DB write is genuinely offthread (`Offthread save
+  of N chunks done`) and was NOT the stall.
 
 ## 2. Heightmap loader rejects format v3 (IWRWTopo worldgen)
 

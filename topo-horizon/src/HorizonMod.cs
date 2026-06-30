@@ -51,7 +51,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R38 (M4: defer writable-store persist to disconnect — kills the per-edit SaveAll freeze; targeted re-mesh from R37); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R39 (M4: server save skips clipmap dead-weight summary/coarse/drain + per-step save timing — fixes the ~14s autosave stall; client unchanged from R38); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             // Mirror everything shown in chat -- including client command output
