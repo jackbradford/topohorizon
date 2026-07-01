@@ -110,6 +110,7 @@ namespace TopoHorizon
         private LodVersionManifest manifest;
         private string clipmapBaseDir;     // the world's topo-horizon/<saveId> dir
         private string savegameId;
+        private volatile bool clipmapSaveInProgress;   // an off-thread autosave flush is running
         private readonly HashSet<string> clipmapClients = new();   // synced player UIDs
         private sealed class ClipmapSyncJob
         {
@@ -448,34 +449,21 @@ namespace TopoHorizon
             if (lodFilePath == null) return;
             // This handler IS the mod save-notify phase (TopoHorizon is the only mod
             // with a GameWorldSave hook), so its cost stalls the autosave tick directly.
-            // In clipmap mode the summary store + coarse cache + DrainDirty are DEAD
-            // WEIGHT — the clipmap renderer reads the node pyramid, never summaries —
-            // and DrainDirty recomputes summaries by reading chunks (slow when chunks
-            // are mid-load on a reconnect, which is exactly when the ~14s stalls hit).
-            // Skip all of it in clipmap; only the node/column pyramid + manifest are live.
-            // Per-step timing is logged so the breakdown is visible in the log.
-            bool clip = config.IsClipmap;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (config.IsClipmap) { SaveClipmapAsync(); return; }
+
+            // Legacy non-clipmap path: synchronous (the summary/coarse stores it writes
+            // are small enough, and this path isn't used by the publish target).
             try
             {
-                long t0 = sw.ElapsedMilliseconds;
-                if (!clip) DrainDirty();
-                long tDrain = sw.ElapsedMilliseconds;
-                int summaryRegions = clip ? 0 : store.Save(lodFilePath);  // summary store: unused by clipmap
-                long tSummary = sw.ElapsedMilliseconds;
-                columnStore.SaveAll();                                    // level-0 base: used by clipmap + edits
-                long tCol = sw.ElapsedMilliseconds;
-                if (!clip) coarseCache.SaveAll();                         // coarse cache: unused by clipmap
-                long tCoarse = sw.ElapsedMilliseconds;
-                nodeStore.SaveAll();                                      // node pyramid: used by clipmap
-                long tNode = sw.ElapsedMilliseconds;
-                manifest?.Save();                                         // M4 delta-sync manifest
-                long tEnd = sw.ElapsedMilliseconds;
+                DrainDirty();
+                int summaryRegions = store.Save(lodFilePath);
+                columnStore.SaveAll();
+                coarseCache.SaveAll();
+                nodeStore.SaveAll();
+                manifest?.Save();
                 sapi.Logger.Notification(
-                    "[TopoHorizon] world save ({0}): {1}ms total | drain={2} summary={3} col={4} coarse={5} node={6} manifest={7} | summaryRegions={8} colResident={9}ch/{10}rg",
-                    clip ? "clipmap" : "summary", tEnd,
-                    tDrain - t0, tSummary - tDrain, tCol - tSummary, tCoarse - tCol, tNode - tCoarse, tEnd - tNode,
-                    summaryRegions, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
+                    "[TopoHorizon] Summary store: flushed {0} dirty region(s) of {1} ({2} summaries total); column store flushed ({3} chunks / {4} regions resident)",
+                    summaryRegions, store.RegionCount, store.Count, columnStore.ResidentChunkCount, columnStore.ResidentRegionCount);
             }
             catch (Exception ex)
             {
@@ -483,6 +471,69 @@ namespace TopoHorizon
                     "[TopoHorizon] Failed to save LOD store to {0}: {1}",
                     lodFilePath, ex.Message);
             }
+        }
+
+        // Clipmap autosave: flush the LOD pyramid OFF the main tick, OFF-lock (the stores
+        // snapshot dirty regions under their lock then write outside it), so a post-edit
+        // save's multi-second node-region writes never freeze the server tick OR stall the
+        // refold/delta pipeline. The synchronous Dispose() flush guarantees persistence on
+        // /stop. Guarded so a slow flush can't overlap the next autosave. In clipmap, the
+        // summary store + coarse cache + DrainDirty are dead weight (unused by the
+        // node-pyramid renderer), so they're skipped entirely.
+        private void SaveClipmapAsync()
+        {
+            if (clipmapSaveInProgress)
+            {
+                sapi.Logger.Notification("[TopoHorizon] world save (clipmap): previous off-thread flush still running — skipping this autosave");
+                return;
+            }
+            clipmapSaveInProgress = true;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    columnStore.FlushDirtyOffLock();
+                    long tCol = sw.ElapsedMilliseconds;
+                    nodeStore.FlushDirtyOffLock();
+                    long tNode = sw.ElapsedMilliseconds;
+                    manifest?.Save();
+                    long tEnd = sw.ElapsedMilliseconds;
+                    sapi.Logger.Notification(
+                        "[TopoHorizon] world save (clipmap, off-thread): {0}ms | col={1} node={2} manifest={3}",
+                        tEnd, tCol, tNode - tCol, tEnd - tNode);
+                }
+                catch (Exception ex)
+                {
+                    sapi.Logger.Error("[TopoHorizon] clipmap off-thread save failed: {0}", ex);
+                }
+                finally { clipmapSaveInProgress = false; }
+            });
+        }
+
+        public override void Dispose()
+        {
+            // Synchronous final flush so a clean shutdown (/stop) never loses edits the
+            // off-thread autosave flush hasn't persisted yet: wait briefly for an
+            // in-flight flush, then a blocking SaveAll (dirty resident + evicting +
+            // present) + manifest. Only meaningful once a world was loaded.
+            if (lodFilePath != null)
+            {
+                try
+                {
+                    int spin = 0;
+                    while (clipmapSaveInProgress && spin++ < 200) System.Threading.Thread.Sleep(20);  // up to ~4s
+                    columnStore.SaveAll();
+                    nodeStore.SaveAll();
+                    manifest?.Save();
+                    sapi?.Logger?.Notification("[TopoHorizon] final LOD flush on shutdown complete");
+                }
+                catch (Exception ex)
+                {
+                    sapi?.Logger?.Error("[TopoHorizon] final flush on shutdown failed: {0}", ex.Message);
+                }
+            }
+            base.Dispose();
         }
 
         private void OnChunkDirty(Vec3i chunkCoord, IWorldChunk chunk, EnumChunkDirtyReason reason)

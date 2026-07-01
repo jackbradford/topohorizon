@@ -51,7 +51,7 @@ namespace TopoHorizon
             // actually loaded (unpack-cache staleness has bitten us) and whether
             // the shared HorizonConfig.Load agrees the world is clipmap.
             api.Logger.Notification(
-                "[TopoHorizon] client build R40 (M4: refold change-detection + early-out — edits only rewrite genuinely-changed node levels, cutting the autosave node-save churn; server-side, client unchanged from R38); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
+                "[TopoHorizon] client build R41 (M4: off-thread off-lock autosave flush + synchronous shutdown flush — node-region writes no longer freeze the server tick; server-side, client unchanged from R38); LoadConfig.DataSource={0}, HorizonConfig.Load.IsClipmap={1}",
                 config.DataSource, HorizonConfig.Load(api).IsClipmap);
 
             // Mirror everything shown in chat -- including client command output

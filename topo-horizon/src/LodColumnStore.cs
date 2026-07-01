@@ -57,6 +57,10 @@ namespace TopoHorizon
         // disk otherwise. Persisted to present.idx; drift self-heals (a missing
         // key just gets re-peeked).
         private readonly HashSet<(int X, int Z)> present = new();
+        // True when `present` changed since the last persist, so FlushDirtyOffLock can
+        // skip rewriting the ~19 MB present.idx when nothing was added/removed (pure
+        // re-edits of existing chunks don't change presence).
+        private bool presentDirty;
         private string baseDir;
 
         // Async work queue + worker. Shared between region loads (from
@@ -333,7 +337,7 @@ namespace TopoHorizon
         {
             lock (lockObj)
             {
-                present.Add((cx, cz));
+                if (present.Add((cx, cz))) presentDirty = true;
             }
             var rk = RegionOf(cx, cz);
             workQueue.Enqueue(new WorkItem(WorkKind.Put, rk.RX, rk.RZ, cx, cz, grid));
@@ -355,7 +359,7 @@ namespace TopoHorizon
                 var region = GetRegion(rk, create: true);
                 region.Grids[(cx, cz)] = grid;
                 region.Dirty = true;
-                present.Add((cx, cz));
+                if (present.Add((cx, cz))) presentDirty = true;
             }
         }
 
@@ -370,6 +374,7 @@ namespace TopoHorizon
             lock (lockObj)
             {
                 if (!present.Remove((cx, cz))) return false;
+                presentDirty = true;
                 var rk = RegionOf(cx, cz);
                 var region = GetRegion(rk, create: false);
                 if (region != null && region.Grids.Remove((cx, cz)))
@@ -545,17 +550,63 @@ namespace TopoHorizon
                 present.Add((br.ReadInt32(), br.ReadInt32()));
         }
 
-        private void SavePresence()
+        private void SavePresence() => WritePresence(present);
+
+        // Write a presence set to present.idx (atomic tmp+rename). Pass `present`
+        // (in-lock callers) or a snapshot (off-lock FlushDirtyOffLock).
+        private void WritePresence(ICollection<(int X, int Z)> keys)
         {
             string path = PresencePath();
             string tmp = path + ".tmp";
             using (var bw = new BinaryWriter(File.Create(tmp)))
             {
-                bw.Write(present.Count);
-                foreach (var k in present) { bw.Write(k.X); bw.Write(k.Z); }
+                bw.Write(keys.Count);
+                foreach (var k in keys) { bw.Write(k.X); bw.Write(k.Z); }
             }
             if (File.Exists(path)) File.Delete(path);
             File.Move(tmp, path);
+        }
+
+        /// <summary>
+        /// Persist dirty resident regions (and present.idx if changed) WITHOUT holding
+        /// the lock across disk I/O: snapshot the dirty regions under the lock (a clone
+        /// — grids are immutable, so this is a valid point-in-time copy) + mark them
+        /// clean, then write the clones outside the lock. Lets the autosave flush run on
+        /// a background thread without stalling the main tick OR the refold/delta pipeline.
+        /// A concurrent Put just re-dirties the region for the next flush; a write failure
+        /// re-marks it dirty. Evicting regions are left to the worker (already off-lock).
+        /// No-op when ReadOnly. See doc/BACKLOG.md #1.
+        /// </summary>
+        public void FlushDirtyOffLock()
+        {
+            if (ReadOnly || baseDir == null) return;
+            var pending = new List<((int RX, int RZ) Rk, Region Clone)>();
+            (int X, int Z)[] presenceSnap = null;
+            lock (lockObj)
+            {
+                foreach (var kv in resident)
+                    if (kv.Value.Dirty)
+                    {
+                        pending.Add((kv.Key, CloneRegion(kv.Value)));
+                        kv.Value.Dirty = false;
+                    }
+                if (presentDirty)
+                {
+                    presenceSnap = new (int, int)[present.Count];
+                    present.CopyTo(presenceSnap);
+                    presentDirty = false;
+                }
+            }
+            foreach (var (rk, clone) in pending)
+            {
+                try { SaveRegion(rk, clone); }
+                catch { lock (lockObj) { if (resident.TryGetValue(rk, out var r)) r.Dirty = true; } }
+            }
+            if (presenceSnap != null)
+            {
+                try { WritePresence(presenceSnap); }
+                catch { lock (lockObj) presentDirty = true; }
+            }
         }
 
         /// <summary>Total stored chunks (across all regions, resident or not).</summary>

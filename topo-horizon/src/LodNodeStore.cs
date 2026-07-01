@@ -249,6 +249,35 @@ namespace TopoHorizon
             }
         }
 
+        /// <summary>
+        /// Persist dirty resident regions WITHOUT holding the lock across disk I/O:
+        /// snapshot them under the lock (clone — grids are immutable) + mark clean, then
+        /// write the clones outside the lock. Lets the autosave flush run off the main
+        /// tick without stalling the refold/delta pipeline. A concurrent Put re-dirties
+        /// the region for the next flush; a write failure re-marks it dirty. Evicting
+        /// regions are left to the worker (already off-lock). No-op when ReadOnly.
+        /// </summary>
+        public void FlushDirtyOffLock()
+        {
+            if (ReadOnly) return;
+            var pending = new List<((int RX, int RZ, int Level) Rk, Region Clone)>();
+            lock (lockObj)
+            {
+                if (!initialized) return;
+                foreach (var kv in resident)
+                    if (kv.Value.Dirty)
+                    {
+                        pending.Add((kv.Key, CloneRegion(kv.Value)));
+                        kv.Value.Dirty = false;
+                    }
+            }
+            foreach (var (rk, clone) in pending)
+            {
+                try { SaveRegion(rk, clone); }
+                catch { lock (lockObj) { if (resident.TryGetValue(rk, out var r)) r.Dirty = true; } }
+            }
+        }
+
         private (int RX, int RZ, int Level) RegionOf(int nx, int nz, int level)
             => (nx >> RegionShift, nz >> RegionShift, level);
         private string RegionPath(int rx, int rz, int level)
