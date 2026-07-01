@@ -271,10 +271,21 @@ All steps below are **IMPLEMENTED and build-verified** (`dotnet build`, 0 warn /
 - **Step 4 — base distribution.** Manual drop-in (this doc §7); the base zip must
   include `clipmap-manifest.bin`. In-game fetcher deferred.
 
-## §10. Live-test checklist (NOT yet run)
+## §10. Live-test checklist (core path VALIDATED 2026-06-30)
 
-The client is run by user `jack` (see `planning.clipmap-horizon.md` deploy notes).
-To validate:
+The client is run as user `dev` via
+`~/.local/share/vintagestory/Vintagestory --dataPath <clientDataPath>`.
+
+**Validated on portland2 (single-box, dedicated server on :42420):** the true remote
+data path (item 2 below) is confirmed — a separate client dataPath with NO
+`LodClipmapNodesPath` override resolved its own dir (`readOnly=False`), matched the
+base epoch, connect-synced, rendered the far LOD from its own copied base, and live
+edits were **applied and persisted** (log "persisted") with reconnect pulling only the
+watermark delta. Live terraforming reflects in the far LOD with no lag or tick stall.
+The reusable test rig is documented in §14. Items 3 (base-missing warn) and 5 (rebuild
+epoch) are not yet explicitly exercised.
+
+Checklist (✅ = validated):
 1. **Single-player:** load portland2 locally → far LOD renders from the
    integrated server's store (handshake resolves the path; `ReadOnly`). Edit
    terrain near a level-0..3 ring → the change appears at distance within a few
@@ -348,6 +359,66 @@ whose tile is gone. The global debounced path stays for one-shot events (store i
   proximity). Defer until a >world-size map needs it.
 - **Base re-download UX.** v1 = manual; epoch mismatch just logs. An in-game
   fetcher keyed off a handshake-advertised URL is the natural follow-up.
-- **Visibility gating of edits.** DH skips edits that don't change the distant
-  silhouette. We re-fold unconditionally for now; a cheap "did the folded node
-  actually change?" check could suppress no-op deltas. Minor optimization.
+- **Visibility gating of edits.** DONE (R40) — `RefoldAncestors` compares each
+  re-folded ancestor to the stored node and stops at the first unchanged level, so
+  no-op coarse re-folds are skipped and only genuinely-changed levels are
+  stamped/broadcast. (Was: "re-fold unconditionally.")
+
+## §13. Server-side persistence + the autosave stall (R38–R41, all landed)
+
+Live testing past the render/sync layer surfaced a chain of server/persistence
+issues; all fixed and measured. Full detail (esp. the autosave saga) is in
+`../BACKLOG.md #1`; commit refs `161b3ea` (R38), `9b53be1` (R39), `3284b12` (R40),
+`e04e7c8` (R41). Summary:
+
+- **R38 — client writable-store persist deferred.** The writable MP client
+  (`ReadOnly=false`) called `SaveAll()` synchronously per settled edit (rewriting a
+  ~9 MB region + the ~19 MB `present.idx` on the hot path → per-edit freeze). Now
+  deferred to a `LeaveWorld` flush; evicted regions still persist off-thread via the
+  store worker.
+- **R39 — server save skips clipmap dead-weight.** `OnGameWorldSave` no longer runs
+  the summary store / coarse cache / `DrainDirty` in clipmap mode (unused by the
+  node-pyramid renderer); the ~2.3 M-summary store isn't loaded at all. Per-step save
+  timing added.
+- **R40 — refold change-detection + early-out** (the §9 item). Cut per-edit deltas
+  9 grids → 2–4 and idle autosaves to ~0 ms.
+- **R41 — off-thread, off-lock autosave flush + synchronous shutdown flush.** The
+  node-pyramid write (still ~8 s for a multi-spot building session — whole-region
+  write amplification) runs off the main tick via `FlushDirtyOffLock`
+  (snapshot-under-lock, write-outside), so the tick never freezes: **zero
+  `Server overloaded` on edit-autosaves, down from ~10 s.** `Dispose()` does a
+  synchronous flush so `/stop` never loses edits.
+
+Remaining (non-blocking, backlog #1): whole-region write amplification — a 1-node
+change rewrites its ~7.6 MB node region → ~8 s of *background* disk churn per
+building-session autosave. Off the tick now, so not user-visible; only worth
+addressing if a busy multi-editor server shows disk saturation.
+
+## §14. Remote-MP test rig (portland2, single-box)
+
+Reusable harness to exercise the true remote client path on one machine (no second
+game install — VS separates instances by `--dataPath`):
+
+- **Server:** `~/.local/share/vintagestory/VintagestoryServer --dataPath /mnt/jbssd001/dev/portland2`
+  on :42420, headless via a FIFO: a `sleep infinity > /tmp/p2-stdin` holds it open;
+  launch with `< /tmp/p2-stdin > /tmp/p2-server.log`; console cmds via
+  `printf "/stop\n" > /tmp/p2-stdin`. GOTCHA: recreate the FIFO fresh on each restart
+  (`rm` + `mkfifo` + new holder) — a `/stop` written while no server is attached stays
+  buffered and self-stops the next launch. Also `pgrep -f VintagestoryServer` can match
+  the launcher AND its child; the shutdown marker to wait on is `Stopped the server!`.
+- **Test client (the remote-path rig):** `--dataPath /mnt/jbssd001/dev/portland2-remote-client`
+  (on the SSD — `/home` has only ~49 GB free). Its
+  `ModConfig/IWantRealisticWorlds/topohorizon.json` copies the normal client's tuning
+  but **omits `lodClipmapNodesPath`** — that omission forces the real path
+  (`GetOrCreateDataPath` + `ReadOnly=false`). The base (66 GB: `columns/` 41G +
+  `nodes/` 25G + `clipmap-manifest.bin`) was copied into
+  `.../portland2-remote-client/topo-horizon/<saveId>/` to simulate the out-of-band
+  download. Connect to `127.0.0.1:42420` (close the normal client first — same VS
+  account = one connection).
+- **Normal (dev) client:** `--dataPath ~/.config/vs-clients/portland2`, and it DOES set
+  `lodClipmapNodesPath` to the server's dir → the co-located `ReadOnly` fast-path.
+
+**Deploy invariant:** the mod loads from BOTH the shared install `Mods/` and each
+world's `Mods/`, so deploy the built zip to ALL relevant ones (install + server world
++ client world) and clear each dataPath's `Cache/unpack/*opoHorizon*`; bump
+`modinfo.json` version when the dedup must pick the new build deterministically.

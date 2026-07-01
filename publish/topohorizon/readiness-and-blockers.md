@@ -17,8 +17,10 @@ ships only **changed grids** thereafter (handshake on join → connect-time catc
 real-time edit deltas; ReadOnly co-located fast-path for single-player / same-box).
 See `../../doc/planning.lod-distribution-sync.md`. Net: **clipmap now works for both
 single-player AND remote multiplayer at full pyramid fidelity.** Live-validated
-single-box (incl. live terraforming reflected in the far LOD); the true remote data
-path is the next validation (task 4).
+2026-06-30 on portland2, incl. the true remote data path (own dataPath,
+`ReadOnly=false`, out-of-band base, deltas applied+persisted, reconnect catch-up) and
+live terraforming reflected in the far LOD with no lag or server tick stall — see
+task 4 and `../../doc/planning.lod-distribution-sync.md` §10/§14.
 
 **Two modes, now overlapping (not SP-vs-MP):**
 
@@ -68,8 +70,19 @@ applies to the no-curation case. Resolve with the mode decision above.
    sides. Also generalize the stale `description` ("…for Topo heightmaps" → a
    world-agnostic one) and reconcile the version (see `packaging-todo.md`).
 
-4. **Verify the multiplayer data path end-to-end — now the CLIPMAP delta-sync path
-   (M4).** Caveat that bites here: testing so far used the co-located `ReadOnly`
+4. **✅ VALIDATED (2026-06-30).** The clipmap remote-MP data path works end-to-end on
+   portland2: a separate client dataPath with NO `LodClipmapNodesPath` override
+   resolved its own dir (`readOnly=False`), matched the base epoch, connect-synced,
+   rendered the far LOD from its own copied base, and applied+**persisted** live edits
+   (reconnect pulled only the watermark delta). Also fixed along the way: an ambient-
+   ChunkDirty delta flood, a per-edit client re-mesh freeze, and the server autosave
+   tick stall (now off-thread; zero `Server overloaded`). Rig + method in
+   `../../doc/planning.lod-distribution-sync.md` §14; the autosave saga in
+   `../../doc/BACKLOG.md` #1. Remaining: item 4b (host the base for download); and if
+   v1 keeps voxel, verify the voxel stream on a dedicated server too. Original
+   description follows.
+
+   Caveat that bites here: testing so far used the co-located `ReadOnly`
    override (`LodClipmapNodesPath` → the server's own pyramid dir), so the client
    read the server's files directly and **never ran the real remote path** — its own
    dataPath, `ReadOnly=false`, base obtained out-of-band, deltas persisted locally,
