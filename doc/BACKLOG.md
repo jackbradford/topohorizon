@@ -5,7 +5,26 @@ evidence → cause → impact → fix idea. Not blocking; triage as capacity all
 
 ---
 
-## 1. Server tick stall on autosave — change-detection landed (R40); residual needs off-thread
+## 1. Server tick stall on autosave — RESOLVED (R39+R40+R41); write-amplification follow-on
+
+**RESOLVED (R41, measured):** the tick freeze is gone. The clipmap autosave flush now
+runs **off-thread and off-lock** (`FlushDirtyOffLock` snapshots dirty regions under the
+lock, writes outside it), with a synchronous `Dispose()` flush on shutdown for
+persistence. Measured on portland2 (building in several spots): the edit-following
+autosave still *wrote* `col=826 node=7233 manifest=1` (8060 ms) — but **off the main
+thread, so ZERO `Server overloaded` warnings** (was "a tick took 10445ms"). Idle
+autosaves are now ~0 ms (`present.idx` rewrite skipped unless presence changed).
+
+**Remaining (non-blocking) follow-on — write amplification:** a building session still
+does ~8 s of *background* disk writes because a 1-node change rewrites its whole ~7.6 MB
+node region at each changed level (Optimal-Deflate). No longer user-visible (off the
+tick), but it's disk/CPU churn that could matter on a busy multi-editor server (background
+saves piling up, disk saturation). Lower-priority options if it ever bites: finer-grained
+node persistence, per-region dirty-node sub-writes, or a faster compression level for live
+saves. Below the earlier updates for history.
+
+### History (R39/R40 updates)
+Earlier heading was: "Server tick stall (~14 s) on autosave".
 
 **Update (R39, measured):** the dead-weight half is fixed and confirmed — `drain /
 summary / coarse = 0`, and a **no-edit autosave is now ~110 ms** (just
