@@ -3,12 +3,12 @@
   "modid": "topohorizon",
   "name": "Topo Horizon",
   "authors": [ "jack" ],
-  "description": "Distant terrain LOD renderer for Topo heightmaps.",
-  "version": "1.0.0-dev.4",
+  "description": "Renders a distant terrain horizon far past the chunk view distance, so you can see the shape of the whole world from a peak. Pairs with real-world-elevation worlds (Topographer) but works on any world.",
+  "version": "0.1.0",
   "dependencies": {
     "game": "1.21.0"
   },
   "side": "Universal",
   "requiredOnClient": true,
-  "requiredOnServer": false
+  "requiredOnServer": true
 }

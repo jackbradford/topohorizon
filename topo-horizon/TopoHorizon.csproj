@@ -3,10 +3,15 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>TopoHorizon</AssemblyName>
-    <Version>0.1.0-dev</Version>
+    <Version>0.1.0</Version>
     <LangVersion>11.0</LangVersion>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <Nullable>disable</Nullable>
+    <!-- Release ships no debug symbols (no .pdb in the mod zip). -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <!-- VS loads the DLL directly; no .deps.json needed in the mod zip. -->
+    <GenerateDependencyFile>false</GenerateDependencyFile>
   </PropertyGroup>
 
   <ItemGroup>
