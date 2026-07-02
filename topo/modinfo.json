@@ -1,8 +1,8 @@
 {
   "type": "code",
-  "modid": "topo",
-  "name": "Topo",
-  "version": "0.1.0-dev",
+  "modid": "topographer",
+  "name": "Topographer",
+  "version": "0.1.0",
   "description": "Drives Vintage Story terrain from real-world DEM heightmaps via the IWRW core mod. Includes a flattened-landforms override so heightmap data is the sole height source.",
   "authors": [ "jack" ],
   "dependencies": {

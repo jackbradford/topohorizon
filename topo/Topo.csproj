@@ -3,9 +3,13 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>RealisticWorlds.Topo</AssemblyName>
-    <Version>0.1.0-dev</Version>
+    <Version>0.1.0</Version>
     <LangVersion>11.0</LangVersion>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Release ships no debug symbols and no .deps.json in the mod zip. -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
   </PropertyGroup>
 
   <ItemGroup>
