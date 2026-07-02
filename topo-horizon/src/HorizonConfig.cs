@@ -7,42 +7,55 @@ using Vintagestory.API.Common;
 namespace TopoHorizon
 {
     /// <summary>
-    /// Client-side config for the Topo Horizon mod. Loaded from
-    /// ModConfig/IWantRealisticWorlds/topohorizon.json with bundled defaults
-    /// from assets/topohorizon/config/topohorizon.json.
+    /// Config for the Topo Horizon mod. Loaded from ModConfig/topohorizon.json
+    /// (see <see cref="ResolveConfigPath"/> for the legacy-path fallback) with bundled
+    /// defaults from assets/topohorizon/config/topohorizon.json.
     /// </summary>
     public class HorizonConfig
     {
         /// <summary>
-        /// Basename of heightmap files (e.g. "portland") in
-        /// VINTAGE_STORY_DATA/Heightmaps/. Must match what the server-side
-        /// topo mod is using.
+        /// Basename of heightmap files in VINTAGE_STORY_DATA/Heightmaps/, used
+        /// ONLY by the legacy <c>dem</c> DataSource (Phase-0 prototype that builds
+        /// a mesh from the heightmap PNG). The shipping <c>clipmap</c> and streamed
+        /// <c>voxel</c>/<c>summaries</c> sources ignore it — they key off the
+        /// world's savegame id, not a heightmap name. Empty by default.
         /// </summary>
-        public string Name { get; set; } = "portland";
+        public string Name { get; set; } = "";
 
         /// <summary>
-        /// Which renderer drives the LOD mesh.
-        ///   "dem"       — Phase 0 prototype: build mesh from the heightmap PNG.
-        ///                 Requires a *.bin/*.meta.json pair in Heightmaps/.
-        ///   "summaries" — M1: per-chunk heightmap-style LOD summaries streamed
-        ///                 by the server. World-agnostic.
-        ///   "voxel"     — M2.5a-ii: server-streamed voxel column grids
-        ///                 (downsampled per-distance), rendered as cuboid
-        ///                 columns past the real-chunk edge. Render radius =
-        ///                 LodChunkRadius. Detail ramp in LodDetailLevels.
+        /// Which renderer drives the far LOD mesh. Four sources:
+        ///   "clipmap"   — DEFAULT (v1). Renders the full 8-level clipmap node
+        ///                 pyramid, built offline by the server admin
+        ///                 (/topohorizon fillbase + buildpyramid). Single-player
+        ///                 reads it off disk; multiplayer obtains the base
+        ///                 out-of-band once and syncs edits as deltas (M4). Best
+        ///                 fidelity; needs a pyramid build (and, for MP, a hosted
+        ///                 base). World-agnostic (keys off the savegame id).
+        ///   "voxel"     — Server-streamed voxel column grids (downsampled
+        ///                 per-distance), rendered as cuboid columns past the
+        ///                 real-chunk edge. Zero-setup: fills in live as players
+        ///                 explore, no offline build. Coarser than clipmap.
+        ///                 Render radius = LodChunkRadius; detail ramp in
+        ///                 LodDetailLevels.
+        ///   "summaries" — Older per-chunk heightmap-style LOD summaries streamed
+        ///                 by the server. Superseded by voxel; kept for reference.
+        ///   "dem"       — LEGACY Phase-0 prototype: builds a mesh from a
+        ///                 heightmap *.bin/*.meta.json pair in Heightmaps/ named
+        ///                 by <see cref="Name"/>. Client-local, no server data.
         /// Anything else falls back to "dem" with a warning.
         /// </summary>
-        public string DataSource { get; set; } = "dem";
+        public string DataSource { get; set; } = "clipmap";
 
         /// <summary>
-        /// M3/P4c: when DataSource="clipmap", the client renders the clipmap node
-        /// pyramid (LodClipmapPlan rings) read DIRECTLY from this on-disk path —
-        /// the server's per-world topo-horizon save dir containing <c>columns/</c>
-        /// (level 0) and <c>nodes/</c> (levels ≥1), e.g.
-        /// <c>/mnt/jbssd001/dev/portland2/topo-horizon/&lt;saveUUID&gt;</c>. Lets the
-        /// dev single-box client render the pyramid without server streaming (the
-        /// node files are world-readable). Null/empty → clipmap renders nothing
-        /// until P4b streaming is wired. (Multiplayer uses P4b streaming instead.)
+        /// ADVANCED/DEV override: when DataSource="clipmap", read the node pyramid
+        /// DIRECTLY from this on-disk path — a topo-horizon save dir containing
+        /// <c>columns/</c> (level 0) and <c>nodes/</c> (levels ≥1) — instead of the
+        /// normal client store. Its only use is a co-located single-box setup where
+        /// the client can read the server's own world-readable pyramid dir, skipping
+        /// the out-of-band base copy. Leave <c>null</c> for normal play: single-player
+        /// auto-resolves the integrated server's dir, and multiplayer uses the
+        /// client's own downloaded base + delta sync (see the handshake in
+        /// LodClipmapSync). Set this only if you know exactly why you need it.
         /// </summary>
         public string LodClipmapNodesPath { get; set; } = null;
 
@@ -393,19 +406,28 @@ namespace TopoHorizon
 
         /// <summary>
         /// World-edge fade/cull for a BOUNDED world: hide the hard "wall" where the
-        /// heightmap ends (terrain snaps to sea level) by culling the LOD outside an
-        /// axis-aligned world box and dissolving the last <see cref="LodWorldEdgeFade"/>
-        /// blocks into the horizon airlight. On by default (hard cut at inset 1000);
-        /// live toggle <c>.topohorizon worldedge</c>. Client-side, shader uniforms only.
+        /// terrain ends (snaps to sea level) by culling the LOD outside an axis-aligned
+        /// world box and dissolving the last <see cref="LodWorldEdgeFade"/> blocks into
+        /// the horizon airlight. On by default, but INERT until a world box is known
+        /// (see <see cref="LodWorldExtent"/>): the box comes from the SERVER config and
+        /// is pushed to clients on connect (see the handshake in LodClipmapSync), so a
+        /// bounded-world admin enables it once server-side and clients need no config,
+        /// while an unbounded/vanilla world (no box) shows nothing spurious. Live toggle
+        /// <c>.topohorizon worldedge</c>. Client-side, shader uniforms only.
         /// </summary>
         public bool LodWorldEdge { get; set; } = true;
 
         /// <summary>
-        /// The full generated-world box in ABSOLUTE world blocks: [minX, minZ, maxX, maxZ].
-        /// Default is the measured portland2 extent (center 512000 +/- 24576). The
-        /// effective cull box is this inset by <see cref="LodWorldEdgeInset"/> per side.
+        /// The generated-world box in ABSOLUTE world blocks: [minX, minZ, maxX, maxZ] —
+        /// the true terrain rectangle the world-edge fade dissolves at. <c>null</c>
+        /// (default) = no box ⇒ fade off. On the SERVER, set this to your bounded world's
+        /// terrain extent; the server pushes it to every client on connect, so clients
+        /// don't set it. (Not auto-derived: the built pyramid includes a flat sea ring
+        /// past the heightmap edge, so its column bounds overshoot the terrain and the
+        /// fade would sit beyond the coastline wall instead of hiding it.) The effective
+        /// cull box is this inset by <see cref="LodWorldEdgeInset"/> per side.
         /// </summary>
-        public double[] LodWorldExtent { get; set; } = { 487424, 487424, 536576, 536576 };
+        public double[] LodWorldExtent { get; set; } = null;
 
         /// <summary>Blocks to inset the cull box inward from <see cref="LodWorldExtent"/> per side.</summary>
         public double LodWorldEdgeInset { get; set; } = 1000;
@@ -897,15 +919,38 @@ namespace TopoHorizon
         public bool IsClipmap => string.Equals(DataSource, "clipmap", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Load the config from ModConfig/IWantRealisticWorlds/topohorizon.json
-        /// under <paramref name="api"/>'s data path (writing the bundled default
-        /// there on first run). Shared so the client store mod + server can read
-        /// the same DataSource the renderer uses. Tolerant of // comments.
+        /// Load the config from <see cref="ResolveConfigPath"/> under
+        /// <paramref name="api"/>'s data path (writing the bundled default there on
+        /// first run). Shared so the client store mod + server can read the same
+        /// DataSource the renderer uses. Tolerant of // comments.
         /// </summary>
+        /// <summary>Config file name (standalone mod → lives directly under ModConfig,
+        /// named by modid).</summary>
+        public const string ConfigFileName = "topohorizon.json";
+
+        /// <summary>
+        /// Resolve the config file path. The canonical location is
+        /// <c>ModConfig/topohorizon.json</c> (this is a standalone mod). For backward
+        /// compatibility we still READ the legacy <c>ModConfig/IWantRealisticWorlds/
+        /// topohorizon.json</c> — where early builds put it, back when TopoHorizon shared
+        /// a config folder with the IWRW/Topo mods it doesn't actually depend on — if the
+        /// canonical file is absent, so existing worlds keep their tuning. Fresh installs
+        /// (neither present) get the canonical path, so new writes land there. Single
+        /// source of truth for all three loaders (this one + HorizonMod/HorizonServerMod).
+        /// </summary>
+        public static string ResolveConfigPath(ICoreAPI api)
+        {
+            string modConfig = api.GetOrCreateDataPath("ModConfig");
+            string canonical = Path.Combine(modConfig, ConfigFileName);
+            if (File.Exists(canonical)) return canonical;
+            string legacy = Path.Combine(modConfig, "IWantRealisticWorlds", ConfigFileName);
+            if (File.Exists(legacy)) return legacy;
+            return canonical;
+        }
+
         public static HorizonConfig Load(ICoreAPI api)
         {
-            string configPath = Path.Combine(
-                api.GetOrCreateDataPath("ModConfig"), "IWantRealisticWorlds", "topohorizon.json");
+            string configPath = ResolveConfigPath(api);
             string json = null;
             if (File.Exists(configPath)) json = File.ReadAllText(configPath);
             else

@@ -14,7 +14,8 @@ namespace TopoHorizon
     /// the deepest node level, and the server's current edit watermark. The
     /// absolute <see cref="ServerStorePath"/> lets a SAME-MACHINE / single-player
     /// client read the server's store directly (remote clients ignore it and use
-    /// their own dataPath).</summary>
+    /// their own dataPath). <see cref="WorldExtent"/> carries the server config's
+    /// world box so the client's world-edge fade needs no per-world client config.</summary>
     [ProtoContract]
     public class LodClipmapHandshake
     {
@@ -23,6 +24,10 @@ namespace TopoHorizon
         [ProtoMember(3)] public int MaxNodeLevel;
         [ProtoMember(4)] public long ServerWatermark;
         [ProtoMember(5)] public string ServerStorePath;
+        /// <summary>Generated-world box in absolute world blocks, [minX, minZ, maxX, maxZ],
+        /// from the SERVER config's lodWorldExtent. null/empty when the admin didn't set it
+        /// — the client then leaves the world-edge fade inert. See HorizonConfig.LodWorldExtent.</summary>
+        [ProtoMember(6)] public double[] WorldExtent;
     }
 
     /// <summary>Client → server. "My base is BaseEpoch and I have everything up to

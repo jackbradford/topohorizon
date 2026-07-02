@@ -1,134 +1,60 @@
 {
-  // Topo Horizon — client-side distant terrain LOD renderer.
+  // Topo Horizon — distant-terrain LOD horizon renderer.
   //
-  // Reads the same .bin + .meta.json files the topo server mod writes,
-  // builds a coarse mesh once at world join, draws it every frame past
-  // chunk view distance.
+  // This file is written once on first run; edit it and rejoin the world to
+  // apply. Almost everything is also tunable LIVE in-game via the `.topohorizon`
+  // chat command (type `.topohorizon` for the tree) — the values below are just
+  // the load-time defaults. Keys you don't set fall back to the built-in
+  // defaults, so a short config is fine.
 
-  // Basename of the heightmap files in VINTAGE_STORY_DATA/Heightmaps/.
-  // Must match what your topo mod loads on the server.
-  "name": "portland",
+  // --- Data source --------------------------------------------------------
+  // Which renderer draws the far horizon:
+  //   "clipmap"   (default) — the full node-pyramid horizon. Best fidelity.
+  //                 Needs a pyramid built ONCE by a server admin:
+  //                   /topohorizon fillbase <radius>
+  //                   /topohorizon buildpyramid <radius>
+  //                 Single-player reads it straight off disk. Multiplayer:
+  //                 download the base pyramid the admin hosts, drop it in your
+  //                 data dir, and edits sync live. Until a pyramid exists the
+  //                 far horizon is empty — that's expected.
+  //   "voxel"     — zero-setup live streaming: the server sends coarse voxel
+  //                 columns that fill in as you explore. No build, coarser look.
+  //   "summaries" — older streamed summaries (superseded by voxel).
+  //   "dem"       — legacy prototype that reads a heightmap .bin/.meta.json
+  //                 pair named by "name" below; client-local, no server data.
+  "dataSource": "clipmap",
 
-  // Meters per LOD-mesh vertex. Smaller = more detail + more triangles.
-  // For a 20 km region:
-  //   16 m/vert ≈ 1250×1250 verts (3.1M triangles, looks great, ~50 MB VRAM)
-  //   32 m/vert ≈  625×625  verts (780k triangles, the default)
-  //   64 m/vert ≈  315×315  verts (200k triangles, mild detail loss)
-  "vertexSpacingMeters": 32,
+  // Sea level is auto-derived from the world; you don't need to set it.
+  // The world-edge fade (which hides the hard "wall" at a bounded world's edge)
+  // is configured on the SERVER, not here: the server admin sets lodWorldExtent
+  // to the world's terrain box and it's pushed to every client automatically.
+  // Advanced client-side overrides (normally leave unset):
+  //   "lodWorldExtent": [minX, minZ, maxX, maxZ],   // absolute world blocks
+  //   "seaLevelBlockOverride": 110,
+  //   "name": "myheightmap",                        // only the "dem" source uses this
 
-  // Optional: override the meta's sea_level_block. Must match topo's
-  // seaLevelBlockOverride to keep the horizon mesh aligned with real chunks.
-  "seaLevelBlockOverride":          220,
-  "verticalMetersPerBlockOverride": null,
-  "worldOriginXOverride":           501891,
-  "worldOriginZOverride":           501957,
-
-  // Blocks within which streamed/cached LOD is discarded (fragment cull),
-  // so LOD is invisible in your vicinity and only real chunks render up
-  // close. Default 400 sits inside a normal view disc and below the
-  // fog-overlap band, so the distant LOD ring is unaffected. It hides
-  // inner-disc LOD (stale `emitall` cache data, cuboid columns
-  // overshooting water/cliffs) that would otherwise z-fight up close.
-  // 0 = render LOD everywhere (old behavior).
-  "lodNearCutoffBlocks": 400,
-
-  // --- Server-side LOD generation (DataSource=summaries) ---------------
-  // Read by the server; ignored by a client that isn't hosting.
-
-  // PeekChunkColumn calls issued per second (pass = lodPeekPass below).
-  // ~23/sec saturates worldgen on the dev box; 10 leaves headroom.
-  "lodGenChunksPerSec": 10,
-
-  // Seconds between LOD-ring rescans around each player.
-  "lodGenRescanIntervalSec": 30,
-
-  // Worldgen pass each peek runs to when sourcing a never-generated ring
-  // chunk: "Terrain" | "TerrainFeatures" | "Vegetation".
-  //  - Terrain (default): base terrain + surface block layers (coloured
-  //    LOD), no trees, NO vegetation NRE, ~2-3x cheaper. Cost: distant LOD
-  //    sits below real forest canopy ("sky-band" at the disc edge, mostly
-  //    hidden by lodNearCutoffBlocks).
-  //  - Vegetation: adds tree height to the silhouette, but runs the
-  //    null-context tree/patch generators that NRE in virgin terrain and
-  //    ~double the peek cost. Flip here to A/B the canopy look.
-  "lodPeekPass": "Terrain",
-
-  // LOD radius in chunks around the player (generation + client render
-  // window). Must exceed the server's MaxChunkRadius (real chunks cover
-  // the interior) — the server clamps + warns at startup otherwise.
-  "lodChunkRadius": 256,
-
-  // Seam-relative detail ramp: width (in chunks past the real-chunk edge) of
-  // each detail band — [detail0, detail1, detail2, detail3]. Everything beyond
-  // the sum renders at detail 4 (16 m), out to lodChunkRadius. Measuring from
-  // the seam keeps the per-block (detail-0) ring just past the real chunks at
-  // every view distance. Default: per-block for 8 chunks (256 m) past the
-  // seam, then 2 m / 4 m / 8 m bands, then 16 m.
-  "lodDetailRingChunks": [ 8, 16, 32, 64 ],
-
-  // Hard cap on a player's server-side Pending column-push backlog. The
-  // push loop scans the whole Pending set each tick to pick the nearest
-  // chunks; left unbounded it grows to ~190k after long walks and the scan
-  // dominates the tick. Adds past the cap are dropped and re-added by a
-  // later rescan once the backlog drains. 0 = unbounded.
-  "lodMaxPendingPerPlayer": 30000,
-
-  // --- Aerial perspective (atmospheric distance tint; client-side) -----
-  // Replaces the flat fog blend on the distant LOD with realistic, graduated
-  // blue-shift haze: distant terrain goes blue-grey and softens with TRUE
-  // distance (no 250 m clamp), valleys haze more than summits, and the airlight
-  // tracks the engine's time-of-day fog colour. Toggle/tune live in-game with
-  // `.topohorizon aerial <on|off|strength v|density v|tint 0..1|height f>`.
-
-  // Master on/off (default on). false = legacy flat fog.
+  // --- Aerial perspective (atmospheric distance tint) ---------------------
+  // Realistic graduated blue-shift haze on the distant LOD (distant terrain
+  // goes blue-grey and softens with true distance). On by default at a subtle
+  // strength. Tune live: `.topohorizon aerial <on|off|strength v|density v|
+  // tint 0..1|beta R G B>`. Leave these unset to use the tuned defaults.
   "lodAerialPerspective": true,
 
-  // Blend of the aerial model over the flat-fog path (0..1). 1 = pure aerial,
-  // 0 = exactly the old flat fog. The on/off toggle drives this between the
-  // configured value and 0. Tuned to 0.2 = a subtle blue veil over the fog.
-  "lodAerialStrength": 0.2,
-
-  // Optical density per block (overall haze strength). At 0.0006 the blue
-  // channel reaches transmittance ~0.37 at ~1.7 km. Larger = hazier sooner.
-  "lodAerialDensity": 0.0006,
-
-  // Per-channel extinction ratio [R, G, B]. Default is the Rayleigh lambda^-4
-  // ratio (blue scattered ~4.3x more than red) -- this is what makes distant
-  // terrain go BLUE rather than flat grey.
-  "lodAerialBeta": [ 0.23, 0.45, 1.0 ],
-
-  // Blue nudge of the airlight colour away from the engine fog colour (0..1).
-  // 0.25 = a slightly more noticeable blue cast; the far horizon still ~matches sky.
-  "lodAerialTint": 0.25,
-
-  // Air-density falloff per block of altitude (haze pools low, summits poke
-  // through). 1/1200 ~= aerosol scale height. 0 = uniform density.
-  "lodAerialHeightFalloff": 0.00083,
-
-  // World Y of full density. null = use the LOD sea level.
-  "lodAerialBaseY": null,
-
-  // --- Camera zoom (spyglass-style FOV zoom; client-side) --------------
-  // Keys (rebindable in Settings > Controls): L toggles zoom, [ zooms out
-  // (wider), ] zooms in (narrower). Works by driving VS's fieldOfView, so it
-  // needs no heightmap/LOD data. Your FOV is captured on enable and restored
-  // on disable / world-exit.
-
-  // Register the zoom hotkeys at all. false = feature off.
+  // --- Camera zoom (spyglass-style FOV zoom; needs no LOD data) ------------
+  // Keys (rebindable in Settings > Controls): L toggles zoom, [ zooms out,
+  // ] zooms in. Works by driving VS's fieldOfView; your FOV is captured on
+  // enable and restored on disable / world-exit.
   "zoomFeatureEnabled": true,
 
-  // Least-zoomed FOV as a fraction of your normal FOV (the widest zoom-on
-  // value). 0.95 = always at least 5% zoomed while active.
+  // Least-zoomed FOV as a fraction of your normal FOV (0.95 = always >= 5% in).
   "zoomMinFovFactor": 0.95,
 
-  // Most-zoomed FOV in degrees (the floor). 1 = extreme telephoto.
+  // Most-zoomed FOV in degrees (the floor; 1 = extreme telephoto).
   "zoomMaxFovDegrees": 1,
 
-  // Proportional [ / ] step: FOV changes by max(1, round(fov * this)) per
-  // press, so steps shrink as you zoom in. 0.15 = ~15% per press.
+  // Proportional [ / ] step: FOV changes by max(1, round(fov * this)) per press.
   "zoomStepFactor": 0.15,
 
-  // Remember the zoom level across toggles this session (vs. always starting
-  // at the gentle end).
+  // Remember the zoom level across toggles this session.
   "zoomRememberLevel": true
 }

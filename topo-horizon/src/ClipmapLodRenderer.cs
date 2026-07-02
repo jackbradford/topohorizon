@@ -194,8 +194,17 @@ namespace TopoHorizon
         private float hillshadeDebug;       // R36 debug view: 0 off, 1 slope mag, 2 vSlope
         // --- World-edge fade/cull (live-tunable via `.topohorizon worldedge`) ---
         private bool worldEdgeOn;
+        // True once a world box is known — from explicit LodWorldExtent config OR the
+        // server's auto-derived extent (handshake, SetWorldExtent). The fade stays inert
+        // without one so a fresh install on an unbounded world can't cull to a bogus box.
+        private bool hasWorldExtent;
         private double worldExtMinX, worldExtMinZ, worldExtMaxX, worldExtMaxZ;
         private float worldEdgeInset, worldEdgeFade;
+
+        // Sea-level reference (blocks) for snow/aerial/water shading: explicit config
+        // override, else the loaded world's actual sea level, else 110. De-specializes
+        // the old hardcoded 110 so a fresh install matches any world's sea level.
+        private int SeaLevelBlock => config.SeaLevelBlockOverride ?? capi?.World?.SeaLevel ?? 110;
 
         // --- M3/P5a always-resident coarse base layer (live-tunable via
         // `.topohorizon base`). The base-fill level covers the whole disc under the
@@ -276,10 +285,12 @@ namespace TopoHorizon
             aerialHeightFalloff = Math.Max(0f, config.LodAerialHeightFalloff);
             slopeShadeStrength = Math.Max(0f, config.LodSlopeShade);
             aerialBaseY = config.LodAerialBaseY;
-            worldEdgeOn = config.LodWorldEdge;
             var wext = config.LodWorldExtent;
             if (wext != null && wext.Length >= 4)
-            { worldExtMinX = wext[0]; worldExtMinZ = wext[1]; worldExtMaxX = wext[2]; worldExtMaxZ = wext[3]; }
+            { worldExtMinX = wext[0]; worldExtMinZ = wext[1]; worldExtMaxX = wext[2]; worldExtMaxZ = wext[3]; hasWorldExtent = true; }
+            // Inert until a world box is known (explicit config here, or the server's
+            // auto-derived extent applied later via SetWorldExtent on the handshake).
+            worldEdgeOn = config.LodWorldEdge && hasWorldExtent;
             worldEdgeInset = (float)config.LodWorldEdgeInset;
             worldEdgeFade = (float)config.LodWorldEdgeFade;
             baseLayerOn = config.LodBaseLayer;
@@ -658,7 +669,7 @@ namespace TopoHorizon
             shaderProg.Uniform("fogScale", Math.Max(0f, config.LodFogScale));
             shaderProg.Uniform("nearCutoff", nearCutoff);
             shaderProg.Uniform("farCutoff", farBoundary);   // R27: near pass stops here (0 = off, single pass)
-            shaderProg.Uniform("seaLevel", (float)(config.SeaLevelBlockOverride ?? 110));
+            shaderProg.Uniform("seaLevel", (float)SeaLevelBlock);
             shaderProg.Uniform("waterCutoff",
                 config.LodCullUnderwaterInDisc ? viewDist * config.LodWaterCutoffFrac : 0f);
             shaderProg.Uniform("cameraOffsetXZ",
@@ -682,7 +693,7 @@ namespace TopoHorizon
             float airR = fogR * (1f - aerialTint * 0.30f);
             float airG = fogG * (1f - aerialTint * 0.10f);
             float airB = fogB * (1f + aerialTint * 0.40f);
-            float aerialBase = aerialBaseY ?? (config.SeaLevelBlockOverride ?? 110);
+            float aerialBase = aerialBaseY ?? SeaLevelBlock;
             shaderProg.Uniform("aerialStrength", aerialT);
             shaderProg.Uniform("aerialDensity", aerialDensity);
             shaderProg.Uniform("aerialBeta", new Vec3f(aerialBetaR, aerialBetaG, aerialBetaB));
@@ -1163,7 +1174,7 @@ namespace TopoHorizon
                  + $"rings(seam={ringsSeam})=[{(rings == null ? "" : string.Join(",", rings))}] "
                  + $"| viewDist={vd} nearCut={EffectiveNearCutoff(vd):F0} overlap={config.LodFogOverlapBlocks} "
                  + $"underwaterCull={config.LodCullUnderwaterInDisc} frac={config.LodWaterCutoffFrac} "
-                 + $"waterCutoff={wc:F0} seaLevel={config.SeaLevelBlockOverride ?? 110}";
+                 + $"waterCutoff={wc:F0} seaLevel={SeaLevelBlock}";
         }
 
         public void Dispose()
@@ -1618,8 +1629,8 @@ void main() {
 
         private string SeamDitherStatus()
             => seamDitherOn
-                ? $"Real-terrain<->LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
-                : "Real-terrain<->LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
+                ? $"Real-terrain/LOD seam dither is ON (Bayer cross-fade over the outer {config.LodEdgeFadeBlocks:0} m of the loaded disc)."
+                : "Real-terrain/LOD seam dither is OFF (hard opaque edge at the loaded-chunk boundary; LOD still renders behind it).";
 
         // R34 unified seam depth-composite: render the WHOLE LOD into the offscreen
         // depth-FBO and composite per-fragment (see doc/rendering/seam-composite-plan.md).
@@ -1634,7 +1645,7 @@ void main() {
 
         private string SeamCompositeStatus()
             => seamCompositeOn
-                ? "Unified seam depth-composite is ON (whole LOD -> depth-FBO -> per-fragment composite; near plane decoupled from the scene buffer)."
+                ? "Unified seam depth-composite is ON (whole LOD to depth-FBO to per-fragment composite; near plane decoupled from the scene buffer)."
                 : "Unified seam depth-composite is OFF (R4f..R33 shared-buffer seam: engine-projection near pass + per-vertex depth bias).";
 
         // Exterior-shell Step 1: void-fill the level-0 (per-block) ring before meshing.
@@ -1746,7 +1757,7 @@ void main() {
             InvalidateMeshes();
             return drapeFlattenLevel >= 99
                 ? "Distant side-flatten OFF (all levels show real riser shading/subsurface)."
-                : $"Distant side-flatten ON at LOD level >= {drapeFlattenLevel}: those columns render as a uniform surface-coloured mass.";
+                : $"Distant side-flatten ON at LOD level {drapeFlattenLevel} or coarser: those columns render as a uniform surface-coloured mass.";
         }
 
         // --- M3/P5a coarse-base-layer live controls. Toggling the layer or its level
@@ -1803,7 +1814,7 @@ void main() {
         public string ToggleAsyncStitch() => SetAsyncStitch(!asyncStitchOn);
 
         public string TraceStatus()
-            => traceOn ? "clipmap trace ON (one clipstat line/frame -> topohorizon-trace.log)"
+            => traceOn ? "clipmap trace ON (one clipstat line/frame to topohorizon-trace.log)"
                        : "clipmap trace OFF.";
         public string SetTrace(bool on)
         {
@@ -1816,7 +1827,7 @@ void main() {
                     traceWriter = new StreamWriter(path, append: true) { AutoFlush = true };
                     traceWriter.WriteLine($"==== trace start {DateTime.Now:yyyy-MM-dd HH:mm:ss} ====");
                     traceOn = true;
-                    return $"clipmap trace ON -> {path}\nWalk around to trigger a pop, then: .topohorizon trace off";
+                    return $"clipmap trace ON: {path}\nWalk around to trigger a pop, then: .topohorizon trace off";
                 }
                 catch (Exception ex) { traceWriter = null; traceOn = false; return "trace start failed: " + ex.Message; }
             }
@@ -1854,12 +1865,31 @@ void main() {
                     worldExtMinZ + worldEdgeInset, worldExtMaxZ - worldEdgeInset,
                     worldEdgeInset, worldEdgeFade, worldEdgeFade > 0 ? "dissolve" : "hard cut")
                 : "World-edge fade OFF.";
-        public string SetWorldEdge(bool on) { worldEdgeOn = on; return WorldEdgeStatus(); }
-        public string SetWorldEdgeInset(double v) { worldEdgeInset = (float)Math.Max(0, v); worldEdgeOn = true; return WorldEdgeStatus(); }
-        public string SetWorldEdgeFade(double v) { worldEdgeFade = (float)Math.Max(0, v); worldEdgeOn = true; return WorldEdgeStatus(); }
+        public string SetWorldEdge(bool on)
+        {
+            if (on && !hasWorldExtent)
+                return "World-edge fade needs a world box, which is auto-derived from the "
+                     + "server's pyramid on connect. None known yet (unbounded world, or not "
+                     + "yet received) — set lodWorldExtent in config to force one.";
+            worldEdgeOn = on;
+            return WorldEdgeStatus();
+        }
+        public string SetWorldEdgeInset(double v) { worldEdgeInset = (float)Math.Max(0, v); worldEdgeOn = hasWorldExtent; return WorldEdgeStatus(); }
+        public string SetWorldEdgeFade(double v) { worldEdgeFade = (float)Math.Max(0, v); worldEdgeOn = hasWorldExtent; return WorldEdgeStatus(); }
+
+        /// <summary>Apply the server's auto-derived world box (from the clipmap handshake).
+        /// Enables the world-edge fade per the config's LodWorldEdge preference now that a
+        /// box exists. Uniforms are read per-frame, so this takes effect immediately.</summary>
+        public string SetWorldExtent(double minX, double minZ, double maxX, double maxZ)
+        {
+            worldExtMinX = minX; worldExtMinZ = minZ; worldExtMaxX = maxX; worldExtMaxZ = maxZ;
+            hasWorldExtent = true;
+            worldEdgeOn = config.LodWorldEdge;
+            return WorldEdgeStatus();
+        }
         public string AerialStatus()
         {
-            float baseY = aerialBaseY ?? (config.SeaLevelBlockOverride ?? 110);
+            float baseY = aerialBaseY ?? SeaLevelBlock;
             // Blue 1/e distance in metres (transmittance ~0.37) at base density.
             float oneOverE = aerialDensity > 0f && aerialBetaB > 0f
                 ? 1f / (aerialDensity * aerialBetaB) : 0f;
@@ -1867,7 +1897,7 @@ void main() {
                  + $"density={aerialDensity:0.#####}/block (blue 1/e ~= {oneOverE:0}m), "
                  + $"beta=({aerialBetaR:0.##},{aerialBetaG:0.##},{aerialBetaB:0.##}), tint={aerialTint:0.##}, "
                  + $"heightFalloff={aerialHeightFalloff:0.#####}/block (base Y={baseY:0}). "
-                 + "(aerial <on|off|strength v|density v|tint 0..1|height falloff>)";
+                 + "(aerial [on|off|strength v|density v|tint 0..1|height falloff])";
         }
 
         // --- R32/R33 snow-whitening live controls (uniforms pushed each frame, no reload) ---
@@ -1887,7 +1917,7 @@ void main() {
             {
                 var ba = capi.World?.BlockAccessor;
                 if (ba == null) return;
-                int seaLevel = config.SeaLevelBlockOverride ?? capi.World?.SeaLevel ?? 110;
+                int seaLevel = SeaLevelBlock;
                 int px = (int)entity.Pos.X, pz = (int)entity.Pos.Z;
                 var cSea = ba.GetClimateAt(new BlockPos(px, seaLevel, pz), EnumGetClimateMode.NowValues);
                 if (cSea == null) return;
@@ -1919,11 +1949,11 @@ void main() {
         {
             int hex = ((int)(snowR * 255) << 16) | ((int)(snowG * 255) << 8) | (int)(snowB * 255);
             string lineDesc = snowAuto
-                ? $"AUTO snowline (climate, threshold {snowTempThreshold:0.#}C) -> Y={snowLine:0}"
+                ? $"AUTO snowline (climate, threshold {snowTempThreshold:0.#}C) at Y={snowLine:0}"
                 : $"MANUAL snowline Y={snowLine:0}";
             return $"LOD snow: {(snowStrength > 0f ? "ON" : "OFF")} strength={snowStrength:0.##}, {lineDesc}, "
                  + $"band={snowBand:0}m, colour #{hex:X6}. "
-                 + "(snow <on|off|auto|strength v|line Y|band m|threshold C|color hex>)";
+                 + "(snow [on|off|auto|strength v|line Y|band m|threshold C|color hex])";
         }
 
         // Ordered (Bayer 4x4) dissolve over the outer LodEdgeFadeBlocks of the loaded

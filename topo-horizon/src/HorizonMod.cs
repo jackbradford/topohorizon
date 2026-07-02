@@ -373,17 +373,17 @@ namespace TopoHorizon
             api.ChatCommands.Create("topohorizon")
                 .WithDescription("TopoHorizon clipmap client debug")
                 .BeginSubCommand("demo-lod")
-                .WithDescription("Render the area under you as an LOD of [level], [radius=3] nodes around you. level<0 clears it. E.g. demo-lod 2 5")
+                .WithDescription("Render the area under you as an LOD of [level], [radius=3] nodes around you. negative level clears it. E.g. demo-lod 2 5")
                 .WithArgs(api.ChatCommands.Parsers.Int("level"), api.ChatCommands.Parsers.OptionalInt("radius", 3))
                 .HandleWith(args =>
                     TextCommandResult.Success(clipmapRenderer.SetDemoLod((int)args[0], (int)args[1])))
                 .EndSubCommand()
                 .BeginSubCommand("seamdither")
-                .WithDescription("Toggle the real-terrain<->LOD seam dither cross-fade (debug; off = hard edge)")
+                .WithDescription("Toggle the real-terrain/LOD seam dither cross-fade (debug; off = hard edge)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamDither()))
                 .EndSubCommand()
                 .BeginSubCommand("seamcomposite")
-                .WithDescription("Toggle the R34 unified seam depth-composite (whole LOD -> depth-FBO -> per-fragment composite)")
+                .WithDescription("Toggle the R34 unified seam depth-composite (whole LOD to depth-FBO to per-fragment composite)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleSeamComposite()))
                 .EndSubCommand()
                 .BeginSubCommand("voidfill")
@@ -395,12 +395,12 @@ namespace TopoHorizon
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.ToggleDrape()))
                 .EndSubCommand()
                 .BeginSubCommand("flatten")
-                .WithDescription("Distant side-flatten level: at LOD level >= <level>, paint all sub-column sides like the top (uniform surface mass; kills distant grey-side speckle). 99 = off. Re-meshes.")
+                .WithDescription("Distant side-flatten level: at LOD level [level] or coarser, paint all sub-column sides like the top (uniform surface mass; kills distant grey-side speckle). 99 = off. Re-meshes.")
                 .WithArgs(api.ChatCommands.Parsers.Int("level"))
                 .HandleWith(a => TextCommandResult.Success(clipmapRenderer.SetDrapeFlatten((int)a[0])))
                 .EndSubCommand()
                 .BeginSubCommand("base")
-                .WithDescription("Always-resident coarse base floor (fills the holes finer rings leave while their re-snapped tiles stream in on movement): bare=status; on; off; level <n> (-1=coarsest/whole-disc); push <ndc>")
+                .WithDescription("Always-resident coarse base floor (fills the holes finer rings leave while their re-snapped tiles stream in on movement): bare=status; on; off; level [n] (-1=coarsest/whole-disc); push [ndc]")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.BaseStatus()))
                     .BeginSubCommand("on")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetBaseLayer(true)))
@@ -430,7 +430,7 @@ namespace TopoHorizon
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("antipop")
-                .WithDescription("Ready-gated tile retirement (stops LODs flashing holes on movement): bare=status; on; off; ttl <frames>")
+                .WithDescription("Ready-gated tile retirement (stops LODs flashing holes on movement): bare=status; on; off; ttl [frames]")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.AntiPopStatus()))
                     .BeginSubCommand("on")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAntiPop(true)))
@@ -455,7 +455,7 @@ namespace TopoHorizon
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("worldedge")
-                .WithDescription("Bounded-world edge fade/cull (hide the hard edge wall where the heightmap ends): bare=status; on; off; inset <blocks>; fade <blocks> (0=hard cut)")
+                .WithDescription("Bounded-world edge fade/cull (hide the hard edge wall where the heightmap ends): bare=status; on; off; inset [blocks]; fade [blocks] (0=hard cut)")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.WorldEdgeStatus()))
                     .BeginSubCommand("on")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetWorldEdge(true)))
@@ -475,7 +475,7 @@ namespace TopoHorizon
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("hillshade")
-                .WithDescription("Dynamic sun hillshade on the LOD slopes (lit by the real sun, fades at night): bare=status; strength <0..>")
+                .WithDescription("Dynamic sun hillshade on the LOD slopes (lit by the real sun, fades at night): bare=status; strength [0..]")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.HillshadeStatus()))
                     .BeginSubCommand("strength")
                     .WithDescription("Hillshade strength (0 = off; 0.6 default). Higher = deeper sun/shadow slope contrast")
@@ -489,7 +489,7 @@ namespace TopoHorizon
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("aerial")
-                .WithDescription("Aerial-perspective distance tint (realistic blue-shift haze): bare=status; on; off; strength <0..1>; density <v>; tint <0..1>; height <falloff>")
+                .WithDescription("Aerial-perspective distance tint (realistic blue-shift haze): bare=status; on; off; strength [0..1]; density [v]; tint [0..1]; height [falloff]")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.AerialStatus()))
                     .BeginSubCommand("on")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetAerial(true)))
@@ -524,7 +524,7 @@ namespace TopoHorizon
                     .EndSubCommand()
                 .EndSubCommand()
                 .BeginSubCommand("snow")
-                .WithDescription("LOD snow-whitening: bare=status; on; off; strength <0..1>; line <Y>; band <blocks>; color <hex>")
+                .WithDescription("LOD snow-whitening: bare=status; on; off; strength [0..1]; line [Y]; band [blocks]; color [hex]")
                 .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SnowStatus()))
                     .BeginSubCommand("on")
                     .HandleWith(_ => TextCommandResult.Success(clipmapRenderer.SetSnowStrength(1f)))
@@ -599,6 +599,17 @@ namespace TopoHorizon
                 InitClipmapStores(capi, dir, ro, why: "handshake");
             }
             if (clipManifest == null || clipChannel == null) return;
+
+            // Auto-derived world box: activate the client's world-edge fade with no
+            // per-world config. Independent of the base epoch (it's just the extent), so
+            // apply it even if the base is stale/missing below.
+            if (hs.WorldExtent != null && hs.WorldExtent.Length >= 4)
+            {
+                clipConfig.LodWorldExtent = hs.WorldExtent;
+                string es = clipmapRenderer?.SetWorldExtent(
+                    hs.WorldExtent[0], hs.WorldExtent[1], hs.WorldExtent[2], hs.WorldExtent[3]);
+                if (es != null) capi.Logger.Notification("[TopoHorizon] {0}", es);
+            }
 
             bool baseMatches = clipManifest.BaseEpoch == hs.BaseEpoch;
             if (!baseMatches && !clipReadOnly)
@@ -722,10 +733,7 @@ namespace TopoHorizon
 
         private HorizonConfig LoadConfig()
         {
-            string configPath = Path.Combine(
-                capi.GetOrCreateDataPath("ModConfig"),
-                "IWantRealisticWorlds",
-                "topohorizon.json");
+            string configPath = HorizonConfig.ResolveConfigPath(capi);
 
             string json = null;
 

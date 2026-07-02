@@ -110,6 +110,10 @@ namespace TopoHorizon
         private LodVersionManifest manifest;
         private string clipmapBaseDir;     // the world's topo-horizon/<saveId> dir
         private string savegameId;
+        // Auto-derived generated-world box in absolute world blocks [minX,minZ,maxX,maxZ],
+        // from the populated level-0 columns; pushed to clients in the handshake so their
+        // world-edge fade needs no per-world config. null when the pyramid is empty.
+        private double[] clipmapWorldExtent;
         private volatile bool clipmapSaveInProgress;   // an off-thread autosave flush is running
         private readonly HashSet<string> clipmapClients = new();   // synced player UIDs
         private sealed class ClipmapSyncJob
@@ -409,6 +413,29 @@ namespace TopoHorizon
             coarseCache.Init(Path.Combine(baseDir, "coarse"));   // M2.7 disk-persistent coarse
             nodeStore.Init(Path.Combine(baseDir, "nodes"));      // M3/P3 clipmap node pyramid (levels >= 1)
             pyramid = new LodNodePyramid(columnStore, nodeStore);
+
+            // World box for the client's world-edge fade: the admin sets the true terrain
+            // box in the SERVER config (lodWorldExtent) and we push it to every client on
+            // connect, so no per-world value is baked into the shipped mod and clients need
+            // no config. Unset => push nothing => fade stays off (safe on unbounded worlds).
+            // (Not auto-derived from the pyramid: the built columns include a flat sea ring
+            // PAST the heightmap edge, so their bounds overshoot the terrain and the fade
+            // would sit beyond the coastline wall instead of hiding it.)
+            var cfgExt = config.LodWorldExtent;
+            if (cfgExt != null && cfgExt.Length >= 4)
+            {
+                clipmapWorldExtent = new double[] { cfgExt[0], cfgExt[1], cfgExt[2], cfgExt[3] };
+                sapi.Logger.Notification(
+                    "[TopoHorizon] world extent from server config: X[{0}..{1}] Z[{2}..{3}] blocks (pushed to clients for the world-edge fade)",
+                    cfgExt[0], cfgExt[2], cfgExt[1], cfgExt[3]);
+            }
+            else
+            {
+                clipmapWorldExtent = null;
+                sapi.Logger.Notification(
+                    "[TopoHorizon] no lodWorldExtent in server config; world-edge fade stays off "
+                    + "(set it to your world's terrain box [minX,minZ,maxX,maxZ] to enable)");
+            }
 
             // M4: version manifest for delta sync. A brand-new world gets a fresh
             // base epoch; an existing one keeps its persisted epoch + watermark.
@@ -769,6 +796,7 @@ namespace TopoHorizon
                 MaxNodeLevel = maxNodeLevel,
                 ServerWatermark = manifest.Watermark,
                 ServerStorePath = clipmapBaseDir,
+                WorldExtent = clipmapWorldExtent,
             }, player);
             sapi.Logger.Notification(
                 "[TopoHorizon] clipmap handshake -> {0} (epoch {1}, watermark {2})",
@@ -2390,10 +2418,7 @@ namespace TopoHorizon
 
         private HorizonConfig LoadConfig()
         {
-            string configPath = Path.Combine(
-                sapi.GetOrCreateDataPath("ModConfig"),
-                "IWantRealisticWorlds",
-                "topohorizon.json");
+            string configPath = HorizonConfig.ResolveConfigPath(sapi);
 
             string json = null;
             if (File.Exists(configPath))
