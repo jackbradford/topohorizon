@@ -37,21 +37,32 @@ first impression.
 - **License** — MIT (code) for both; Topographer notes upstream *data* licenses
   (Copernicus/USGS/DOGAMI/OSM) in its README, Topo Horizon ships no data.
 - **modids** — `topographer`, `topohorizon` (permanent once worlds use them).
-- **Topo Horizon v1 scope** — dual mode: `clipmap` (single-box premium) +
-  `voxel` (streamed multiplayer). See `topohorizon/readiness-and-blockers.md`.
-- **Topo Horizon de-portland** — auto-derive `Name`/extent from the world at
-  runtime (small code task), not hardcoded portland2 defaults.
+- **Topo Horizon v1 scope** — **clipmap-only** (USER, 2026-06-30). Clipmap now
+  serves SP *and* MP at full fidelity (M4 base + delta sync), so the streamed
+  `voxel` mode is dropped from v1 (stays in-tree, unsupported). Default
+  `DataSource=clipmap`. See `topohorizon/readiness-and-blockers.md`.
+- **Release version** — **0.1.0** for both mods (USER, 2026-06-30): first public
+  release, drops `-dev`, leaves 1.0 headroom while VS/IWRW compat evolves.
+- **Topo Horizon de-portland** — DONE + live-verified: all portland2 config
+  bake-ins removed. Sea level auto-derives from the world (`capi.World.SeaLevel`);
+  the world-edge box is an admin-set `lodWorldExtent` in the *server* config, pushed
+  to clients via the handshake (column auto-derive was tried but overshot the terrain
+  edge → phantom cliffs; see `topohorizon/readiness-and-blockers.md` task 1).
 
 ## Remaining before first upload
 
-**Topographer** (see `topographer/`): bump off `-dev` to a real version + strip
-pdb (`packaging-todo.md`); verify the build against the published IWRW dev.7 DLL
-and lock the modinfo dep pin (`iwrw-dependency.md`); optional small demo `.bin`.
+**Topographer** (see `topographer/`): version bumped to `0.1.0` + pdb/deps stripped
+(DONE); **still open** — (a) verify the build against the published IWRW dev.7 DLL
+then lock the modinfo dep pin (blocked: need the dev.7 DLL / `IWRW_CORE`), and
+(b) the **modid decision** — the file still says `topo`/`Topo` while every plan doc
+says `topographer` (permanent, and the pregenerated portland2 world binds to it);
+optional small demo `.bin`. See `iwrw-dependency.md`.
 
-**Topo Horizon** (see `topohorizon/`): auto-derive config (de-portland); set the
-canonical `DataSource` default + fix its doc comment; `requiredOnServer → true` +
-generalize the description + reconcile version; verify the voxel streaming path on
-a real dedicated server; mod icon + screenshots.
+**Topo Horizon** (see `topohorizon/`): de-portland auto-derive, `DataSource=clipmap`
+default + doc, `requiredOnServer→true` + description + version `0.1.0` + pdb/deps
+strip, onboarding README + base-hosting doc — **all DONE (2026-06-30)**; build clean.
+**Remaining**: in-game verify the de-specialized config/auto-derive on the §14 rig;
+mod icon + screenshots. (Voxel dedicated-server verify is dropped — clipmap-only v1.)
 
 ## The one gated, outward-facing step
 

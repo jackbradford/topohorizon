@@ -100,7 +100,18 @@ follows.
   newer format), or regenerate the `.bin` as v2. Confirm the format-version contract
   between `build_heightmap.py` and the loader.
 
-## 3. VTML parse errors from `.topohorizon` command descriptions (client, cosmetic)
+## 3. VTML parse errors from `.topohorizon` command strings (client, cosmetic) — RESOLVED (2026-07-01)
+
+**RESOLVED:** removed all `<`/`>` from chat-facing command strings — the fix the
+original entry proposed. The high-frequency offenders were command **result**
+strings (shown in chat on every run, e.g. `SnowStatus()`'s usage-hint suffix
+`(snow <on|off|auto|strength …>)` and the `->`/`>=`/`<->` in the seam/flatten/trace
+status lines in `ClipmapLodRenderer.cs`); the rest were `WithDescription` strings in
+`HorizonMod.cs` (shown only on `/help`). Placeholders became `[level]`/`[blocks]`
+etc. and operators were reworded (`->`→`to`, `>=`→`or coarser`, `<->`→`/`). Verified:
+no VTML errors after `.topohorizon snow on/off`. NOTE: `Logger.Notification` lines
+(e.g. `clipmap store -> …`) and GLSL shader source are log/shader-only, never
+VTML-parsed, so their `<`/`>`/`->` were left alone. Original entry below.
 
 - **Symptom:** ~24 `[Error]` lines in the client log per session; no functional
   effect.
@@ -113,3 +124,19 @@ follows.
 - **Impact:** log noise only; the commands work.
 - **Fix idea:** escape `<`/`>` (`&lt;`/`&gt;`) or drop the angle brackets in the
   affected `WithDescription(...)` strings in `HorizonMod.cs`.
+
+## 4. Internal dev jargon in client/server logs (cosmetic, publish polish)
+
+- **Symptom:** `[TopoHorizon]` log lines carry internal milestone/revision markers
+  and dev shorthand that mean nothing to a player reading their log.
+- **Evidence:** client startup logs `[TopoHorizon] client build R41 (M4: off-thread
+  off-lock autosave flush + synchronous shutdown flush — node-region writes no longer
+  freeze the server tick; server-side, client unchanged from R38)`; other
+  Notification lines / command text reference `M2.5a-ii`, `M2.7`, `M3/P4c`, `R34`,
+  `P5b`, etc.
+- **Impact:** cosmetic only; no functional effect. But it reads as unpolished in a
+  published mod's log.
+- **Fix idea:** trim the startup build line to something user-facing (e.g.
+  `Topo Horizon 0.1.0`), and sweep the `[TopoHorizon]` `Logger.Notification`/command
+  strings for internal revision/milestone tags, rewording to plain terms or dropping
+  them. Leave in-code comments alone — those references are useful to developers.

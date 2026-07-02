@@ -1,5 +1,11 @@
 # Topo Horizon — packaging TODO
 
+**✅ ALL DONE (2026-06-30).** Version reconciled to `0.1.0` (modinfo + csproj);
+`.pdb` stripped (`DebugType=none`/`DebugSymbols=false`) and `.deps.json` suppressed
+(`GenerateDependencyFile=false`). Verified: `TopoHorizon_v0.1.0.zip` contains only
+`TopoHorizon.dll` + `modinfo.json` + `assets/topohorizon/config/topohorizon.json`.
+Original checklist below for reference.
+
 Same shape as Topographer's packaging fixes (the mod builds an installable zip via
 its csproj `Package`/`ZipDirectory` target).
 

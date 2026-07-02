@@ -191,7 +191,13 @@ tags are positional). Registered in both `HorizonServerMod.Start` and
 `HorizonClientStoreMod.Start`.
 
 1. `LodClipmapHandshake` (S→C, on join): `SaveId`, `BaseEpoch`, `MaxNodeLevel`,
-   `ServerWatermark`.
+   `ServerWatermark`, `ServerStorePath` (same-box read-through), and `WorldExtent`
+   (double[4], added 2026-06-30) — the world-edge box from the SERVER config's
+   `lodWorldExtent`, pushed so the client's world-edge fade needs no per-client config
+   (client applies it via `ClipmapLodRenderer.SetWorldExtent`). NB: an earlier cut
+   auto-derived this from populated column bounds, but the built pyramid's flat sea
+   ring past the heightmap edge made the bounds overshoot the terrain (fade sat beyond
+   the coastline wall) — so it's admin-set server-side instead.
 2. `LodClipmapSyncRequest` (C→S): `BaseEpoch`, `HaveWatermark`.
 3. `LodClipmapRegionData` (S→C): `ServerWatermark`, `Last` (batch terminator),
    and a list of region entries `{ Level, Rx, Rz, Version, byte[] Payload }`
@@ -408,8 +414,9 @@ game install — VS separates instances by `--dataPath`):
   the launcher AND its child; the shutdown marker to wait on is `Stopped the server!`.
 - **Test client (the remote-path rig):** `--dataPath /mnt/jbssd001/dev/portland2-remote-client`
   (on the SSD — `/home` has only ~49 GB free). Its
-  `ModConfig/IWantRealisticWorlds/topohorizon.json` copies the normal client's tuning
-  but **omits `lodClipmapNodesPath`** — that omission forces the real path
+  `ModConfig/topohorizon.json` (canonical location as of 2026-06-30; legacy
+  `ModConfig/IWantRealisticWorlds/topohorizon.json` is still read as a fallback) copies
+  the normal client's tuning but **omits `lodClipmapNodesPath`** — that omission forces the real path
   (`GetOrCreateDataPath` + `ReadOnly=false`). The base (66 GB: `columns/` 41G +
   `nodes/` 25G + `clipmap-manifest.bin`) was copied into
   `.../portland2-remote-client/topo-horizon/<saveId>/` to simulate the out-of-band

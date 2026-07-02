@@ -20,12 +20,12 @@ third-party IWRW source, world data, internal planning docs).
    a pure rendering/worldgen-LOD mod; the repo is just the one mod folder. It
    *pairs* beautifully with Topographer worlds but bundles nothing from it.
 
-3. **The gating work is product de-specialization, not packaging.** See
-   `readiness-and-blockers.md`. The repo carve-out is the easy half; the config
-   still bakes in portland2 (`Name`, `LodWorldExtent`, `DataSource="dem"`) and v1
-   ships two modes (clipmap single-box + streamed multiplayer). Those land as code
-   tasks before the first upload, tracked in the checklist — they are not part of
-   the repo-mirroring mechanics below.
+3. **The gating work was product de-specialization, not packaging — now DONE +
+   live-verified.** See `readiness-and-blockers.md`. The config no longer bakes in
+   portland2: the default `DataSource` is `clipmap`, sea level auto-derives from the
+   world, and the world-edge box is an admin-set `lodWorldExtent` in the *server*
+   config pushed to clients (no value baked into the shipped mod). v1 is clipmap-only.
+   What remains before upload is art (icon + screenshots), not code.
 
 ## Proposed layout
 

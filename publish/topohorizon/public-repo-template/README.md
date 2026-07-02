@@ -4,13 +4,14 @@
 view distance.** It renders a level-of-detail (LOD) "horizon" of the surrounding
 world — distant mountains, ridgelines and coastlines you'd normally never see —
 as lightweight terrain meshes drawn beyond the loaded chunks. It shines on large
-worlds (e.g. real-world maps from [Topographer](../topographer)) where there's a
-genuine horizon worth seeing.
+worlds (e.g. real-world maps from [Topographer](https://mods.vintagestory.at/topographer))
+where there's a genuine horizon worth seeing.
 
 Also includes: realistic **aerial-perspective** distance haze, distant **snow
-lines**, and a **spyglass camera zoom**.
+lines**, and a **spyglass camera zoom** (the zoom needs no LOD data and works on
+any world immediately).
 
-- **Vintage Story 1.21.x**, side **Universal** (required on the client).
+- **Vintage Story 1.21.x**, side **Universal** (required on both client and server).
 - **Standalone** — no other mods required. Most dramatic on large maps.
 
 ## How it works — and why it's invasive
@@ -41,6 +42,14 @@ and each is scoped and degrades gracefully if it ever fails.
   (re-throwing anything else, and no-op'ing during normal generation), so distant
   LODs can include tree silhouettes instead of falling back to bare terrain.
 
+Nothing is hard-coded to a particular map. The sea level is taken from the world
+you load. The optional **world-edge fade** — which hides the hard "wall" at a
+bounded world's coastline (otherwise distant cliffs ring the whole map) — is
+enabled by the server admin setting one value, `lodWorldExtent` (the world's
+terrain box `[minX, minZ, maxX, maxZ]`), in the server config; the server pushes
+it to every client, so players don't configure anything. Leave it unset on an
+unbounded/vanilla world and the fade simply stays off.
+
 ## Compatibility
 
 The shader patch and the worldgen guard target Vintage Story internals, so a game
@@ -49,31 +58,46 @@ patch is a toggle and is wrapped in try/catch, and the guard swallows only the
 specific worldgen NREs — so when something shifts under them, the mod **degrades
 gracefully** (a visible seam, or no distant trees) rather than crashing.
 
-## Getting a horizon — two modes
+## Getting a horizon
 
-Topo Horizon runs in one of two modes depending on how you play:
+The distant horizon is built from a **LOD pyramid** that a server admin generates
+once per world with two chat commands. Until it exists the far horizon is empty —
+that's expected; the aerial haze and camera zoom work regardless.
 
-- **Single-player / single-box — `clipmap` (highest detail).** Build the LOD
-  pyramid for your world once with the admin commands (`/topohorizon fillbase`
-  then `/topohorizon buildpyramid`), and the client renders the full multi-level
-  horizon directly from it. This is the showcase mode — most dramatic on a large
-  real-world map (e.g. from [Topographer](https://mods.vintagestory.at/topographer)).
+**Build the pyramid (admin, once per world):**
 
-- **Dedicated server (multiplayer) — `voxel` (streamed).** The server streams a
-  lighter LOD to connected clients and fills the horizon in live as players
-  explore — no offline build step. Lower fidelity than clipmap, but works for
-  everyone on the server out of the box. This is the default so a fresh install
-  shows a horizon immediately.
+```
+/topohorizon fillbase <radius>       # read the pregenerated terrain into the LOD base
+/topohorizon buildpyramid <radius>   # fold it into the multi-level horizon pyramid
+```
 
-Both are selected via the `DataSource` config value; see the bundled
-`topohorizon.json` for the full set of options.
+`<radius>` is in chunks around the command caller; use one large enough to cover
+your world. Both run in the background and log progress. Re-running
+`buildpyramid` bumps the pyramid's version so clients know to refresh.
+
+**Single-player:** that's all — the client renders the horizon straight off disk.
+
+**Multiplayer:** the full-resolution pyramid is too large to stream on connect, so
+it's distributed **out of band, once**:
+
+1. The admin packages the world's pyramid — the `columns/`, `nodes/` folders and
+   `clipmap-manifest.bin` from `<serverDataPath>/topo-horizon/<saveId>/` — and
+   hosts it for download (any web/file host).
+2. Each player unzips it into the same relative location under **their** data dir:
+   `<VintagestoryDataPath>/topo-horizon/<saveId>/`. On join the client logs the
+   exact folder it expects if the base is missing — copy that path.
+3. From then on the server sends only **changed** parts of the horizon as players
+   terraform, so edits show up in the distance live — no re-download. If the admin
+   rebuilds the pyramid, clients are told to grab the new base once.
+
+See the bundled `topohorizon.json` for the full set of options (all also tunable
+live in-game via the `.topohorizon` chat command).
 
 ## Status
 
-Tested on **Vintage Story 1.21.x**. Topo Horizon is actively developed; the
-clipmap (single-box) and voxel (streamed multiplayer) modes are the supported v1
-paths. Network streaming of the full-resolution clipmap pyramid is a planned
-follow-up — until then, multiplayer uses the streamed `voxel` mode above.
+Tested on **Vintage Story 1.21.x**. v1 ships the **clipmap** horizon described
+above for both single-player and multiplayer. A lighter zero-setup streamed mode
+(`voxel`) exists in the code for experimentation but is unsupported in v1.
 
 ## License
 
