@@ -29,6 +29,9 @@ __pycache__/
 .venv/
 venv/
 
+# Artifacts
+doc/etc/
+
 # OS junk
 .DS_Store
 Thumbs.db
