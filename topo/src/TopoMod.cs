@@ -50,7 +50,7 @@ namespace RealisticWorlds.Topo
                 TerraGenConfig.seaLevel, sl);
             TerraGenConfig.seaLevel = sl;
             api.WorldManager.SetSeaLevel(sl);
-            CustomGenTerra.SeaLevelOverride = sl;
+            SeaLevelPatch.SeaLevelOverride = sl;
         }
 
         public override void StartServerSide(ICoreServerAPI api)
@@ -84,11 +84,11 @@ namespace RealisticWorlds.Topo
             // seaLevel = 0.431*MapSizeY (~427 at MapSizeY 992), but our terrain
             // sits at sea Y110 — so without this, climate/altitude-temp, block
             // layers, deposits and vegetation all reference the wrong datum and
-            // the map reads ~10C too warm with mis-placed flora/deposits. The
-            // core applies this in CustomGenTerra.InitWorldGen (before the later
-            // passes read seaLevel).
+            // the map reads ~10C too warm with mis-placed flora/deposits. Our
+            // SeaLevelPatch Harmony prefix re-applies it in CustomGenTerra.InitWorldGen
+            // (before the later passes read seaLevel) — no IWRW-core modification.
             int topoSea = config.SeaLevelBlockOverride ?? map.SeaLevelBlock;
-            RealisticWorlds.CustomGenTerra.SeaLevelOverride = topoSea;
+            SeaLevelPatch.SeaLevelOverride = topoSea;
             api.Logger.Notification("[IWRWTopo] requesting sea-level override -> {0}", topoSea);
 
             var factory = new TopoFactory(api, config, map);
