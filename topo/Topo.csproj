@@ -16,10 +16,21 @@
     <Compile Include="src/**/*.cs" />
   </ItemGroup>
 
+  <!-- IWRW dependency: Topo is an add-on to the published IWantRealisticWorlds
+       core mod. Build against its DLL; never vendor IWRW source/DLL into this
+       repo or the mod zip (Private=false). Standalone builders set IWRW_CORE to
+       the folder holding IWantRealisticWorlds.dll (e.g. their installed IWRW mod
+       dir). In this monorepo it defaults to the vendored core's build output, so
+       `dotnet build topo/Topo.csproj` works without setting anything (build the
+       vendored core once first). -->
+  <PropertyGroup>
+    <IWRW_CORE Condition="'$(IWRW_CORE)' == ''">$(MSBuildThisFileDirectory)../reference/iwrw/IWantRealisticWorlds - Core/bin/Release/net8.0</IWRW_CORE>
+  </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../reference/iwrw/IWantRealisticWorlds - Core/IWantRealisticWorlds.csproj">
+    <Reference Include="IWantRealisticWorlds">
+      <HintPath>$(IWRW_CORE)\IWantRealisticWorlds.dll</HintPath>
       <Private>false</Private>
-    </ProjectReference>
+    </Reference>
   </ItemGroup>
 
   <!-- Game DLL references -->
