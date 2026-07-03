@@ -161,13 +161,16 @@ namespace RealisticWorlds.Topo
                         int top = MetersToY(-raw - Heightmap.WaterLevelOffset);
                         if (top > peakHeight) top = peakHeight;
                         if (top <= baseHeight) return null;   // bed already at/above surface
-                        return new[] { new ColumnLayer(ColumnBlockType.Water, top) };
+                        // IWRW dev.7 ColumnLayer: (placement, blockCode, bottomY, topY).
+                        // bottomY = baseHeight+1 reproduces the old 2-arg fill (rock
+                        // surface up to topY); "water-still-7" matches the core's water.
+                        return new[] { new ColumnLayer(LayerPlacement.Water, "water-still-7", baseHeight + 1, top) };
                     }
                 }
             }
 
             if (baseHeight >= floodLevelBlock) return null;   // global flood catch-all
-            return new[] { new ColumnLayer(ColumnBlockType.Water, floodLevelBlock) };
+            return new[] { new ColumnLayer(LayerPlacement.Water, "water-still-7", baseHeight + 1, floodLevelBlock) };
         }
 
         public BlockPos GetMinBounds() => boundsMin;

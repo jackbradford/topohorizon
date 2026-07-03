@@ -17,14 +17,16 @@
   </ItemGroup>
 
   <!-- IWRW dependency: Topo is an add-on to the published IWantRealisticWorlds
-       core mod. Build against its DLL; never vendor IWRW source/DLL into this
-       repo or the mod zip (Private=false). Standalone builders set IWRW_CORE to
-       the folder holding IWantRealisticWorlds.dll (e.g. their installed IWRW mod
-       dir). In this monorepo it defaults to the vendored core's build output, so
-       `dotnet build topo/Topo.csproj` works without setting anything (build the
-       vendored core once first). -->
+       core mod and targets its PUBLISHED API (1.0.0-dev.7: ColumnLayer 4-arg,
+       LayerPlacement; sea level forced via SeaLevelPatch Harmony, not a core
+       fork). Build against the DLL; never vendor IWRW source/DLL into this repo
+       or the mod zip (Private=false). Standalone builders set IWRW_CORE to the
+       folder holding IWantRealisticWorlds.dll (e.g. their installed IWRW mod
+       dir). In this monorepo it defaults to reference/iwrw-dev7/ — drop the
+       published dev.7 IWantRealisticWorlds.dll there (reference/ is gitignored)
+       so `dotnet build topo/Topo.csproj` works without setting anything. -->
   <PropertyGroup>
-    <IWRW_CORE Condition="'$(IWRW_CORE)' == ''">$(MSBuildThisFileDirectory)../reference/iwrw/IWantRealisticWorlds - Core/bin/Release/net8.0</IWRW_CORE>
+    <IWRW_CORE Condition="'$(IWRW_CORE)' == ''">$(MSBuildThisFileDirectory)../reference/iwrw-dev7</IWRW_CORE>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="IWantRealisticWorlds">
