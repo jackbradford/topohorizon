@@ -7,7 +7,7 @@
   "authors": [ "jack" ],
   "dependencies": {
     "game": "1.21.0",
-    "iwantrealisticworlds": "1.0.0-dev.1"
+    "iwantrealisticworlds": "1.0.0-dev.7"
   },
   "side": "Server"
 }
