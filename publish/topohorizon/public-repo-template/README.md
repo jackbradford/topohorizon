@@ -93,6 +93,18 @@ it's distributed **out of band, once**:
 See the bundled `topohorizon.json` for the full set of options (all also tunable
 live in-game via the `.topohorizon` chat command).
 
+## Known issues
+
+- **Distant foliage shimmer.** Grass and small plants far from the camera can
+  shimmer/twinkle faintly, most noticeable at night and through the spyglass
+  zoom. This is a **base-game effect**: Vintage Story animates foliage with wind,
+  and at long range each swaying plant is smaller than a screen pixel, so it
+  flickers between frames — it's present in the unmodded game. Topo Horizon's
+  edge-fade patch keeps distant terrain (and its foliage) drawn a little further
+  out, so it can be slightly more apparent. To reduce it: turn off **Wavy
+  foliage** (Settings → Graphics), or disable the edge-fade patch
+  (`LodPatchTerrainEdgeFade`, at the cost of a seam at the real/LOD boundary).
+
 ## Status
 
 Tested on **Vintage Story 1.21.x**. v1 ships the **clipmap** horizon described
