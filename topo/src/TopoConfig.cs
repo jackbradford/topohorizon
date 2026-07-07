@@ -75,8 +75,59 @@ namespace RealisticWorlds.Topo
         /// worlds; on real 1 m terrain it freezes everything above ~150 m
         /// (snow/gravel hills). This replaces the 1.5 divisor: bigger = gentler
         /// lapse. 15 ≈ 16 C/km → forested foothills, snow only on high peaks.
-        /// Set 1.5 for vanilla behavior. Applied by ClimateLapsePatch (server).
+        /// Set 1.5 for vanilla behavior. Applied by ClimatePatch (server).
+        /// Ignored when <see cref="Climate"/> is set (the elevation model owns
+        /// the altitude lapse).
         /// </summary>
         public float AltitudeTempLapseDivisor { get; set; } = 15f;
+
+        /// <summary>
+        /// Elevation-based climate model. Temperature and precipitation are set
+        /// by two endpoints — the climate of the lowest terrain and of the
+        /// highest — and interpolated by elevation between them. This REPLACES
+        /// VS's latitude-driven climate AND <see cref="AltitudeTempLapseDivisor"/>
+        /// (the whole horizontal map becomes one climate that varies only with
+        /// height). null = keep the legacy latitude + lapse-divisor behavior.
+        ///
+        /// Flat regions (e.g. Kansas): set lowland == highland → a single climate
+        /// at all elevations. Mountainous regions (Rockies, Shasta): set them
+        /// apart → warm/wet valleys grading to cold/snowy peaks. Applied
+        /// server-side by ClimatePatch (Harmony on VS's Climate temperature +
+        /// rainfall read path).
+        /// </summary>
+        public ClimateConfig Climate { get; set; } = null;
+    }
+
+    /// <summary>Two-endpoint elevation climate — see <see cref="TopoConfig.Climate"/>.</summary>
+    public class ClimateConfig
+    {
+        /// <summary>Block Y the <see cref="Lowland"/> climate anchors to; the
+        /// climate is clamped to Lowland at or below it. null = auto-derive the
+        /// heightmap's lowest land surface.</summary>
+        public float? LowElevation { get; set; } = null;
+
+        /// <summary>Block Y the <see cref="Highland"/> climate anchors to; the
+        /// climate is clamped to Highland at or above it. null = auto-derive the
+        /// heightmap's highest surface.</summary>
+        public float? HighElevation { get; set; } = null;
+
+        /// <summary>Climate at (and below) <see cref="LowElevation"/>.</summary>
+        public ClimateEndpoint Lowland { get; set; } = new ClimateEndpoint();
+
+        /// <summary>Climate at (and above) <see cref="HighElevation"/>.</summary>
+        public ClimateEndpoint Highland { get; set; } = new ClimateEndpoint();
+    }
+
+    /// <summary>A climate anchor: a seasonal temperature range + annual rainfall.</summary>
+    public class ClimateEndpoint
+    {
+        /// <summary>Mid-winter temperature (°C) at this elevation.</summary>
+        public float TempWinterC { get; set; } = 0f;
+
+        /// <summary>Mid-summer temperature (°C) at this elevation.</summary>
+        public float TempSummerC { get; set; } = 20f;
+
+        /// <summary>Annual rainfall on VS's raw 0..1 scale at this elevation.</summary>
+        public float Rainfall { get; set; } = 0.5f;
     }
 }

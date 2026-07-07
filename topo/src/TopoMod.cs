@@ -37,7 +37,7 @@ namespace RealisticWorlds.Topo
             if (coreApi.Side != EnumAppSide.Server) return;
             var api = (ICoreServerAPI)coreApi;
             TopoConfig config = LoadConfig(api);
-            ClimateLapsePatch.LapseDivisor = config.AltitudeTempLapseDivisor;   // gentle altitude lapse
+            ConfigureClimate(config);   // elevation climate model, or lapse-divisor fallback
             if (!config.SeaLevelBlockOverride.HasValue)
             {
                 api.Logger.Warning("[IWRWTopo] topo.json has no seaLevelBlockOverride; "
@@ -51,6 +51,61 @@ namespace RealisticWorlds.Topo
             TerraGenConfig.seaLevel = sl;
             api.WorldManager.SetSeaLevel(sl);
             SeaLevelPatch.SeaLevelOverride = sl;
+        }
+
+        // Push the config's climate settings into ClimatePatch (read live by its
+        // Harmony prefixes). Elevation model when a "climate" block is present;
+        // otherwise the legacy latitude + altitude-lapse-divisor behaviour. Auto
+        // elevation anchors (null) are filled from the heightmap in StartServerSide.
+        private void ConfigureClimate(TopoConfig config)
+        {
+            ClimatePatch.Enabled = config.Climate != null;
+            if (config.Climate == null) return;
+            var c = config.Climate;
+            ClimatePatch.LowRain01  = Math.Clamp(c.Lowland.Rainfall, 0f, 1f);
+            ClimatePatch.HighRain01 = Math.Clamp(c.Highland.Rainfall, 0f, 1f);
+            if (c.LowElevation.HasValue)  ClimatePatch.LowElevation  = c.LowElevation.Value;
+            if (c.HighElevation.HasValue) ClimatePatch.HighElevation = c.HighElevation.Value;
+            // Base temp + lapse divisor derived in DeriveClimateTemps (after anchors).
+        }
+
+        // Reduce the lowland/highland endpoints to a single sea-level base
+        // temperature + a lapse divisor, using the resolved elevation anchors. The
+        // annual means (avg of winter/summer) drive worldgen snow/vegetation; the
+        // gentle lapse gives lowland->highland by height. Must run after the
+        // anchors are known.
+        private void DeriveClimateTemps(ICoreServerAPI api, TopoConfig config)
+        {
+            if (config.Climate == null) return;
+            var c = config.Climate;
+            float lowAnnual  = (c.Lowland.TempWinterC  + c.Lowland.TempSummerC)  / 2f;
+            float highAnnual = (c.Highland.TempWinterC + c.Highland.TempSummerC) / 2f;
+            float span = Math.Max(1f, ClimatePatch.HighElevation - ClimatePatch.LowElevation);
+            float drop = Math.Max(0.05f, lowAnnual - highAnnual);   // degC over the span (>=0)
+            ClimatePatch.LapseDivisor = span / (drop * 4.25f);
+            // base at sea level so temp(lowElevation) == lowAnnual.
+            ClimatePatch.BaseTempC = lowAnnual
+                + (ClimatePatch.LowElevation - ClimatePatch.SeaLevel) / ClimatePatch.LapseDivisor / 4.25f;
+            // Seasonal swing: VS's ModTemperature swings temperature by |lat|*32.5 C
+            // around the annual mean. Pick the latitude that reproduces the configured
+            // winter/summer half-spread. VS's swing is elevation-independent (one
+            // latitude per column), so average the two endpoints' half-spreads; the
+            // mean itself already falls with height via the gentle lapse above.
+            float lowAmp  = (c.Lowland.TempSummerC  - c.Lowland.TempWinterC)  / 2f;
+            float highAmp = (c.Highland.TempSummerC - c.Highland.TempWinterC) / 2f;
+            float ampC = Math.Max(0f, (lowAmp + highAmp) / 2f);
+            ClimatePatch.SeasonLatitude = Math.Clamp(ampC / 32.5f, 0.001f, 1f);   // 32.5 = 65/2 from ModTemperature
+            api.Logger.Notification(
+                "[IWRWTopo] climate: base {0:0.#}C at Y{1:0}, lapse /{2:0.#} (~{3:0.#} C/km); "
+                + "lowland {4:0.#}C @Y{5:0} -> highland {6:0.#}C @Y{7:0}; rain {8:0.##}->{9:0.##}",
+                ClimatePatch.BaseTempC, ClimatePatch.SeaLevel, ClimatePatch.LapseDivisor,
+                1000f / (ClimatePatch.LapseDivisor * 4.25f), lowAnnual, ClimatePatch.LowElevation,
+                highAnnual, ClimatePatch.HighElevation, ClimatePatch.LowRain01, ClimatePatch.HighRain01);
+            api.Logger.Notification(
+                "[IWRWTopo] season swing: +-{0:0.#}C (latitude {1:0.###}); lowland winter {2:0.#}/summer {3:0.#}, "
+                + "highland winter {4:0.#}/summer {5:0.#} (approx; VS swing is one value per column)",
+                ampC, ClimatePatch.SeasonLatitude,
+                lowAnnual - ampC, lowAnnual + ampC, highAnnual - ampC, highAnnual + ampC);
         }
 
         public override void StartServerSide(ICoreServerAPI api)
@@ -89,7 +144,23 @@ namespace RealisticWorlds.Topo
             // (before the later passes read seaLevel) — no IWRW-core modification.
             int topoSea = config.SeaLevelBlockOverride ?? map.SeaLevelBlock;
             SeaLevelPatch.SeaLevelOverride = topoSea;
+            ClimatePatch.SeaLevel = topoSea;   // distToSealevel is relative to OUR datum, not Climate.Sealevel
             api.Logger.Notification("[IWRWTopo] requesting sea-level override -> {0}", topoSea);
+
+            // Elevation climate: fill any auto (null) anchor from the heightmap's
+            // real min/max surface. Explicit config values (set in ConfigureClimate)
+            // are left as-is.
+            if (config.Climate != null &&
+                (!config.Climate.LowElevation.HasValue || !config.Climate.HighElevation.HasValue))
+            {
+                var (lowY, highY) = map.GetSurfaceElevationRange();
+                if (!config.Climate.LowElevation.HasValue)  ClimatePatch.LowElevation  = lowY;
+                if (!config.Climate.HighElevation.HasValue) ClimatePatch.HighElevation = highY;
+                api.Logger.Notification(
+                    "[IWRWTopo] climate anchors: low Y{0:0}, high Y{1:0} (auto from heightmap where unset)",
+                    ClimatePatch.LowElevation, ClimatePatch.HighElevation);
+            }
+            DeriveClimateTemps(api, config);   // base + lapse from endpoints (anchors now known)
 
             var factory = new TopoFactory(api, config, map);
 

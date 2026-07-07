@@ -164,6 +164,35 @@ namespace RealisticWorlds.Topo
             return view.ReadInt16(offset);
         }
 
+        /// <summary>
+        /// Coarse-sampled (lowest, highest) surface block-Y across the map, for
+        /// auto climate anchors. Samples a ~400x400 grid rather than every cell
+        /// (the map can be billions of cells); consecutive samples in a row share
+        /// memory pages, so this is cheap. Water / below-sea / nodata cells count
+        /// as the sea-level floor (meters 0). Uses the same meters->Y rounding as
+        /// TopoFeature.MetersToY.
+        /// </summary>
+        public (float lowY, float highY) GetSurfaceElevationRange()
+        {
+            int stepX = Math.Max(1, Width / 400);
+            int stepZ = Math.Max(1, Height / 400);
+            int vert = Math.Max(1, VerticalMetersPerBlock);
+            int minM = int.MaxValue, maxM = 0;
+            for (int pz = 0; pz < Height; pz += stepZ)
+            {
+                for (int px = 0; px < Width; px += stepX)
+                {
+                    int m = GetMetersAtPixel(px, pz);
+                    int sm = m > 0 ? m : 0;   // land meters above sea; water/sea/nodata -> 0
+                    if (sm < minM) minM = sm;
+                    if (sm > maxM) maxM = sm;
+                }
+            }
+            if (minM == int.MaxValue) minM = 0;
+            return (SeaLevelBlock + (float)((minM + vert / 2) / vert),
+                    SeaLevelBlock + (float)((maxM + vert / 2) / vert));
+        }
+
         public void Dispose()
         {
             view?.Dispose();

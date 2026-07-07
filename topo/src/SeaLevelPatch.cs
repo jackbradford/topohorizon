@@ -28,7 +28,7 @@ namespace RealisticWorlds.Topo
     ///
     /// Patched MANUALLY (not via <c>PatchAll</c>, and with no class-level
     /// <c>[HarmonyPatch]</c> attribute) so it doesn't collide with
-    /// <see cref="ClimateLapsePatch"/>'s assembly-wide <c>PatchAll</c>.
+    /// <see cref="ClimatePatch"/>'s assembly-wide <c>PatchAll</c>.
     ///
     /// This patch is LOAD-BEARING: a silent miss produces a wrong-datum world, so
     /// a failure to apply is logged as an error (not a graceful degrade), and the
