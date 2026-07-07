@@ -33,14 +33,15 @@ dependencies, so the IWRW dependency comes along for free.
       modid is permanent once players build worlds with it, so it's settled
       before first upload. (Namespace `RealisticWorlds.Topo`, asset domain
       `iwrw-topo`, and heightmap basename `topo` intentionally left unchanged.)
-- [ ] **Description covers heightmap onboarding** (drafted); optionally bundle a
-      small sample `.bin` so a fresh install boots into real terrain.
+- [x] **Sample world = the portland2 recipe, not a `.bin`** (DECIDED 2026-07-06).
+      Ship no bundled `.bin` (a 1 m portland2 is ~4.6 GB — past mod-DB/GitHub
+      limits, and the mod loads from the player's `Heightmaps/` dir anyway). Instead
+      `pipeline/examples/portland2/` carries the build recipe + copy-paste config +
+      an end-to-end walkthrough — the showcase world *and* the concrete "how to build
+      a world" guide. No small purpose-built demo `.bin` and no zero-setup gratification
+      (USER: portland2's scale is the appeal; the recipe doubles as the quick start).
 
 ## Decisions still open for the user
-- Sample heightmap: NOT portland2 (its .bin is 4.3 GB — too big for the zip,
-  >100 MB GitHub limit, and the mod loads from the player's Heightmaps/ dir not
-  the zip anyway). Lean: don't bundle; lead with the pipeline, optionally offer
-  one small purpose-built demo .bin (a few MB) as a separate release asset.
 - Repo name (see standalone-repo.md — suggest matching the modid: `topographer`).
 - Explicit go-ahead to create + push the public GitHub repo (outward-facing).
 

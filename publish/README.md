@@ -59,9 +59,11 @@ That made the mod **Universal** (`requiredOnClient=false`, `requiredOnServer=tru
 the world is server-authoritative, and a client that also installs it gets matching
 temperature/foliage instead of VS's steep-lapse cold visuals. The old opt-in
 `ClientLapsePatch` in Topo Horizon was **removed** — that concern now lives in
-Topographer where it belongs (not LOD-related). **Still open:** description covers
-climate + heightmap onboarding (drafted; refresh for the Universal/climate change);
-optional small demo `.bin`; a final clean in-game verify. See `iwrw-dependency.md`.
+Topographer where it belongs (not LOD-related). The default config now ships an
+enabled, documented `climate` block, and `pipeline/examples/portland2/` carries the
+showcase world as a build **recipe** (no bundled `.bin` — a 1 m portland2 is ~4.6 GB)
+that doubles as the end-to-end "how to build a world" guide. **Still open:** a final
+clean in-game verify (incl. a modless client). See `iwrw-dependency.md`.
 
 **Topo Horizon** (see `topohorizon/`): de-portland auto-derive, `DataSource=clipmap`
 default + doc, `requiredOnServer→true` + description + version `0.1.0` + pdb/deps
