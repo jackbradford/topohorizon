@@ -24,6 +24,12 @@ Play your hometown, a national park, an entire mountain range — at anything fr
 
 ## Quick start
 
+> **Want the whole thing, end to end, for a real place?**
+> [`pipeline/examples/portland2/`](pipeline/examples/portland2/README.md) is a
+> complete worked example — it builds the Portland/Vancouver metro (~47 × 49 km at
+> 1 m) and covers every config value. It's the showcase world, and the honest
+> walkthrough of what building one takes. The steps below are the general shape.
+
 1. **Install** the IWRW core mod and Topographer into your `Mods/` folder.
 2. **Build a heightmap** for your region with the pipeline (full guide in
    [`pipeline/README.md`](pipeline/README.md)):
