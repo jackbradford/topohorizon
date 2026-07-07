@@ -20,5 +20,31 @@
   // at ~2-3 m above sea level (it can't see through water), so flooding to
   // sea_level + 5 captures rivers and lakes naturally — no OSM polygons
   // needed. Setting to 0 disables flooding entirely.
-  "floodLevelBlockOffset":          5
+  "floodLevelBlockOffset":          5,
+
+  // Elevation climate model. Without this, real 1 m terrain uses VS's steep
+  // altitude lapse and freezes everything above ~150 m. This replaces it: the
+  // climate is set by two endpoints — the lowest terrain and the highest — and
+  // interpolates by elevation between them. Latitude is dropped, so the whole
+  // map is one climate that varies only with height. Each endpoint is a
+  // winter/summer temperature pair (deg C) plus rainfall (0..1); the mean drives
+  // worldgen (snow line, vegetation) and the winter/summer spread becomes the
+  // seasonal swing.
+  //
+  // Tune lowland/highland to your region. Flat region (e.g. Kansas): set both
+  // endpoints the same. Mountainous (Cascades): spread them for warm valleys and
+  // cold peaks. Remove the whole "climate" block to fall back to VS's default
+  // (freezing) climate. Install the mod on clients too so their temperature and
+  // foliage visuals match the server (values sync automatically).
+  "climate": {
+    // Block-Y each endpoint anchors to. null = auto-derive from the heightmap's
+    // lowest / highest land surface (recommended — it adapts to your terrain).
+    "lowElevation":  null,
+    "highElevation": null,
+
+    // Climate at (and below) lowElevation.
+    "lowland":  { "tempWinterC": 4,  "tempSummerC": 20, "rainfall": 0.55 },
+    // Climate at (and above) highElevation.
+    "highland": { "tempWinterC": -3, "tempSummerC": 14, "rainfall": 0.80 }
+  }
 }

@@ -70,30 +70,21 @@ namespace RealisticWorlds.Topo
         public float WaterDepthShoreSlope { get; set; } = 1.0f;
 
         /// <summary>
-        /// Harmony override for VS's altitude-temperature lapse. Vanilla cools
-        /// temperature by (Y - seaLevel)/1.5 (~157 C/km) — tuned for compressed
-        /// worlds; on real 1 m terrain it freezes everything above ~150 m
-        /// (snow/gravel hills). This replaces the 1.5 divisor: bigger = gentler
-        /// lapse. 15 ≈ 16 C/km → forested foothills, snow only on high peaks.
-        /// Set 1.5 for vanilla behavior. Applied by ClimatePatch (server).
-        /// Ignored when <see cref="Climate"/> is set (the elevation model owns
-        /// the altitude lapse).
-        /// </summary>
-        public float AltitudeTempLapseDivisor { get; set; } = 15f;
-
-        /// <summary>
-        /// Elevation-based climate model. Temperature and precipitation are set
-        /// by two endpoints — the climate of the lowest terrain and of the
-        /// highest — and interpolated by elevation between them. This REPLACES
-        /// VS's latitude-driven climate AND <see cref="AltitudeTempLapseDivisor"/>
-        /// (the whole horizontal map becomes one climate that varies only with
-        /// height). null = keep the legacy latitude + lapse-divisor behavior.
+        /// Elevation-based climate model. Temperature and precipitation are set by
+        /// two endpoints — the climate of the lowest terrain and of the highest —
+        /// interpolated by elevation between them, dropping VS's latitude gradient so
+        /// the whole map is one climate that varies only with height. It also replaces
+        /// VS's steep /1.5 altitude lapse (which freezes real 1 m terrain above
+        /// ~150 m) with a gentle lapse derived from the two endpoints, and adds a
+        /// seasonal swing from each endpoint's winter/summer spread.
         ///
-        /// Flat regions (e.g. Kansas): set lowland == highland → a single climate
-        /// at all elevations. Mountainous regions (Rockies, Shasta): set them
-        /// apart → warm/wet valleys grading to cold/snowy peaks. Applied
-        /// server-side by ClimatePatch (Harmony on VS's Climate temperature +
-        /// rainfall read path).
+        /// null = leave VS's default latitude climate + steep lapse untouched — NOT
+        /// recommended for real terrain (hills freeze). Set a climate block; the
+        /// bundled config ships one. Flat regions (e.g. Kansas): set lowland ==
+        /// highland → a single climate at all elevations. Mountainous regions
+        /// (Cascades, Rockies): set them apart → warm/wet valleys grading to
+        /// cold/snowy peaks. Applied by ClimatePatch; the derived params sync to
+        /// clients so their visuals match the server.
         /// </summary>
         public ClimateConfig Climate { get; set; } = null;
     }

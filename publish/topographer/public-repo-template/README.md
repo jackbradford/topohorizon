@@ -38,9 +38,12 @@ Play your hometown, a national park, an entire mountain range — at anything fr
    ```
    This writes `myworld.bin` / `myworld.meta.json` / `myworld_preview.png` into
    `<VintageStoryData>/Heightmaps/`. **Check the preview before a long pre-gen.**
-3. **Point the mod at it** — in the world's `ModConfig/topo.json`:
+3. **Point the mod at it** — set `name` in
+   `<VintageStoryData>/ModConfig/IWantRealisticWorlds/topo.json` (created on first
+   run with sensible defaults, including a temperate [climate](#climate) you can
+   tune):
    ```json
-   { "name": "myworld", "floodLevelBlockOffset": 5 }
+   { "name": "myworld" }
    ```
 4. **Create a world** with the realistic-worlds world type. Your terrain is the
    real place. (True scale covers a large area — give a big map time to
@@ -54,6 +57,45 @@ All fetched automatically from the bounding box — nothing to download by hand:
 - **USGS 3DEP 1 m** lidar — United States, much sharper (`--source 3dep`).
 - **Oregon DOGAMI** bare-earth lidar — fills US gaps (`--fill-dogami`).
 - **OpenStreetMap** rivers/lakes, hydro-flattened (automatic).
+
+## Climate
+
+Vintage Story's built-in climate is tuned for its compressed worlds — on real
+1-block-per-metre terrain its altitude cooling freezes everything above ~150 m.
+Topographer replaces it with an **elevation climate model**: you describe the
+climate at the **lowest** terrain and the **highest**, and it interpolates by
+height between them. Latitude is dropped, so the whole map is one climate that
+varies only with elevation — warm valleys grading to cooler peaks.
+
+It's configured by the `climate` block in `topo.json` (the shipped default is a
+temperate example):
+
+```jsonc
+"climate": {
+  // Block-Y each endpoint anchors to. null = auto-derive from the heightmap's
+  // lowest / highest surface (recommended).
+  "lowElevation":  null,
+  "highElevation": null,
+
+  // Each endpoint: a winter/summer temperature pair (°C) + rainfall (0..1).
+  "lowland":  { "tempWinterC": 4,  "tempSummerC": 20, "rainfall": 0.55 },
+  "highland": { "tempWinterC": -3, "tempSummerC": 14, "rainfall": 0.80 }
+}
+```
+
+- The **mean** of each winter/summer pair drives worldgen (snow line, vegetation);
+  the **spread** becomes the seasonal swing.
+- Tune the two endpoints to your region. A **flat** region (e.g. Kansas): set both
+  the same. A **mountainous** one (e.g. the Cascades): spread them apart.
+- Remove the whole `climate` block to fall back to Vintage Story's default climate
+  (not recommended for real terrain — the hills freeze).
+- The mod is **server-authoritative** but **Universal**: install it on clients too
+  so their in-game temperature and foliage colour match the world. Clients need no
+  config — the server syncs the values on join. Clients without it can still play;
+  they just see Vintage Story's default (cold-at-altitude) visuals.
+
+Set the climate **before generating** the world (worldgen bakes snow and
+vegetation at generation time; temperature updates live).
 
 ## Build the mod from source
 
