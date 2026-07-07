@@ -602,19 +602,6 @@ namespace TopoHorizon
         public int LodDrapeFlattenLevel { get; set; } = 99;
 
         /// <summary>
-        /// CLIENT-side altitude-temperature lapse divisor (decoupled, opt-in). VS cools
-        /// temperature with altitude by (Y-seaLevel)/1.5 (~157 C/km) on the CLIENT. A
-        /// server that runs a gentler lapse for real 1 m terrain (e.g. the Topo worldgen
-        /// mod's altitudeTempLapseDivisor) patches the SERVER only -- so the client still
-        /// renders temperature/snow/grass with the stock 1.5 and distant hills look
-        /// frozen even though the server's climate is warm. Set this EQUAL to the server's
-        /// divisor (e.g. 36) so client visuals match. 0 (default) = OFF: leave the client
-        /// at vanilla 1.5, so topo-horizon stands alone on a normal world. No dependency
-        /// on any worldgen mod -- it just mirrors the value you set. See ClientLapsePatch.
-        /// </summary>
-        public double ClientAltitudeTempLapseDivisor { get; set; } = 0;
-
-        /// <summary>
         /// R34 seam composite: small positive window-depth bias (0..1 scale) added to
         /// the LOD's re-encoded depth in the composite so real terrain wins ties in the
         /// overlap band (the composite-side analog of the old per-vertex +0.0001 depth

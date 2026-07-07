@@ -9,7 +9,9 @@ dependencies, so the IWRW dependency comes along for free.
 1. Log in at mods.vintagestory.at with your Vintage Story game/forum account.
 2. "Add mod" → create the page: name, **modid (must match modinfo.json, globally
    unique)**, description (the drafted mod-DB text), tags (worldgen/terrain),
-   side = Server, links (Source/Homepage → GitHub repo, Issues → repo issues).
+   side = **Universal** (server-authoritative; `requiredOnClient=false` so clients
+   may join without it — installing it client-side just matches the climate visuals),
+   links (Source/Homepage → GitHub repo, Issues → repo issues).
 3. Set the **license** on the page.
 4. Upload the mod **.zip as a Release**. The DB reads modinfo.json for the
    version + dependencies; tag the supported **game versions** (1.21.x). Each
@@ -19,9 +21,10 @@ dependencies, so the IWRW dependency comes along for free.
 
 ## Gating items before publish (see the linked docs)
 - [ ] **GitHub repo created first** — hosts source + pipeline; mod page links to
-      it. → `standalone-repo.md`
-- [ ] **Packaging fixed** — real version (off `-dev`), pdb stripped. → `packaging-todo.md`
-- [ ] **IWRW dependency pinned** to `1.0.0-dev.7`. → `iwrw-dependency.md`
+      it. → `standalone-repo.md` (gated on go-ahead — the one outward step)
+- [x] **Packaging fixed** — `0.1.0` (off `-dev`), pdb + deps stripped. → `packaging-todo.md`
+- [x] **IWRW dependency pinned** to `1.0.0-dev.7` — built + verified against the
+      published dev.7 DLL (water ColumnLayers ported to the 4-arg API). → `iwrw-dependency.md`
 - [x] **License chosen** — MIT (code). Map data carries upstream licenses
       (Copernicus/USGS/DOGAMI/OSM), noted in the README. LICENSE staged in
       `publish/public-repo-template/`.
@@ -42,9 +45,11 @@ dependencies, so the IWRW dependency comes along for free.
 - Explicit go-ahead to create + push the public GitHub repo (outward-facing).
 
 ## Pending verification
-- IWRW dep pin = `1.0.0-dev.7` (decided), but modinfo NOT yet bumped — verify by
-  building Topo against the real published dev.7 DLL via `IWRW_CORE` first
-  (see iwrw-dependency.md). Then lock modinfo + the README claim becomes true.
+- IWRW dep pin = `1.0.0-dev.7` — DONE: modinfo declares it and Topo builds against
+  the published dev.7 DLL via `IWRW_CORE`.
+- Universal/climate (2026-07-06): mod is now `side: Universal` (`requiredOnClient=false`).
+  Deploy the zip to BOTH server and client Mods; a final clean in-game verify (fresh
+  world + a modless client to confirm graceful degradation) before upload.
 
 ## Staged & ready
 - `public-repo-template/` — README.md, LICENSE (MIT), .gitignore for the repo root.

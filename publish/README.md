@@ -10,7 +10,7 @@ clean repo via an export script.
 |---|---|---|
 | What | Builds VS worlds from real-world elevation data | Renders a distant LOD horizon past the chunk view distance |
 | modid | `topographer` | `topohorizon` |
-| Side | Server | Universal (required on both sides — v1) |
+| Side | Universal (server-authoritative; client optional for matching climate visuals) | Universal (required on both sides — v1) |
 | Dependency | IWRW core (add-on; declared dep) | none (standalone) |
 | Repo content | `topo/` + `pipeline/` | `topo-horizon/` |
 | csproj carve-out | ProjectReference → `$(IWRW_CORE)` DLL HintPath | **none** — already builds on `$(VINTAGE_STORY)` |
@@ -51,12 +51,17 @@ first impression.
 
 ## Remaining before first upload
 
-**Topographer** (see `topographer/`): version bumped to `0.1.0` + pdb/deps stripped
-(DONE); **still open** — (a) verify the build against the published IWRW dev.7 DLL
-then lock the modinfo dep pin (blocked: need the dev.7 DLL / `IWRW_CORE`), and
-(b) the **modid decision** — the file still says `topo`/`Topo` while every plan doc
-says `topographer` (permanent, and the pregenerated portland2 world binds to it);
-optional small demo `.bin`. See `iwrw-dependency.md`.
+**Topographer** (see `topographer/`): `0.1.0` + pdb/deps stripped, `modid = topographer`,
+built + pinned against published IWRW **dev.7** (`iwantrealisticworlds` 1.0.0-dev.7) —
+all **DONE**. Also gained a configurable **elevation climate model** (2026-07-06):
+warm latitude-free base + gentle altitude lapse + seasonal swing, validated in-game.
+That made the mod **Universal** (`requiredOnClient=false`, `requiredOnServer=true`) —
+the world is server-authoritative, and a client that also installs it gets matching
+temperature/foliage instead of VS's steep-lapse cold visuals. The old opt-in
+`ClientLapsePatch` in Topo Horizon was **removed** — that concern now lives in
+Topographer where it belongs (not LOD-related). **Still open:** description covers
+climate + heightmap onboarding (drafted; refresh for the Universal/climate change);
+optional small demo `.bin`; a final clean in-game verify. See `iwrw-dependency.md`.
 
 **Topo Horizon** (see `topohorizon/`): de-portland auto-derive, `DataSource=clipmap`
 default + doc, `requiredOnServer→true` + description + version `0.1.0` + pdb/deps

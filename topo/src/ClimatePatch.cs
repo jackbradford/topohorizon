@@ -94,7 +94,7 @@ namespace RealisticWorlds.Topo
             // to the synced byte and shows cold temps / frosty foliage at elevation.
             serverChannel = api.Network.RegisterChannel(ChannelName)
                 .RegisterMessageType<ClimateParamsPacket>();
-            api.Event.PlayerJoin += player => serverChannel.SendPacket(BuildParams(), player);
+            api.Event.PlayerJoin += OnPlayerJoin;
             // (The region climate-map temperature-byte override now runs as a Harmony
             // postfix on GenMaps.OnMapRegionGen -- see PatchClimateMapByte below -- so
             // it lands deterministically AFTER GenMaps writes ClimateMap.Data instead
@@ -163,6 +163,19 @@ namespace RealisticWorlds.Topo
             var cal = capi?.World?.Calendar;
             if (cal == null) return;
             cal.OnGetLatitude = (double posZ) => SeasonLatitude;
+        }
+
+        // Send the derived climate params to a joining client. The mod is
+        // requiredOnClient=false, so a client without Topographer will still join;
+        // guard the send so a missing client-side channel can't fault player join.
+        private void OnPlayerJoin(IServerPlayer player)
+        {
+            try { serverChannel?.SendPacket(BuildParams(), player); }
+            catch (Exception ex)
+            {
+                sapi?.Logger.Warning("[IWRWTopo] climate sync send to {0} failed: {1}",
+                    player?.PlayerName, ex.Message);
+            }
         }
 
         private ClimateParamsPacket BuildParams() => new ClimateParamsPacket

@@ -135,9 +135,11 @@ The invasive techniques are necessary and scoped:
 - **Harmony `VegetationPeekGuard`** — finalizer swallowing ONLY the two vanilla
   worldgen NREs hit during a vegetation peek; enables distant tree silhouettes.
   Always-safe (no-ops in normal gen).
-- **Harmony `ClientLapsePatch`** — NOT part of the LOD quality story; an opt-in,
-  **off-by-default** client climate-visuals correction for pairing with a
-  custom-lapse worldgen (Topographer). Don't frame it as required.
+  (The old opt-in `ClientLapsePatch` — a client climate-visuals correction for
+  custom-lapse worldgens — has been **removed** (2026-07-06): it wasn't LOD-related,
+  and Topographer now owns that concern natively as a Universal mod that syncs its
+  climate to the client. Keeping it here risked double-patching the same client
+  `Climate.*` methods.)
 
 Risk: the shader patch and Harmony guard target VS internals → a VS update can
 require maintenance. Mitigated by defensive wrapping (try/catch, NRE-only
