@@ -162,6 +162,20 @@ namespace TopoHorizon
         // per-frame stat trace (catches transient pops during movement)
         private bool traceOn;
         private StreamWriter traceWriter;
+        // per-frame perf telemetry (slow-frame logger; .topohorizon perf). Times the
+        // renderer's main-thread OnRenderFrame cost and logs ONLY frames over a
+        // threshold, so movement hitches (mesh combine + GL-upload spikes, ring
+        // re-snaps) leave a causal trace in topohorizon-perf.log rather than just a
+        // felt stutter. Off by default; zero cost when off.
+        private bool perfOn;
+        private StreamWriter perfWriter;
+        private double perfThresholdMs = 8.0;
+        private readonly System.Diagnostics.Stopwatch perfSw = new System.Diagnostics.Stopwatch();
+        private int perfFrameUploadTiles;     // tiles GL-uploaded this frame (reset each frame)
+        private long perfFrameUploadVerts;    // vertices uploaded this frame
+        private int perfLastPcx = int.MinValue, perfLastPcz = int.MinValue, perfLastSeam = int.MinValue;
+        private long perfObservedFrames, perfLoggedFrames;
+        private double perfWorstMs;
         private long lastFrameVerts, lastFrameTris;   // LOD geometry submitted this frame
 
         // --- demo-lod debug overlay (.topohorizon demo-lod <level> [radius]) ---
@@ -401,6 +415,7 @@ namespace TopoHorizon
             EntityPlayer entity = capi.World?.Player?.Entity;
             if (entity == null || shaderProg == null || pyramid == null) return;
             frameCounter++;
+            if (perfOn) { perfSw.Restart(); perfFrameUploadTiles = 0; perfFrameUploadVerts = 0; }
 
             // M4: a delta sync (connect-time catch-up or a real-time edit) updated
             // the underlying pyramid grids off the render thread. Drop cached meshes
@@ -857,6 +872,29 @@ namespace TopoHorizon
             lastPendNoData = pendNoData; lastPendLoad = pendLoad; lastPendMesh = pendMesh; lastPendCap = pendCap;
             lastFrameGapsVis = gapsVis; lastFrameGapsOff = gapsOff;
 
+            if (perfOn)
+            {
+                perfSw.Stop();
+                double perfMs = perfSw.Elapsed.TotalMilliseconds;
+                bool resnap = pcx != perfLastPcx || pcz != perfLastPcz || seam != perfLastSeam;
+                perfLastPcx = pcx; perfLastPcz = pcz; perfLastSeam = seam;
+                perfObservedFrames++;
+                if (perfMs > perfWorstMs) perfWorstMs = perfMs;
+                if (perfMs >= perfThresholdMs && perfWriter != null)
+                {
+                    perfLoggedFrames++;
+                    try
+                    {
+                        perfWriter.WriteLine(
+                            $"{DateTime.Now:HH:mm:ss.fff} f{frameCounter} {perfMs:F1}ms"
+                            + $"{(resnap ? " RESNAP" : "")} chunk=({pcx},{pcz}) seam={seam} "
+                            + $"built={builtTiles} enq={enqueued} up={perfFrameUploadTiles}t/{perfFrameUploadVerts:N0}v "
+                            + $"pending={pending} drawn={drawn} tris={drawnTris:N0} gaps={gapsVis}");
+                    }
+                    catch { /* best-effort; stop logging on write failure */ perfOn = false; }
+                }
+            }
+
             if (traceOn && traceWriter != null)
             {
                 try { traceWriter.WriteLine($"{DateTime.Now:HH:mm:ss.fff} f{frameCounter} {DumpStats()}"); }
@@ -993,6 +1031,7 @@ namespace TopoHorizon
                 tile.Verts = tile.Tris = 0;
                 return;
             }
+            if (perfOn) { perfFrameUploadTiles++; perfFrameUploadVerts += vc; }
             if (tile.Ref != null && vc <= tile.CapVerts && ic <= tile.CapIndices)
             {
                 capi.Render.UpdateMesh(tile.Ref, combined);   // fits -> reuse the VBO
@@ -1180,6 +1219,7 @@ namespace TopoHorizon
         public void Dispose()
         {
             try { traceWriter?.Dispose(); } catch { } traceWriter = null; traceOn = false;
+            try { perfWriter?.Dispose(); } catch { } perfWriter = null; perfOn = false;
             workerStop = true;
             if (workers != null) { jobSem.Release(workers.Length); foreach (var t in workers) { try { t.Join(500); } catch { } } }
             capi.Event.ReloadShader -= LoadShader;
@@ -1834,6 +1874,40 @@ void main() {
             try { traceWriter?.WriteLine($"==== trace stop {DateTime.Now:HH:mm:ss} ===="); traceWriter?.Dispose(); } catch { }
             traceWriter = null; traceOn = false;
             return "clipmap trace OFF (topohorizon-trace.log flushed).";
+        }
+
+        public string PerfStatus()
+            => perfOn
+                ? $"clipmap perf-log ON (threshold {perfThresholdMs:F0} ms -> topohorizon-perf.log). "
+                  + $"observed={perfObservedFrames} logged={perfLoggedFrames} worst={perfWorstMs:F1}ms"
+                : $"clipmap perf-log OFF (threshold {perfThresholdMs:F0} ms). Enable: .topohorizon perf on [ms]";
+
+        // Slow-frame logger. Times the renderer's main-thread work each frame and writes
+        // only frames over perfThresholdMs to topohorizon-perf.log, tagging ring re-snaps
+        // and per-frame stitch/upload counts so a drop is diagnosable. NOTE: this measures
+        // CPU submission cost (GL uploads, mesh combine, plan work), NOT GPU fill -- low
+        // logged ms while FPS still sags points at GPU/fill-rate rather than us.
+        public string SetPerf(bool on, int thresholdMs = 0)
+        {
+            if (thresholdMs > 0) perfThresholdMs = thresholdMs;
+            if (on == perfOn) return PerfStatus();
+            if (on)
+            {
+                try
+                {
+                    string path = Path.Combine(GamePaths.Logs, "topohorizon-perf.log");
+                    perfWriter = new StreamWriter(path, append: true) { AutoFlush = true };
+                    perfWriter.WriteLine($"==== perf start {DateTime.Now:yyyy-MM-dd HH:mm:ss} threshold={perfThresholdMs:F0}ms ====");
+                    perfObservedFrames = perfLoggedFrames = 0; perfWorstMs = 0;
+                    perfLastPcx = perfLastPcz = perfLastSeam = int.MinValue;
+                    perfOn = true;
+                    return $"clipmap perf-log ON: {path}\nThreshold {perfThresholdMs:F0} ms. Walk and rotate to catch drops, then: .topohorizon perf off";
+                }
+                catch (Exception ex) { perfWriter = null; perfOn = false; return "perf start failed: " + ex.Message; }
+            }
+            try { perfWriter?.WriteLine($"==== perf stop {DateTime.Now:HH:mm:ss} observed={perfObservedFrames} logged={perfLoggedFrames} worst={perfWorstMs:F1}ms ===="); perfWriter?.Dispose(); } catch { }
+            perfWriter = null; perfOn = false;
+            return $"clipmap perf-log OFF (flushed). observed={perfObservedFrames} logged={perfLoggedFrames} worst={perfWorstMs:F1}ms";
         }
 
         // --- Aerial perspective live controls (uniforms pushed each frame, no reload) ---

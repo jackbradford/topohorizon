@@ -14,3 +14,9 @@ obj/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Local dev notes (untracked, machine-specific)
+*.local.md
+
+# Internal dev docs (kept out of the public repo; history retains the old copies)
+doc/

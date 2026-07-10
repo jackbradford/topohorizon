@@ -1,50 +1,49 @@
 # TopoHorizon
 
-**TopoHorizon extends Vintage Story's visible terrain far past the normal chunk
-view distance.** It renders a level-of-detail (LOD) "horizon" of the surrounding
+TopoHorizon extends Vintage Story's visible terrain far past the normal chunk
+view distance.
+
+It renders a level-of-detail (LOD) "horizon" of the surrounding
 world, so distant mountains, ridgelines and coastlines you'd normally never see
 appear as lightweight terrain meshes drawn beyond the loaded chunks.
-It's great for large worlds
-(e.g. real-world maps like you might generate with [Topographer](https://mods.vintagestory.at/topographer))
-where there's a genuine horizon worth seeing.
 
-Also includes a **spyglass-style camera zoom** (the zoom needs no LOD data and
-works on any world immediately). I added this because I noticed the same problem
-landscape photographers will be familiar with: that hills look a lot smaller in
-images than they do in real life. When you're looking at a hill with your eyes,
-you're focused on a much smaller FOV than your game is likely set to. So the
-zoom just changes the game FOV to simulate what your attention/eyes do anyway.
+This was originally part of my [Topographer](https://mods.vintagestory.at/topographer) mod, but then I wanted to use it with other worlds, too. Topographer helps you create worlds based on real places at full scale, and when I first started working on it, it struck me that a view distance of 500 - 1000 meters is actually absurdly small. The horizon at sea level is almost 5 km out, and farther as elevation increases. We can see hills and mountains even beyond that.
 
 - **Vintage Story 1.21.x**, side **Universal** (required on both client and server).
-- **Standalone** — no other mods required. Most dramatic on large maps.
+- **Standalone**, no other mods required. Most dramatic on large maps, or maps with hills and other elevated features.
 
 ## Features
 
 - **See 50+ km in every direction.** A level-of-detail horizon of the whole
   surrounding world drawn far beyond
   your loaded chunks, so a big world actually looks big from hillsides and summits.
-- **Spyglass zoom.** A telephoto FOV zoom (down to 1°) for picking distant peaks
-  out of the horizon. Needs no LOD data, so it works on any world immediately.
+- **Camera Zoom.** A telephoto FOV zoom (down to 1°) for picking distant peaks
+  out of the horizon.
 - **Aerial-perspective haze.** Distant terrain shifts blue-grey and softens with
   true distance, the way far hills do in real life. On by default, kept subtle.
-- **Seasonal snow lines.** The horizon reads snowy above the snow line and clears
+- **Seasonal snow.** The horizon reads snowy above the snow line and clears
   in warm seasons. By default it tracks the live world climate, so it follows the
   seasons with no fiddling.
-- **Live edits show up in the distance.** As players terraform, the horizon
-  updates. The server streams only the changed parts, no re-download.
-- **Single-player and multiplayer.** Single-player renders straight off disk;
-  multiplayer distributes the base pyramid once, then syncs edits as deltas.
+- **Reflects changes to the world.** As players terraform, the LODs
+  update. The server streams only the changed parts, no re-download.
+- **Single-player and multiplayer.** Single-player renders straight off disk.
+  On multiplayer, you distribute the base pyramid once, then the server syncs world edits as deltas.
 - **Configurable detail breakpoints.** Tune where each LOD level hands off to the
   next coarser one in the config file. This and most other options are also
   adjustable live in-game via the `.topohorizon` chat command.
 
-## Requirements & How it works: there are some trade-offs
+## Disclaimers
+
+- I've tested this using a limited number of worlds in only one environment, so I can't guarantee how it will run on your machine. Please back up your data and your worlds. Use this mod at your own risk.
+- For the best experience, you really need to pre-generate your world and the LODs. This takes a lot of upfront setup time and a lot of disk space.
+
+## Requirements, How it works, and Trade-offs
 
 I think it's worth underscoring just how much time and disk space you'll need
 to get results like in my screenshots. The world pictured is a full-scale model
 of the Portland, OR metro area, and it's about 48 x 48 km in area. I pre-generated
 the entire world so I'd be able to also pre-generate all the LODs, so I could
-see the entire world from my initial spawn point. Pre-generating the world itself,
+see the entire world from any point. Pre-generating the world itself,
 which is a native function of VS, took by far the most time. I think it took three
 days. Generating the LODs after that only took several hours.
 
@@ -67,9 +66,9 @@ ever fails.
 
 - **Custom mesh rendering (unavoidable).** Vintage Story only draws *loaded*
   chunks, out to your view distance. A multi-kilometer horizon is, by definition,
-  terrain *beyond* that. There is no engine API for it. So TopoHorizon builds
+  terrain beyond that. There is no engine API for it. So TopoHorizon builds
   its own LOD meshes and draws them through the client render API, plus a custom
-  depth pass so distant terrain occludes correctly. Without this there'd be no mod.
+  depth pass so distant terrain occludes correctly.
 
 - **Chunk-shader patch (for a seamless edge. Optional toggle).** Vintage Story's
   own chunk shaders fade real terrain out near the view-distance edge. With an LOD
@@ -78,40 +77,21 @@ ever fails.
   dither-dissolve real terrain into the matching LOD behind it. It's behind a
   config toggle (`LodPatchTerrainEdgeFade`, on by default): turn it off and the
   mod still works, you just get a visible seam at the real/LOD boundary.
-  I think there's something in here that's causing the foliage shimmer I mentioned below under *Known Issues*.
-
-- **A narrowly-scoped Harmony guard (an optional-mode safety net).** When the mod
-  sources a *never-generated* chunk by running vanilla worldgen (its optional
-  `LodPeekPass=Vegetation` mode, for tree silhouettes in the far LOD without
-  pre-generating first) the vegetation pass trips a couple of missing-null-check
-  crashes in vanilla worldgen that only occur in this "peek" context. A Harmony
-  finalizer swallows **only** those `NullReferenceException`s (re-throwing anything
-  else, and no-op'ing during normal generation). It's installed always but dormant
-  at the shipping defaults: the clipmap horizon reads its terrain *and trees* from
-  your already-generated world via `fillbase`, so the guard only acts if you opt
-  into vegetation peeks.
-
-Nothing is hard-coded to a particular map. The sea level is taken from the world
-you load. The optional **world-edge fade**, which hides the edge of the pre-generated world, is
-enabled by the server admin setting one value, `lodWorldExtent` (the world's
-terrain box `[minX, minZ, maxX, maxZ]`), in the server config; the server pushes
-it to every client, so players don't configure anything. Leave it unset on an
-unbounded/vanilla world and the fade simply stays off. I added it because the
-edge of the generated world can get ugly.
+  I think there's something in here that's causing the foliage shimmer issue I mentioned below under *Known Issues*. 
 
 ## Compatibility
 
 The shader patch and the worldgen guard target Vintage Story internals, so a game
 update *can* require an update here. Both are written defensively: the shader
 patch is a toggle and is wrapped in try/catch, and the guard swallows only the
-specific worldgen NREs, so when something shifts under them, the mod **degrades
-gracefully** (a visible seam, or no distant trees) rather than crashing.
+specific worldgen NREs, so when something shifts under them, the mod degrades
+gracefully (a visible seam, or no distant trees) rather than crashing.
 
 ## Getting a horizon
 
 The distant horizon is built from a **LOD pyramid** that a server admin generates
 once per world with two chat commands. Until it exists the far horizon is empty.
-That's expected; the camera zoom works regardless.
+That's expected, the camera zoom works regardless.
 
 **Build the pyramid (admin, once per world):**
 
@@ -120,14 +100,14 @@ That's expected; the camera zoom works regardless.
 /topohorizon buildpyramid <radius>   # fold it into the multi-level horizon pyramid
 ```
 
-`<radius>` is in chunks around the command caller; use one large enough to cover
+`<radius>` is in chunks around the command caller. Use one large enough to cover
 your world. Both run in the background and log progress. Re-running
 `buildpyramid` bumps the pyramid's version so clients know to refresh.
 
 **Single-player:** that's all. The client renders the horizon straight off disk.
 
 **Multiplayer:** the full-resolution pyramid is too large to stream on connect, so
-it's distributed **out of band, once**:
+it's distributed out of band, once:
 
 1. The admin packages the world's pyramid. The `columns/`, `nodes/` folders and
    `clipmap-manifest.bin` from `<serverDataPath>/topo-horizon/<saveId>/`, and
@@ -141,6 +121,16 @@ it's distributed **out of band, once**:
 
 See the bundled `topohorizon.json` for the full set of options (all also tunable
 live in-game via the `.topohorizon` chat command).
+
+## Adjusting the outermost edge of the LODs
+
+The mod works best with a pre-generated world with pre-generated LODs, and there's a chance you'll have line of sight to the very edge of your pre-generated world. This happened in the full-scale Portland world I mentioned earlier. I never went all the way to the edge of the map to see exactly what the terrain at the edge was doing, but it was distracting from the real hills, so I added a way to hide it:
+
+The optional **world-edge fade**, which hides the edge of the pre-generated world, is
+enabled by the server admin setting `lodWorldExtent` (the world's
+terrain box `[minX, minZ, maxX, maxZ]`) in the server config. The server pushes
+it to every client, so players don't configure anything. Leave it unset on an
+unbounded/vanilla world and the fade simply stays off.
 
 ## Known issues
 
