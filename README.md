@@ -35,7 +35,8 @@ zoom just changes the game FOV to simulate what your attention/eyes do anyway.
 - **Single-player and multiplayer.** Single-player renders straight off disk;
   multiplayer distributes the base pyramid once, then syncs edits as deltas.
 - **Configurable detail breakpoints.** Tune where each LOD level hands off to the
-  next coarser one. You can do this via the config file. This and most other options live in-game via the `.topohorizon` chat command, as well.
+  next coarser one in the config file. This and most other options are also
+  adjustable live in-game via the `.topohorizon` chat command.
 
 ## Requirements & How it works: there are some trade-offs
 
