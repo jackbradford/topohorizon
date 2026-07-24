@@ -4,7 +4,7 @@
   "name": "TopoHorizon",
   "authors": [ "jb" ],
   "description": "Renders a distant terrain horizon far past the chunk view distance, so you can see the shape of the whole world from a peak. Pairs with real-world-elevation worlds (Topographer) but works on any world.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "dependencies": {
     "game": "1.21.0"
   },

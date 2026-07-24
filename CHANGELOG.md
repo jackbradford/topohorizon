@@ -2,7 +2,7 @@
 
 All notable changes to TopoHorizon are documented here.
 
-## 0.1.0
+## 1.0.0
 
 Initial release.
 
